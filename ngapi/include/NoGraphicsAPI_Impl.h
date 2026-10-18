@@ -326,6 +326,9 @@ struct GpuRenderPassDesc
     Span<GpuTexture> colorTargets = {};
     GpuTexture depthStencilTarget = nullptr;
     LOAD_OP loadOp = LOAD_OP_CLEAR;
+    // (Vega) Multisampled colour targets resolved into these at the pass's end, the samples
+    // averaged: one for each colour target, or none. A resolved target's own samples aren't kept.
+    Span<GpuTexture> resolveTargets = {};
 };
 
 struct GpuIndirectDrawArgs

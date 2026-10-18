@@ -2833,6 +2833,11 @@ void gpuBeginRenderPass(GpuCommandBuffer cb, GpuRenderPassDesc desc)
     {
         transitionImageLayout(vulkanDevice, cb->commandBuffer, colorTarget, VK_IMAGE_LAYOUT_GENERAL);
     }
+    for (const auto& resolveTarget : desc.resolveTargets)
+    {
+        if (resolveTarget != nullptr)
+            transitionImageLayout(vulkanDevice, cb->commandBuffer, resolveTarget, VK_IMAGE_LAYOUT_GENERAL);
+    }
     if (desc.depthStencilTarget != nullptr)
     {
         transitionImageLayout(vulkanDevice, cb->commandBuffer, desc.depthStencilTarget, VK_IMAGE_LAYOUT_GENERAL);
@@ -2848,6 +2853,15 @@ void gpuBeginRenderPass(GpuCommandBuffer cb, GpuRenderPassDesc desc)
         colorAttachment.loadOp = desc.loadOp == LOAD_OP_LOAD ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
         colorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         colorAttachment.clearValue.color = { 0.0f, 0.0f, 0.0f, 1.0f };
+        // (Vega) Resolved at the end into its resolve target, the samples averaged.
+        const size_t at = colorAttachments.size();
+        if (at < desc.resolveTargets.size() && desc.resolveTargets[at] != nullptr)
+        {
+            colorAttachment.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
+            colorAttachment.resolveImageView = desc.resolveTargets[at]->view;
+            colorAttachment.resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+            colorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        }
         colorAttachments.push_back(colorAttachment);
     }
 
