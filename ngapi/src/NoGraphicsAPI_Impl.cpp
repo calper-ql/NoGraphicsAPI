@@ -5,8 +5,11 @@
 #include "Config.h"
 #include "PatchDescriptors.h"
 #include "PatchDescriptorsSpv.h"
+#include "RangeAllocator.h"
 
 #include <map>
+#include <memory>
+#include <unordered_map>
 #include <vector>
 #include <algorithm>
 #include <atomic>
@@ -18,6 +21,30 @@
 #include <string>
 #include <thread>
 #include "NoGraphicsAPI_Impl.h"
+
+// The app's profiling hooks (gpuSetProfileHooks): a scope round the calls that can take a while.
+static GpuProfileHook g_profileBegin = nullptr;
+static GpuProfileHook g_profileEnd   = nullptr;
+void gpuSetProfileHooks(GpuProfileHook begin, GpuProfileHook end)
+{
+    g_profileBegin = begin;
+    g_profileEnd   = end;
+}
+namespace {
+struct GpuProfileScope
+{
+    const char* name;
+    explicit GpuProfileScope(const char* n) : name(n)
+    {
+        if (g_profileBegin) g_profileBegin(name);
+    }
+    ~GpuProfileScope()
+    {
+        if (g_profileEnd) g_profileEnd(name);
+    }
+};
+}
+#define NGAPI_PROFILE(name) GpuProfileScope ngapi_profile_scope_(name)
 
 struct GpuPipeline_T
 {
@@ -350,6 +377,10 @@ VkStencilOp gpuOpToVkStencilOp(OP op)
     }
 }
 
+// A buffer over the whole of its own VkDeviceMemory, bound at its start: a pool's block, or an
+// allocation of its own (descriptor heaps). `address` and `ptr` are the buffer's start, so a pointer
+// into it is at offset (pointer - address) both in the buffer and in the memory.
+struct MemoryBlock;
 struct Allocation
 {
     VkBuffer buffer = VK_NULL_HANDLE;
@@ -358,6 +389,32 @@ struct Allocation
     VkDeviceAddress address = 0;
     void* ptr = nullptr;
     VkBufferUsageFlags usage = 0;
+    MemoryBlock* block = nullptr; // a pool's block: what's in it handed out by range
+};
+
+// Vega: gpuMalloc's pools (docs/profiling.md, "GPU memory"). Each allocation was its own buffer and
+// its own vkAllocateMemory, mapped, 50 to 100 us each, and found again from a pointer by looking
+// through all of them: the scope's first frame made 3,685 of them. Now each kind of memory is a few
+// large blocks, made up front (gpuReserveMemory) or when the pool runs out, and an allocation is a
+// range of one: its pointer the block's plus its offset, found from any pointer into it by the
+// block's start (a map). A block stays till the device goes, its ranges handed out again.
+struct MemoryPool;
+struct MemoryBlock
+{
+    Allocation alloc;
+    RangeAllocator ranges;
+    std::unordered_map<uint64_t, uint64_t> live; // offset -> bytes
+    MemoryPool* pool = nullptr;
+};
+struct MemoryPool
+{
+    std::mutex mutex;
+    std::vector<std::unique_ptr<MemoryBlock>> blocks;
+    VkBufferUsageFlags usage = 0;
+    VkMemoryPropertyFlags properties = 0;
+    VkDeviceSize blockSize = 0;
+    const char* name = "";
+    GpuMemoryStats stats = {};
 };
 
 struct VulkanInstance
@@ -522,7 +579,7 @@ struct VulkanDevice
 
     // Thread safety. submitMutex serializes the externally-synchronized
     // VkQueue (submits, the present transition and the retirement map);
-    // allocationsMutex guards the allocations vector (lookups dominate);
+    // allocationsMutex guards the allocation maps (lookups dominate);
     // samplerMutex guards static-sampler slot allocation at pipeline creation.
     std::mutex submitMutex;
     std::shared_mutex allocationsMutex;
@@ -537,9 +594,13 @@ struct VulkanDevice
     // fully-populated subgroup size and must stay within [min, max].
     VkPhysicalDeviceSubgroupSizeControlProperties subgroupSizeControlProperties = {};
 
-    // Allocation tracking
-    std::vector<Allocation> allocations;
+    // Allocation tracking: every buffer by its start, the device address and (mapped) the host
+    // pointer, to find the one a pointer is in.
+    std::map<VkDeviceAddress, Allocation> allocationsByAddress;
+    std::map<uintptr_t, Allocation> allocationsByPtr;
     Allocation samplerDescriptors;
+    // gpuMalloc's pools, by MEMORY: DEFAULT, GPU, READBACK (MEMORY_DESCRIPTOR: allocations of their own).
+    MemoryPool pools[3];
 
     // Static samplers (STATIC_SAMPLER in Sampler.h): hardware samplers created
     // on demand at pipeline creation, deduplicated by packed state. Slot 0 is
@@ -658,6 +719,7 @@ struct VulkanDevice
         vulkanDevice->physicalDeviceProperties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
         vulkanDevice->physicalDeviceProperties2.pNext = &vulkanDevice->descriptorBufferProperties;
         vulkanInstance->instanceDispatchTable.getPhysicalDeviceProperties2(vulkanDevice->physicalDevice, &vulkanDevice->physicalDeviceProperties2);
+        vulkanDevice->setupPools();
 
         if (cooperativeMatrix)
         {
@@ -776,6 +838,15 @@ struct VulkanDevice
             freeAllocation(samplerDescriptors);
         }
 
+        for (auto& pool : pools)
+        {
+            for (auto& block : pool.blocks)
+            {
+                freeAllocation(block->alloc);
+            }
+            pool.blocks.clear();
+        }
+
         dispatchTable.destroyCommandPool(commandPool, nullptr);
         dispatchTable.destroySampler(defaultSampler, nullptr);
         for (auto sampler : staticSamplers)
@@ -810,42 +881,41 @@ struct VulkanDevice
         return UINT32_MAX;
     }
 
+    // The buffer a device address is in (the last one starting at or before it), or none.
     Allocation findAllocation(VkDeviceAddress address)
     {
         std::shared_lock lock(allocationsMutex);
-        for (auto& buffer : allocations)
+        auto it = allocationsByAddress.upper_bound(address);
+        if (it == allocationsByAddress.begin())
         {
-            if (address >= buffer.address && address < (buffer.address + buffer.size))
-            {
-                return buffer;
-            }
+            return {};
         }
-
-        return {};
+        --it;
+        return address < it->second.address + it->second.size ? it->second : Allocation{};
     }
 
     Allocation findAllocation(void* ptr)
     {
         std::shared_lock lock(allocationsMutex);
-        for (auto& buffer : allocations)
+        const auto key = reinterpret_cast<uintptr_t>(ptr);
+        auto it = allocationsByPtr.upper_bound(key);
+        if (ptr == nullptr || it == allocationsByPtr.begin())
         {
-            if (ptr >= buffer.ptr && ptr < (static_cast<uint8_t*>(buffer.ptr) + buffer.size))
-            {
-                return buffer;
-            }
+            return {};
         }
-
-        return {};
+        --it;
+        return key < reinterpret_cast<uintptr_t>(it->second.ptr) + it->second.size ? it->second : Allocation{};
     }
 
     void freeAllocation(Allocation alloc)
     {
         {
             std::unique_lock lock(allocationsMutex);
-            allocations.erase(std::remove_if(allocations.begin(), allocations.end(),
-                                             [alloc](const Allocation& b)
-                                             { return b.buffer == alloc.buffer; }),
-                              allocations.end());
+            allocationsByAddress.erase(alloc.address);
+            if (alloc.ptr)
+            {
+                allocationsByPtr.erase(reinterpret_cast<uintptr_t>(alloc.ptr));
+            }
         }
 
         if (alloc.ptr)
@@ -857,23 +927,27 @@ struct VulkanDevice
         dispatchTable.freeMemory(alloc.memory, nullptr);
     }
 
-    Allocation createAllocation(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties, VkDeviceSize alignment)
+    // A buffer over memory of its own. `shift` (when asked for) is how far past its start the first
+    // byte at `alignment` is; the buffer is that much longer.
+    Allocation createAllocation(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties, VkDeviceSize alignment, VkDeviceSize* shift = nullptr)
     {
-        Allocation alloc = { .size = size, .usage = usage };
+        // (Room for the shift: the buffer's start is aligned to its own requirement only.)
+        const VkDeviceSize room = size + (alignment > 1 ? alignment - 1 : 0);
+        Allocation alloc = { .size = room, .usage = usage };
 
         VkBufferCreateInfo bufferInfo = {};
         bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-        bufferInfo.size = size;
+        bufferInfo.size = room;
         bufferInfo.usage = usage;
         bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         bufferInfo.queueFamilyIndexCount = 0;
-        dispatchTable.createBuffer(&bufferInfo, nullptr, &alloc.buffer);
+        if (dispatchTable.createBuffer(&bufferInfo, nullptr, &alloc.buffer) != VK_SUCCESS)
+        {
+            return {};
+        }
 
         VkMemoryRequirements memRequirements = {};
         dispatchTable.getBufferMemoryRequirements(alloc.buffer, &memRequirements);
-
-        alignment = std::max(alignment, memRequirements.alignment);
-        VkDeviceSize alignedSize = (memRequirements.size + alignment - 1) & ~(alignment - 1);
 
         VkMemoryAllocateFlagsInfo allocateFlagsInfo = {};
         allocateFlagsInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
@@ -882,10 +956,14 @@ struct VulkanDevice
         VkMemoryAllocateInfo allocInfo = {};
         allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
         allocInfo.pNext = &allocateFlagsInfo;
-        allocInfo.allocationSize = alignedSize;
+        allocInfo.allocationSize = memRequirements.size;
         allocInfo.memoryTypeIndex = findMemoryType(memRequirements.memoryTypeBits, properties);
 
-        dispatchTable.allocateMemory(&allocInfo, nullptr, &alloc.memory);
+        if (allocInfo.memoryTypeIndex == UINT32_MAX || dispatchTable.allocateMemory(&allocInfo, nullptr, &alloc.memory) != VK_SUCCESS)
+        {
+            dispatchTable.destroyBuffer(alloc.buffer, nullptr);
+            return {};
+        }
         dispatchTable.bindBufferMemory(alloc.buffer, alloc.memory, 0);
 
         VkBufferDeviceAddressInfo addressInfo = {};
@@ -893,21 +971,148 @@ struct VulkanDevice
         addressInfo.buffer = alloc.buffer;
         alloc.address = dispatchTable.getBufferDeviceAddress(&addressInfo);
 
-        VkDeviceSize offset = (alignment - (alloc.address % alignment)) % alignment;
-        alloc.address += offset;
-
         if (properties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
         {
-            dispatchTable.mapMemory(alloc.memory, 0, alignedSize, 0, &alloc.ptr);
-            alloc.ptr = static_cast<uint8_t*>(alloc.ptr) + offset;
+            dispatchTable.mapMemory(alloc.memory, 0, VK_WHOLE_SIZE, 0, &alloc.ptr);
+        }
+        if (shift != nullptr)
+        {
+            *shift = alignment > 1 ? (alignment - (alloc.address % alignment)) % alignment : 0;
         }
 
         {
             std::unique_lock lock(allocationsMutex);
-            allocations.push_back(alloc);
+            allocationsByAddress[alloc.address] = alloc;
+            if (alloc.ptr)
+            {
+                allocationsByPtr[reinterpret_cast<uintptr_t>(alloc.ptr)] = alloc;
+            }
         }
 
         return alloc;
+    }
+
+    // The pools' buffers' usages and memory, as gpuMalloc made each allocation's before, and their
+    // blocks' size (a request larger than that gets a block of its own size, kept in the pool).
+    void setupPools()
+    {
+        const VkBufferUsageFlags common =
+            VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+            VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+            VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+            VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
+            VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT |
+            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+            VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+            VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+            VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
+        MemoryPool& def = pools[MEMORY_DEFAULT];
+        def.name = "MEMORY_DEFAULT";
+        def.usage = common;
+        def.properties = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        def.blockSize = 64ull << 20;
+        MemoryPool& gpu = pools[MEMORY_GPU];
+        gpu.name = "MEMORY_GPU";
+        gpu.usage = common | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR;
+        gpu.properties = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        gpu.blockSize = 256ull << 20;
+        MemoryPool& readback = pools[MEMORY_READBACK];
+        readback.name = "MEMORY_READBACK";
+        readback.usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        readback.properties = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        readback.blockSize = 16ull << 20;
+    }
+
+    // A range of `bytes` at `align` from a pool: a block's buffer and the range's offset in it. A
+    // new block when none has room (`grown`, a driver allocation in the middle of play), as large
+    // as the request if it's larger than the pool's blocks.
+    bool poolAllocate(MemoryPool& pool, VkDeviceSize bytes, VkDeviceSize align, Allocation* out, VkDeviceSize* offset)
+    {
+        const VkDeviceSize grain = std::max<VkDeviceSize>(256, physicalDeviceProperties2.properties.limits.bufferImageGranularity);
+        align = std::max(align, grain);
+        bytes = (std::max<VkDeviceSize>(bytes, 1) + grain - 1) & ~(grain - 1);
+        std::scoped_lock lock(pool.mutex);
+        for (auto& block : pool.blocks)
+        {
+            if (block->ranges.largestFree() < bytes)
+            {
+                continue;
+            }
+            const uint64_t at = block->ranges.allocate(bytes, align);
+            if (at != RangeAllocator::kNone)
+            {
+                return poolTake(pool, *block, at, bytes, out, offset);
+            }
+        }
+        MemoryBlock* block = addBlock(pool, std::max<VkDeviceSize>(pool.blockSize, (bytes + align + (1ull << 20) - 1) & ~((1ull << 20) - 1)));
+        if (block == nullptr)
+        {
+            return false;
+        }
+        pool.stats.grown++;
+        const uint64_t at = block->ranges.allocate(bytes, align);
+        return at != RangeAllocator::kNone && poolTake(pool, *block, at, bytes, out, offset);
+    }
+
+    bool poolTake(MemoryPool& pool, MemoryBlock& block, uint64_t at, VkDeviceSize bytes, Allocation* out, VkDeviceSize* offset)
+    {
+        block.live[at] = bytes;
+        pool.stats.used += bytes;
+        pool.stats.peak = std::max(pool.stats.peak, pool.stats.used);
+        pool.stats.allocations++;
+        *out = block.alloc;
+        *offset = at;
+        return true;
+    }
+
+    // A block of `bytes` in the pool (its mutex held).
+    MemoryBlock* addBlock(MemoryPool& pool, VkDeviceSize bytes)
+    {
+        NGAPI_PROFILE("gpu.pool_block");
+        auto block = std::make_unique<MemoryBlock>();
+        block->alloc = createAllocation(bytes, pool.usage, pool.properties, 1);
+        if (block->alloc.buffer == VK_NULL_HANDLE)
+        {
+            std::fprintf(stderr, "[ngapi] %s pool: no %llu MB block from the driver (%llu MB in %zu blocks)\n", pool.name,
+                         static_cast<unsigned long long>(bytes >> 20), static_cast<unsigned long long>(pool.stats.reserved >> 20), pool.blocks.size());
+            return nullptr;
+        }
+        block->alloc.block = block.get();
+        block->ranges = RangeAllocator(bytes);
+        block->pool = &pool;
+        {
+            std::unique_lock lock(allocationsMutex);
+            allocationsByAddress[block->alloc.address].block = block.get();
+            if (block->alloc.ptr)
+            {
+                allocationsByPtr[reinterpret_cast<uintptr_t>(block->alloc.ptr)].block = block.get();
+            }
+        }
+        pool.stats.reserved += bytes;
+        pool.stats.blocks++;
+        pool.blocks.push_back(std::move(block));
+        return pool.blocks.back().get();
+    }
+
+    // Gives a pooled range back: `alloc` the block it's in, `offset` where in it. False when no range
+    // starts there.
+    bool poolFree(const Allocation& alloc, VkDeviceSize offset)
+    {
+        MemoryBlock& block = *alloc.block;
+        MemoryPool& pool = *block.pool;
+        std::scoped_lock lock(pool.mutex);
+        auto it = block.live.find(offset);
+        if (it == block.live.end())
+        {
+            return false;
+        }
+        block.ranges.free(it->first, it->second);
+        pool.stats.used -= it->second;
+        pool.stats.allocations--;
+        block.live.erase(it);
+        return true;
     }
 
     VkImage createImage(GpuTextureDesc desc)
@@ -1209,6 +1414,7 @@ void* gpuMalloc(GpuDevice device, size_t bytes, MEMORY memory)
 
 void* gpuMallocHidden(VulkanDevice* vulkanDevice, size_t bytes, size_t align, MEMORY memory, bool sampler = false)
 {
+    NGAPI_PROFILE("gpu.malloc");
     switch (memory)
     {
     case MEMORY_DEFAULT: // DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT
@@ -1246,8 +1452,20 @@ void* gpuMallocHidden(VulkanDevice* vulkanDevice, size_t bytes, size_t align, ME
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
             VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 
-        auto alloc = vulkanDevice->createAllocation(bytes, usage, properties, align);
-        return alloc.ptr;
+        if (sampler || memory == MEMORY_DESCRIPTOR)
+        {
+            // The descriptor heaps: few, made once, with usages of their own: allocations of their own.
+            VkDeviceSize shift = 0;
+            auto alloc = vulkanDevice->createAllocation(bytes, usage, properties, align, &shift);
+            return alloc.ptr ? static_cast<uint8_t*>(alloc.ptr) + shift : nullptr;
+        }
+        Allocation block;
+        VkDeviceSize offset = 0;
+        if (!vulkanDevice->poolAllocate(vulkanDevice->pools[MEMORY_DEFAULT], bytes, align, &block, &offset))
+        {
+            return nullptr;
+        }
+        return static_cast<uint8_t*>(block.ptr) + offset;
     }
     case MEMORY_GPU: // DEVICE_LOCAL
     {
@@ -1265,9 +1483,14 @@ void* gpuMallocHidden(VulkanDevice* vulkanDevice, size_t bytes, size_t align, ME
             VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
             VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR;
 
-        auto properties = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-        auto alloc = vulkanDevice->createAllocation(bytes, usage, properties, align);
-        return reinterpret_cast<void*>(alloc.address);
+        (void)usage;
+        Allocation block;
+        VkDeviceSize offset = 0;
+        if (!vulkanDevice->poolAllocate(vulkanDevice->pools[MEMORY_GPU], bytes, align, &block, &offset))
+        {
+            return nullptr;
+        }
+        return reinterpret_cast<void*>(block.address + offset);
     }
     case MEMORY_READBACK: // HOST_VISIBLE | HOST_COHERENT | HOST_CACHED
     {
@@ -1275,13 +1498,14 @@ void* gpuMallocHidden(VulkanDevice* vulkanDevice, size_t bytes, size_t align, ME
             VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
             VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 
-        auto properties =
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
-            VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-
-        auto alloc = vulkanDevice->createAllocation(bytes, usage, properties, align);
-        return alloc.ptr;
+        (void)usage;
+        Allocation block;
+        VkDeviceSize offset = 0;
+        if (!vulkanDevice->poolAllocate(vulkanDevice->pools[MEMORY_READBACK], bytes, align, &block, &offset))
+        {
+            return nullptr;
+        }
+        return static_cast<uint8_t*>(block.ptr) + offset;
     }
     };
 
@@ -1296,6 +1520,7 @@ void* gpuMalloc(GpuDevice device, size_t bytes, size_t align, MEMORY memory)
 
 void gpuFree(GpuDevice device, void* ptr)
 {
+    NGAPI_PROFILE("gpu.free");
     // GPU-only allocations have ptr == nullptr, so without this a null free
     // would match (and free) the first MEMORY_GPU allocation below.
     if (ptr == nullptr)
@@ -1303,23 +1528,78 @@ void gpuFree(GpuDevice device, void* ptr)
         return;
     }
 
+    // A host pointer (MEMORY_DEFAULT, READBACK) or a device address (MEMORY_GPU): the buffer it's
+    // in, then its range in a pool's block or the allocation of its own.
+    // (Read as a host pointer first; a device address that happens to fall in a mapping isn't the
+    // start of a range there, and is read as an address.)
     VulkanDevice* vulkanDevice = device->vulkanDevice;
-    Allocation match = {};
+    Allocation host = vulkanDevice->findAllocation(ptr);
+    if (host.buffer != VK_NULL_HANDLE)
     {
-        std::shared_lock lock(vulkanDevice->allocationsMutex);
-        for (auto& alloc : vulkanDevice->allocations)
+        if (host.block == nullptr)
         {
-            if (alloc.ptr == ptr || reinterpret_cast<VkDeviceAddress>(ptr) == alloc.address)
-            {
-                match = alloc;
-                break;
-            }
+            vulkanDevice->freeAllocation(host);
+            return;
+        }
+        if (vulkanDevice->poolFree(host, static_cast<uint8_t*>(ptr) - static_cast<uint8_t*>(host.ptr)))
+        {
+            return;
         }
     }
-    if (match.buffer != VK_NULL_HANDLE)
+    Allocation gpu = vulkanDevice->findAllocation(reinterpret_cast<VkDeviceAddress>(ptr));
+    if (gpu.buffer != VK_NULL_HANDLE)
     {
-        vulkanDevice->freeAllocation(match);
+        if (gpu.block == nullptr)
+        {
+            vulkanDevice->freeAllocation(gpu);
+            return;
+        }
+        if (vulkanDevice->poolFree(gpu, reinterpret_cast<VkDeviceAddress>(ptr) - gpu.address))
+        {
+            return;
+        }
     }
+    static bool said = false;
+    if (!said)
+    {
+        said = true;
+        std::fprintf(stderr, "[ngapi] gpuFree(%p): not a pointer gpuMalloc handed out (or freed twice): ignored\n", ptr);
+    }
+}
+
+void gpuReserveMemory(GpuDevice device, MEMORY memory, uint64_t bytes)
+{
+    if (memory > MEMORY_READBACK)
+    {
+        return;
+    }
+    VulkanDevice* vulkanDevice = device->vulkanDevice;
+    MemoryPool& pool = vulkanDevice->pools[memory];
+    std::scoped_lock lock(pool.mutex);
+    while (pool.stats.reserved < bytes)
+    {
+        if (vulkanDevice->addBlock(pool, std::min<VkDeviceSize>(pool.blockSize, std::max<VkDeviceSize>(bytes - pool.stats.reserved, 1ull << 20))) == nullptr)
+        {
+            break;
+        }
+    }
+}
+
+GpuMemoryStats gpuMemoryStats(GpuDevice device, MEMORY memory)
+{
+    if (memory > MEMORY_READBACK)
+    {
+        return {};
+    }
+    MemoryPool& pool = device->vulkanDevice->pools[memory];
+    std::scoped_lock lock(pool.mutex);
+    GpuMemoryStats stats = pool.stats;
+    for (auto& block : pool.blocks)
+    {
+        stats.largestFree = std::max<uint64_t>(stats.largestFree, block->ranges.largestFree());
+        stats.freeRanges += block->ranges.freeRanges();
+    }
+    return stats;
 }
 
 void* gpuHostToDevicePointer(GpuDevice device, void* ptr)
@@ -1385,6 +1665,7 @@ static void transitionImageLayout(VulkanDevice* vulkanDevice, VkCommandBuffer cb
 
 GpuTexture gpuCreateTexture(GpuDevice device, GpuTextureDesc desc, void* ptrGpu)
 {
+    NGAPI_PROFILE("gpu.create_texture");
     VulkanDevice* vulkanDevice = device->vulkanDevice;
     Allocation alloc = vulkanDevice->findAllocation(reinterpret_cast<VkDeviceAddress>(ptrGpu));
 
@@ -1514,6 +1795,7 @@ static void releasePatchSlots(VulkanDevice* vulkanDevice, GpuTexture texture)
 
 void gpuDestroyTexture(GpuTexture texture)
 {
+    NGAPI_PROFILE("gpu.destroy_texture");
     if (texture == nullptr)
     {
         return;
@@ -1819,6 +2101,7 @@ struct StaticSamplerStage
 
 GpuPipeline gpuCreateComputePipeline(GpuDevice device, ByteSpan computeIR, const char* entry, uint32_t requiredSubgroupSize)
 {
+    NGAPI_PROFILE("gpu.create_compute_pipeline");
     VulkanDevice* vulkanDevice = device->vulkanDevice;
     VkShaderModuleCreateInfo shaderModuleCreateInfo = {};
     StaticSamplerStage samplerStage;
@@ -2093,6 +2376,7 @@ VkPipeline gpuCreateGraphicsPipelineInternal(VulkanDevice* vulkanDevice, ByteSpa
 
 GpuPipeline gpuCreateGraphicsPipeline(GpuDevice device, ByteSpan vertexIR, ByteSpan pixelIR, GpuRasterDesc desc)
 {
+    NGAPI_PROFILE("gpu.create_graphics_pipeline");
     VulkanDevice* vulkanDevice = device->vulkanDevice;
     VkPipeline pipeline = gpuCreateGraphicsPipelineInternal(vulkanDevice, vertexIR, ByteSpan{}, pixelIR, desc);
     if (pipeline == VK_NULL_HANDLE)
@@ -2104,6 +2388,7 @@ GpuPipeline gpuCreateGraphicsPipeline(GpuDevice device, ByteSpan vertexIR, ByteS
 
 GpuPipeline gpuCreateGraphicsMeshletPipeline(GpuDevice device, ByteSpan meshletIR, ByteSpan pixelIR, GpuRasterDesc desc)
 {
+    NGAPI_PROFILE("gpu.create_meshlet_pipeline");
     VulkanDevice* vulkanDevice = device->vulkanDevice;
     VkPipeline pipeline = gpuCreateGraphicsPipelineInternal(vulkanDevice, ByteSpan{}, meshletIR, pixelIR, desc);
     if (pipeline == VK_NULL_HANDLE)
@@ -2115,6 +2400,7 @@ GpuPipeline gpuCreateGraphicsMeshletPipeline(GpuDevice device, ByteSpan meshletI
 
 void gpuFreePipeline(GpuPipeline pipeline)
 {
+    NGAPI_PROFILE("gpu.free_pipeline");
     if (pipeline == nullptr)
     {
         return;
@@ -2209,6 +2495,7 @@ GpuCommandBuffer gpuStartCommandRecording(GpuQueue queue)
 
 void gpuSubmit(GpuQueue queue, Span<GpuCommandBuffer> commandBuffers, GpuSemaphore semaphore, uint64_t value)
 {
+    NGAPI_PROFILE("gpu.submit");
     VulkanDevice* vulkanDevice = queue->device->vulkanDevice;
     std::vector<VkCommandBuffer> vkCommandBuffers;
     for (auto cb : commandBuffers)
@@ -2271,6 +2558,7 @@ GpuSemaphore gpuCreateSemaphore(GpuDevice device, uint64_t initValue)
 
 RESULT gpuWaitSemaphore(GpuSemaphore sema, uint64_t value, uint64_t timeout)
 {
+    NGAPI_PROFILE("gpu.wait");
     VulkanDevice* vulkanDevice = sema->device->vulkanDevice;
     VkSemaphoreWaitInfo waitInfo = {};
     waitInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
@@ -3293,6 +3581,7 @@ GpuTextureDesc gpuSwapchainDesc(GpuSwapchain swapchain)
 
 GpuTexture gpuSwapchainImage(GpuSwapchain swapchain)
 {
+    NGAPI_PROFILE("gpu.swapchain_image");
     VulkanDevice* vulkanDevice = swapchain->device->vulkanDevice;
 
     // The acquire result must be checked before imageIndex is used: once the
@@ -3334,6 +3623,7 @@ GpuTexture gpuSwapchainImage(GpuSwapchain swapchain)
 
 void gpuPresent(GpuSwapchain swapchain, GpuSemaphore sema, uint64_t value)
 {
+    NGAPI_PROFILE("gpu.present");
     VulkanDevice* vulkanDevice = swapchain->device->vulkanDevice;
 
     // The transition below submits on the graphics queue and presents on the
@@ -3564,6 +3854,7 @@ GpuAccelerationStructureSizes gpuAccelerationStructureSizes(GpuDevice device, Gp
 
 GpuAccelerationStructure gpuCreateAccelerationStructure(GpuDevice device, GpuAccelerationStructureDesc desc, void* ptrGpu, uint64_t size)
 {
+    NGAPI_PROFILE("gpu.create_acceleration_structure");
     VulkanDevice* vulkanDevice = device->vulkanDevice;
     auto alloc = vulkanDevice->findAllocation(reinterpret_cast<VkDeviceAddress>(ptrGpu));
 

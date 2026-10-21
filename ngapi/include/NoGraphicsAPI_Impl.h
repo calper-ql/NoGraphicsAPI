@@ -454,6 +454,26 @@ void* gpuMalloc(GpuDevice device, size_t bytes, size_t align, MEMORY memory = ME
 void gpuFree(GpuDevice device, void* ptr);
 void* gpuHostToDevicePointer(GpuDevice device, void* ptr);
 
+// Vega: gpuMalloc's pools (docs/profiling.md, "GPU memory"). MEMORY_DEFAULT, MEMORY_GPU and
+// MEMORY_READBACK each come from a few large blocks, an allocation a range of one (at 256 bytes'
+// alignment at least); a pool runs out only when every block is full, and then makes another (a
+// driver allocation, `grown`). gpuReserveMemory makes a pool's blocks up front, to `bytes` in all.
+// MEMORY_DESCRIPTOR allocations are their own. Freed memory isn't cleared: a range handed out again
+// holds what was in it.
+struct GpuMemoryStats
+{
+    uint64_t reserved = 0;    // bytes in the pool's blocks
+    uint64_t used = 0;        // bytes handed out
+    uint64_t peak = 0;        // the most handed out at once
+    uint64_t allocations = 0; // ranges handed out
+    uint64_t blocks = 0;
+    uint64_t grown = 0;       // blocks made because the pool had no room
+    uint64_t largestFree = 0; // the longest free range in any block
+    uint64_t freeRanges = 0;
+};
+void gpuReserveMemory(GpuDevice device, MEMORY memory, uint64_t bytes);
+GpuMemoryStats gpuMemoryStats(GpuDevice device, MEMORY memory);
+
 // Textures
 GpuTextureSizeAlign gpuTextureSizeAlign(GpuDevice device, GpuTextureDesc desc);
 GpuTexture gpuCreateTexture(GpuDevice device, GpuTextureDesc desc, void* ptrGpu);
@@ -492,6 +512,12 @@ void gpuSubmit(GpuQueue queue, Span<GpuCommandBuffer> commandBuffers, GpuSemapho
 GpuSemaphore gpuCreateSemaphore(GpuDevice device, uint64_t initValue);
 // RESULT_FAILURE if the timeout expires (or the device is lost) first.
 RESULT gpuWaitSemaphore(GpuSemaphore sema, uint64_t value, uint64_t timeout = UINT64_MAX);
+
+// Profiling (Vega: the app's frame profiler, docs/profiling.md): `begin` and `end` are called round
+// the calls that can take a while -- memory, textures, pipelines, acceleration structures, submits,
+// waits, the swapchain -- with a name that lives as long as the program. Null: nothing.
+typedef void (*GpuProfileHook)(const char* name);
+void gpuSetProfileHooks(GpuProfileHook begin, GpuProfileHook end);
 void gpuDestroySemaphore(GpuSemaphore sema);
 
 // Commands
