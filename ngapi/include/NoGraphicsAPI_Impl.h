@@ -329,6 +329,9 @@ struct GpuRenderPassDesc
     // (Vega) Multisampled colour targets resolved into these at the pass's end, the samples
     // averaged: one for each colour target, or none. A resolved target's own samples aren't kept.
     Span<GpuTexture> resolveTargets = {};
+    // (Vega) What the depth target is cleared to: 1 (far), or 0 for a reversed depth (near 1, far
+    // 0, tested GREATER: a float keeps its precision however far off a thing is).
+    float depthClear = 1.0f;
 };
 
 struct GpuIndirectDrawArgs
