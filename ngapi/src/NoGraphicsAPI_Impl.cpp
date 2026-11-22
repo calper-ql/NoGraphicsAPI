@@ -813,25 +813,26 @@ struct VulkanDevice
             delete patchDescriptorsPipeline;
         }
 
-        if (descriptorDataCpu != nullptr)
+        // The descriptor data's buffers. One carved from a pool (gpuMallocHidden's MEMORY_DEFAULT) is
+        // its block's, and the pools' loop below frees that: found by its pointer it is the whole
+        // block's allocation, and freed here the block went with it -- and was freed again there (a
+        // crash at every shutdown on a device whose descriptors need patching: RADV).
+        const auto freeOwn = [this](void* ptr)
         {
-            freeAllocation(findAllocation(descriptorDataCpu));
-        }
-
-        if (rwDescriptorDataCpu != nullptr)
-        {
-            freeAllocation(findAllocation(rwDescriptorDataCpu));
-        }
-
-        if (patchedDescriptorDataCpu != nullptr)
-        {
-            freeAllocation(findAllocation(patchedDescriptorDataCpu));
-        }
-
-        if (rwPatchedDescriptorDataCpu != nullptr)
-        {
-            freeAllocation(findAllocation(rwPatchedDescriptorDataCpu));
-        }
+            if (ptr == nullptr)
+            {
+                return;
+            }
+            const Allocation alloc = findAllocation(ptr);
+            if (alloc.buffer != VK_NULL_HANDLE && alloc.block == nullptr)
+            {
+                freeAllocation(alloc);
+            }
+        };
+        freeOwn(descriptorDataCpu);
+        freeOwn(rwDescriptorDataCpu);
+        freeOwn(patchedDescriptorDataCpu);
+        freeOwn(rwPatchedDescriptorDataCpu);
 
         if (samplerDescriptors.buffer != VK_NULL_HANDLE)
         {
