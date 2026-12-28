@@ -37,3 +37,10 @@ add_render_test(test_msdf       test_msdf.cpp       samples/common)
 # API contract checks: no golden image and no shaders.
 add_executable(test_api test_api.cpp)
 target_link_libraries(test_api PRIVATE test-common)
+
+# LD_PRELOADed by ci-run.sh to run test_api as on a host without a window system.
+if(UNIX AND NOT APPLE)
+    add_library(no_wsi MODULE no_wsi.cpp)
+    target_include_directories(no_wsi PRIVATE $<TARGET_PROPERTY:Vulkan::Vulkan,INTERFACE_INCLUDE_DIRECTORIES>)
+    target_link_libraries(no_wsi PRIVATE ${CMAKE_DL_LIBS})
+endif()

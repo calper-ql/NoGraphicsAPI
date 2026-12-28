@@ -423,6 +423,21 @@ struct VulkanInstance
     vkb::InstanceDispatchTable instanceDispatchTable;
     std::vector<const char*> requiredDeviceExtensions;
     std::vector<GpuDeviceDesc> deviceDescs;
+    bool windowing = false; // has the surface extensions; false on a headless host
+
+    // The devices the API can run on, in gpuCreateDevice's index order.
+    auto selectDevices() const
+    {
+        vkb::PhysicalDeviceSelector selector{ instance };
+        selector.add_required_extensions(requiredDeviceExtensions);
+        if (windowing)
+        {
+            // Surfaces come after the device. Not said on a headless host:
+            // vk-bootstrap enables VK_KHR_swapchain for it.
+            selector.defer_surface_initialization();
+        }
+        return selector.select_devices();
+    }
 
     static VulkanInstance* create()
     {
@@ -445,21 +460,21 @@ struct VulkanInstance
         };
 
 #ifdef GPU_SURFACE_EXTENSION
-        requiredInstanceExtensions.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
-#ifdef _WIN32
-        requiredInstanceExtensions.push_back("VK_KHR_win32_surface");
-#else
-        // The window-system surface extension is platform dependent on Linux
-        // (Wayland / Xlib / Xcb). Enable whichever the running system provides
-        // instead of hard-requiring one. VK_KHR_display / VK_KHR_display_swapchain
+        // The window-system surface extension is platform dependent, on Linux
+        // even per system (Wayland / Xlib / Xcb). Enable whichever the running
+        // system provides instead of hard-requiring one. VK_KHR_display / VK_KHR_display_swapchain
         // are for direct-to-display rendering and are not exposed by typical
         // desktop drivers (e.g. Mesa RADV), so requiring them filters out every
         // GPU and must not be done here.
-        optionalInstanceExtensions.push_back("VK_KHR_wayland_surface");
-        optionalInstanceExtensions.push_back("VK_KHR_xlib_surface");
-        optionalInstanceExtensions.push_back("VK_KHR_xcb_surface");
+#ifdef _WIN32
+        const std::vector<const char*> platformSurfaceExtensions = { "VK_KHR_win32_surface" };
+#else
+        const std::vector<const char*> platformSurfaceExtensions = {
+            "VK_KHR_wayland_surface",
+            "VK_KHR_xlib_surface",
+            "VK_KHR_xcb_surface"
+        };
 #endif
-        inst->requiredDeviceExtensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
 #endif // GPU_SURFACE_EXTENSION
 #ifdef GPU_RAY_TRACING_EXTENSION
         inst->requiredDeviceExtensions.push_back(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
@@ -476,6 +491,19 @@ struct VulkanInstance
         auto systemInfoRet = vkb::SystemInfo::get_system_info();
         if (systemInfoRet.has_value())
         {
+#ifdef GPU_SURFACE_EXTENSION
+            if (systemInfoRet->is_extension_available(VK_KHR_SURFACE_EXTENSION_NAME))
+            {
+                for (const char* ext : platformSurfaceExtensions)
+                {
+                    if (systemInfoRet->is_extension_available(ext))
+                    {
+                        requiredInstanceExtensions.push_back(ext);
+                        inst->windowing = true;
+                    }
+                }
+            }
+#endif // GPU_SURFACE_EXTENSION
             for (const char* ext : optionalInstanceExtensions)
             {
                 if (systemInfoRet->is_extension_available(ext))
@@ -483,6 +511,21 @@ struct VulkanInstance
                     requiredInstanceExtensions.push_back(ext);
                 }
             }
+        }
+
+        if (inst->windowing)
+        {
+            requiredInstanceExtensions.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
+            inst->requiredDeviceExtensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+        }
+        else
+        {
+            // No window system (a headless host, or a Vulkan loader or driver
+            // built without WSI): offscreen rendering still works, but
+            // vk-bootstrap fails to build an instance without surface
+            // extensions unless told it is headless. VK_KHR_swapchain depends
+            // on VK_KHR_surface, so it is not asked for either.
+            instanceBuilder.set_headless(true);
         }
 
         // Validation is opt-in via NGAPI_VALIDATION (the test harness sets it):
@@ -640,11 +683,7 @@ struct VulkanDevice
         VulkanDevice* vulkanDevice = new VulkanDevice();
         vulkanDevice->inst = vulkanInstance;
 
-        vkb::PhysicalDeviceSelector deviceSelector{ vulkanInstance->instance };
-        auto physicalDevicesRet = deviceSelector
-                                      .add_required_extensions(vulkanInstance->requiredDeviceExtensions)
-                                      .defer_surface_initialization()
-                                      .select_devices();
+        auto physicalDevicesRet = vulkanInstance->selectDevices();
         if (!physicalDevicesRet.has_value() || deviceIndex >= physicalDevicesRet.value().size())
         {
             delete vulkanDevice;
@@ -1309,11 +1348,7 @@ static void gpuPopulateDeviceDescs()
         return;
     }
 
-    vkb::PhysicalDeviceSelector deviceSelector{ vulkanInstance->instance };
-    auto physicalDevicesRet = deviceSelector
-                                  .add_required_extensions(vulkanInstance->requiredDeviceExtensions)
-                                  .defer_surface_initialization()
-                                  .select_devices();
+    auto physicalDevicesRet = vulkanInstance->selectDevices();
 
     if (!physicalDevicesRet.has_value())
     {
@@ -1458,7 +1493,17 @@ void* gpuMallocHidden(VulkanDevice* vulkanDevice, size_t bytes, size_t align, ME
             // The descriptor heaps: few, made once, with usages of their own: allocations of their own.
             VkDeviceSize shift = 0;
             auto alloc = vulkanDevice->createAllocation(bytes, usage, properties, align, &shift);
-            return alloc.ptr ? static_cast<uint8_t*>(alloc.ptr) + shift : nullptr;
+            if (alloc.ptr == nullptr)
+            {
+                return nullptr;
+            }
+            // Vulkan doesn't clear memory, and on descriptor-patching devices
+            // every entry of a bound heap is read, written by the app or not:
+            // garbage there would send the patch shader out of bounds. Zeros
+            // are a valid entry. The whole buffer, alignment slack included,
+            // because the patch pass runs to its end.
+            memset(alloc.ptr, 0, alloc.size);
+            return static_cast<uint8_t*>(alloc.ptr) + shift;
         }
         Allocation block;
         VkDeviceSize offset = 0;

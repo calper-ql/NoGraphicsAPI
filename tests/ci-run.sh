@@ -49,6 +49,16 @@ for t in test_api test_heaps test_compute test_graphics test_raytracing test_msd
     fi
 done
 
+# Without a window system (no surface extensions) offscreen work must still run.
+echo "==> test_api without window-system extensions"
+if ! no_wsi_out="$(LD_PRELOAD="$(find "$BUILD" -name libno_wsi.so | head -1)" ./test_api 2>&1)"; then
+    status=1
+elif ! grep -q "no_wsi: hid" <<< "$no_wsi_out"; then
+    echo "FAIL [no_wsi]: the shim hid no surface extensions"
+    status=1
+fi
+echo "$no_wsi_out"
+
 # compile_shader's C++/GPU layout check must reject mismatched shared structs:
 # tests/layout/Mismatch.h has one of each kind the check reports.
 echo "==> test_layout_mismatch (must fail to build)"

@@ -86,10 +86,29 @@ int main(int argc, char** argv)
     texels.cpu[1] = 0xff00ff00u; // RGBA8 green
 
     constexpr uint32_t HEAP_SIZE = 16;
+
+    // Heaps come zeroed, even from memory used before: entries the app never
+    // writes are still read by the patch pass. Dirty some and free it first, so
+    // a driver that reuses memory hands it back.
+    {
+        constexpr size_t bytes = sizeof(GpuTextureDescriptor) * 1024;
+        bool zeroed = true;
+        for (uint32_t i = 0; i < 16; i++)
+        {
+            auto heap = static_cast<uint8_t*>(gpuMalloc(device, bytes, MEMORY_DESCRIPTOR));
+            for (size_t b = 0; b < bytes; b++)
+            {
+                zeroed = zeroed && heap[b] == 0;
+            }
+            memset(heap, 0xff, bytes);
+            gpuFree(device, heap);
+        }
+        check(zeroed, "MEMORY_DESCRIPTOR allocations are zeroed");
+    }
+
+    // Only the entries used below are written.
     auto heapA = static_cast<GpuTextureDescriptor*>(gpuMalloc(device, sizeof(GpuTextureDescriptor) * HEAP_SIZE, MEMORY_DESCRIPTOR));
     auto heapB = static_cast<GpuTextureDescriptor*>(gpuMalloc(device, sizeof(GpuTextureDescriptor) * HEAP_SIZE, MEMORY_DESCRIPTOR));
-    memset(heapA, 0, sizeof(GpuTextureDescriptor) * HEAP_SIZE);
-    memset(heapB, 0, sizeof(GpuTextureDescriptor) * HEAP_SIZE);
     heapA[0] = gpuTextureViewDescriptor(red.texture, {});
     heapB[0] = gpuTextureViewDescriptor(green.texture, {});
 
