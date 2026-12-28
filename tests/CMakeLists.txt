@@ -48,6 +48,25 @@ if(UNIX AND NOT APPLE)
     target_compile_definitions(test_submit PRIVATE NGAPI_TEST_WRAP_DLSYM)
 endif()
 
+# Queues of every kind, signals and timestamps; also on queues made up by a Vulkan layer.
+add_render_test(test_queues test_queues.cpp samples/common) # no golden
+if(UNIX AND NOT APPLE)
+    add_library(queues_layer MODULE queues_layer.cpp)
+    target_include_directories(queues_layer PRIVATE $<TARGET_PROPERTY:Vulkan::Vulkan,INTERFACE_INCLUDE_DIRECTORIES>)
+    target_compile_features(queues_layer PRIVATE cxx_std_20)
+    set(QUEUES_LAYER_DIR "${CMAKE_CURRENT_BINARY_DIR}/layers")
+    file(GENERATE OUTPUT "${QUEUES_LAYER_DIR}/queues_layer.json" CONTENT
+"{ \"file_format_version\": \"1.1.2\", \"layer\": { \"name\": \"VK_LAYER_NGAPI_test_queues\", \"type\": \"GLOBAL\",
+  \"library_path\": \"$<TARGET_FILE:queues_layer>\", \"api_version\": \"1.4.0\",
+  \"implementation_version\": \"1\", \"description\": \"Queues the driver doesn't have\" } }
+")
+    add_dependencies(test_queues queues_layer)
+    target_link_libraries(test_queues PRIVATE ${CMAKE_DL_LIBS})
+    target_compile_definitions(test_queues PRIVATE
+        NGAPI_TEST_QUEUES_LAYER="$<TARGET_FILE:queues_layer>"
+        NGAPI_TEST_QUEUES_LAYER_DIR="${QUEUES_LAYER_DIR}")
+endif()
+
 # gpuMalloc's pools. RangeAllocator is internal to the library.
 add_executable(test_memory test_memory.cpp)
 target_link_libraries(test_memory PRIVATE test-common)

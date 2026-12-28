@@ -483,6 +483,12 @@ struct GpuIndirectDrawArgs
     uint32_t firstInstance;
 };
 
+enum QUEUE
+{
+    QUEUE_GRAPHICS, // everything
+    QUEUE_COMPUTE,  // compute shaders, acceleration structures and copies
+    QUEUE_TRANSFER  // copies
+};
 struct GpuDeviceDesc
 {
     char name[256];
@@ -490,6 +496,7 @@ struct GpuDeviceDesc
     uint64_t dedicatedMemory;
     bool discrete;
     bool cooperativeMatrix; // optional: shaders using cooperative matrices (CoopMat) need it
+    float timestampPeriod;  // nanoseconds per step of gpuWriteTimestamp
 };
 
 struct GpuDeviceOptions
@@ -669,7 +676,9 @@ void gpuFreeBlendState(GpuBlendState state);
 // takes no locks. Externally synchronized (one thread at a time): each
 // individual command buffer, each swapchain, and instance/device
 // creation/destruction. See docs/multithreading.md.
-GpuQueue gpuCreateQueue(GpuDevice device);
+
+// The next best queue if the device has none of that kind.
+GpuQueue gpuCreateQueue(GpuDevice device, QUEUE kind = QUEUE_GRAPHICS);
 void gpuDestroyQueue(GpuQueue queue);
 GpuCommandBuffer gpuStartCommandRecording(GpuQueue queue);
 // RESULT_FAILURE if the driver is out of memory or the device is lost, and on stderr which. The command
@@ -680,6 +689,9 @@ RESULT gpuSubmit(GpuQueue queue, Span<GpuCommandBuffer> commandBuffers, GpuSemap
 GpuSemaphore gpuCreateSemaphore(GpuDevice device, uint64_t initValue);
 // RESULT_FAILURE if the timeout expires (or the device is lost) first.
 RESULT gpuWaitSemaphore(GpuSemaphore sema, uint64_t value, uint64_t timeout = UINT64_MAX);
+// The same for a queue: what is submitted to it from now on starts when the semaphore is that high,
+// and sees everything written until then. RESULT_FAILURE if nothing submitted so far gets it there.
+RESULT gpuWaitSemaphore(GpuQueue queue, GpuSemaphore sema, uint64_t value);
 
 // Profiling (Vega: the app's frame profiler, docs/profiling.md): `begin` and `end` are called round
 // the calls that can take a while -- memory, textures, pipelines, acceleration structures, submits,
@@ -699,8 +711,15 @@ void gpuBlitTexture(GpuCommandBuffer cb, GpuTexture destTexture, GpuTexture srcT
 void gpuSetActiveTextureHeapPtr(GpuCommandBuffer cb, void* ptrGpu);
 
 void gpuBarrier(GpuCommandBuffer cb, STAGE before, STAGE after, HAZARD_FLAGS hazards = HAZARD_NONE);
+// A gpuBarrier in two halves: the wait is for what was recorded before the signal, and not for what came
+// in between. ptrGpu only tells signals apart: Vulkan can't wait for memory, so nothing is written there.
+// A signal from another command buffer, submitted earlier to the same queue, is waited for as by gpuBarrier.
 void gpuSignalAfter(GpuCommandBuffer cb, STAGE before, void* ptrGpu, uint64_t value, SIGNAL signal);
 void gpuWaitBefore(GpuCommandBuffer cb, STAGE after, void* ptrGpu, uint64_t value, OP op, HAZARD_FLAGS hazards = HAZARD_NONE, uint64_t mask = ~0);
+
+// Writes the time to *ptrGpu, a uint64_t, when everything before it has finished. It is there once the
+// command buffer is done. Outside render passes, and not on a transfer queue.
+void gpuWriteTimestamp(GpuCommandBuffer cb, void* ptrGpu);
 
 // No-ops unless the NGAPI_MARKERS environment variable is set at device creation
 void gpuBeginMarker(GpuCommandBuffer cb, const char* name, float3 color = { 1.f, 1.f, 1.f });
@@ -740,8 +759,8 @@ GpuSwapchain gpuCreateSwapchain(GpuDevice device, GpuSurface surface, uint32_t i
 void gpuDestroySwapchain(GpuSwapchain swapchain);
 
 GpuTextureDesc gpuSwapchainDesc(GpuSwapchain swapchain);
-// The next image to draw to, until gpuPresent. It may still be on screen: the next gpuSubmit, from
-// whichever thread, makes the GPU wait until it isn't.
+// The next image to draw to, until gpuPresent, on the graphics queue. It may still be on screen: the
+// next gpuSubmit there, from whichever thread, makes the GPU wait until it isn't.
 GpuTexture gpuSwapchainImage(GpuSwapchain swapchain);
 
 void gpuPresent(GpuSwapchain swapchain, GpuSemaphore sema, uint64_t value);

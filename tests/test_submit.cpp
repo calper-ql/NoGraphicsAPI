@@ -27,10 +27,12 @@ namespace
     PFN_vkGetInstanceProcAddr realGetInstanceProcAddr = nullptr;
     PFN_vkGetDeviceProcAddr realGetDeviceProcAddr = nullptr;
     PFN_vkQueueSubmit2 realQueueSubmit2 = nullptr;
+    std::atomic<uint32_t> submitWaits = 0; // of the last one
 
     VKAPI_ATTR VkResult VKAPI_CALL queueSubmit2(VkQueue queue, uint32_t count, const VkSubmitInfo2* submits, VkFence fence)
     {
         const VkResult result = submitResult;
+        submitWaits = submits->waitSemaphoreInfoCount;
         return result == VK_SUCCESS ? realQueueSubmit2(queue, count, submits, fence) : result;
     }
 
@@ -276,9 +278,12 @@ namespace
         check(realQueueSubmit2 != nullptr && result == RESULT_FAILURE && worker.submitNothing() == RESULT_FAILURE &&
                   gpuWaitSemaphore(worker.semaphore, 1, 0) == RESULT_FAILURE,
               "gpuSubmit tells when a submission fails");
+        gpuWaitSemaphore(worker.queue, worker.semaphore, 0);
+        const bool waited = worker.submitNothing() == RESULT_FAILURE && submitWaits == 1;
         gpuDestroyTexture(destroyed); // would wait forever for a submission that never was
         submitResult = VK_SUCCESS;
         check(worker.works(kept, 2), "a texture created before a failed submission is set up by the next");
+        check(waited && submitWaits == 1 && worker.submitNothing() == RESULT_SUCCESS && submitWaits == 0, "which also waits for what the failed one would have waited for");
 
         // As with a GPU that crashed: said once, returned every time.
         submitResult = VK_ERROR_DEVICE_LOST;

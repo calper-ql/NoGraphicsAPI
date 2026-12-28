@@ -156,17 +156,21 @@ int main(int argc, char** argv)
                 }
             };
 
-            // Submissions from another thread may take the wait for the image along.
+            // Submissions from another thread may take the wait for the image along,
+            // but not those to another queue.
             std::atomic<bool> done = false;
             std::thread other([&]
                               {
                                   auto ownSemaphore = gpuCreateSemaphore(device, 0);
+                                  auto compute = gpuCreateQueue(device, QUEUE_COMPUTE);
                                   for (uint64_t value = 1; !done; value++)
                                   {
-                                      auto cb = gpuStartCommandRecording(queue);
-                                      gpuSubmit(queue, Span<GpuCommandBuffer>(&cb, 1), ownSemaphore, value);
+                                      const GpuQueue either = value % 2 == 0 ? queue : compute;
+                                      auto cb = gpuStartCommandRecording(either);
+                                      gpuSubmit(either, Span<GpuCommandBuffer>(&cb, 1), ownSemaphore, value);
                                       gpuWaitSemaphore(ownSemaphore, value);
                                   }
+                                  gpuDestroyQueue(compute);
                                   gpuDestroySemaphore(ownSemaphore); });
             for (int frame = 0; frame < 60; frame++)
             {

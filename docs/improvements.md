@@ -11,31 +11,23 @@ is `ngapi/include/NoGraphicsAPI_Impl.h`.
 
 | Step | What | Why then |
 | --- | --- | --- |
-| 1 | [Signal/wait and async queues](#1-synchronization-and-queues) | They need each other, so design them together |
+| 1 | [Error handling](#1-error-handling) | The largest gap left in the API |
 
-[Error handling](#2-error-handling) can go in alongside.
-
-## 1. Synchronization and queues
-
-- **Signal and wait:** `gpuSignalAfter` and `gpuWaitBefore` abort when called.
-- **Async queues:** `gpuCreateQueue` always returns the graphics queue. There is
-  no way to ask for async compute or transfer.
-- **GPU timestamps:** there is no way to time GPU work.
-
-## 2. Error handling
+## 1. Error handling
 
 - **Aborts:** the library ends the host process when creating, acquiring or
   presenting a swapchain fails. These should be reported to the caller.
 - **No detail:** pipeline creation returns `nullptr` with no reason. A message
   callback set by the app would cover this and the `stderr` output.
 
-## 3. Tests and upkeep
+## 2. Tests and upkeep
 
 - **Windows:** nothing builds there in CI.
 - **Real GPUs:** CI only runs lavapipe, which patches descriptors. The path that
   binds them directly is only covered by running the tests on real hardware. A
-  missing barrier may not show on lavapipe either.
-- **File size:** the implementation is one file of about 5,000 lines. Swapchain,
+  missing barrier may not show on lavapipe either. It has a single queue too:
+  `tests/queues_layer.cpp` makes up others, but they don't run at the same time.
+- **File size:** the implementation is one file of about 5,600 lines. Swapchain,
   ray tracing, memory and pipelines would split out cleanly.
 - **Comments:** some are written for one application and point to a
   `docs/profiling.md` that isn't in this repository.

@@ -8,10 +8,10 @@ findings below it are now **implemented** on this branch. Status of each:
 | §1 single `VkCommandPool` | Each `GpuCommandBuffer` owns a transient pool, created in `gpuStartCommandRecording` and destroyed when its submission retires. Recording takes no locks. What the library records itself, to set up new textures and to present, comes from the same recycled pools. |
 | §2 `allocations` vector | `std::shared_mutex`: shared lock for `findAllocation`, exclusive for create/free. |
 | §3 `currentPipeline` map | Moved into `GpuCommandBuffer_T`. |
-| §4 queue submission/retirement | `submitMutex` serializes `vkQueueSubmit2`, the present transition + present, waiting for the device to be idle, and the retirement map (now pools, not buffers). New textures are listed under a mutex of their own, and the next submission from any thread sets them up. `gpuWaitSemaphore` collects retired pools under the lock and destroys them outside it. |
+| §4 queue submission/retirement | `submitMutex` serializes `vkQueueSubmit2`, the present transition + present, waiting for the device to be idle, and what each queue still uses (now pools, not buffers), for all queues. New textures are listed under a mutex of their own, and the next submission from any thread sets them up. Retired pools are collected under the lock and reset outside it. |
 | §5 lazy init | Everything is created eagerly in `gpuCreateDevice` (`initDeviceResources`); the descriptor-view counters are atomics. |
 | §6 static-sampler dedup | `samplerMutex` around slot lookup/creation. |
-| §7 `acquireFence` | Gone: acquiring an image signals a semaphore, which the next submission from any thread waits for. Instance/device lifecycle and per-swapchain use are documented as externally synchronized. |
+| §7 `acquireFence` | Gone: acquiring an image signals a semaphore, which the next submission to the graphics queue waits for, from any thread. Instance/device lifecycle and per-swapchain use are documented as externally synchronized. |
 
 The contract (also in `NoGraphicsAPI_Impl.h`): creation/destruction and queue
 operations are thread-safe; recording is parallel across command buffers; a
@@ -44,15 +44,15 @@ Measured on an RX 9070 XT (RADV, 9800X3D, 8 cores), recording streams of
 stable across runs (with validation enabled the same measurement was
 12µs/command and 0.2–1.9× run-to-run).
 
-Command pools are also recycled through a per-device free-list (reset, not
+Command pools are also recycled through a free-list for each queue (reset, not
 destroyed, at retirement) so steady-state recording allocates nothing through
 the driver.
 
 ## Known limits
 
 - **Descriptor patching devices** (descriptor size ≠ 32, e.g. lavapipe): the
-  patch *destination* heaps are device-global. Each heap bind's patch first
-  waits for every earlier shader read on the queue, so submissions no longer
+  patch *destination* heaps are shared by everything on a queue. Each heap
+  bind's patch first waits for every earlier shader read on the queue, so submissions no longer
   race on them, but on these devices each heap bind drains the shader stages.
   Per-submission patch buffers would remove that stall — deferred until a
   patching device matters for performance.

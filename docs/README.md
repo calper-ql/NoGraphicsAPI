@@ -9,7 +9,7 @@ then read the guides in this order.
 | [Textures](textures.md) | Every type, mips, copies, views, formats, the texture heap |
 | [Samplers](samplers.md) | Declaring samplers in shader code |
 | [Drawing](drawing.md) | Pipelines, render passes, depth, stencil, blending, indirect draws, meshlets, windows |
-| [Synchronization](synchronization.md) | Submitting work, waiting for it, frames in flight, barriers |
+| [Synchronization](synchronization.md) | Submitting work, waiting for it, frames in flight, more queues, barriers, timing |
 | [Ray tracing](raytracing.md) | Building acceleration structures and tracing rays |
 | [Multithreading](multithreading.md) | What can be called from which thread, and how that was made to work |
 | [Planned improvements](improvements.md) | What is still missing, and the order to do it in |

@@ -80,6 +80,7 @@ struct TextureView
     // sampled or (writable) storage descriptor array.
     uint32_t patchSlot = UINT32_MAX;
 };
+struct DeviceQueue;
 struct GpuTexture_T
 {
     GpuTextureDesc desc = {};
@@ -92,9 +93,11 @@ struct GpuTexture_T
     // automatically. Images rest in VK_IMAGE_LAYOUT_GENERAL; only swapchain
     // images move to PRESENT_SRC for presentation.
     VkImageLayout currentLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    // Where VulkanDevice::progress is once the GPU is done setting the texture
-    // up; 0 until that has been submitted.
+    // The queue that sets the texture up, and where its DeviceQueue::progress is
+    // once that is done; 0 until it has been submitted.
     std::atomic<uint64_t> setUpAt = 0;
+    DeviceQueue* setUpOn = nullptr;
+    bool swapchain = false; // one of a swapchain's images, which only the graphics queue can use
     // The views shaders were given descriptors of. They live as long as the
     // texture, as a heap may refer to them; asking again finds the same one.
     std::mutex viewsMutex;
@@ -113,20 +116,70 @@ struct GpuBlendState_T
 {
     GpuBlendDesc desc;
 };
+// A command buffer with a pool of its own, so that recording needs no locks (Vulkan
+// command pools are externally synchronized, also while recording), and what its
+// commands need. Reset and used again, with all of it, once the GPU is done: making new
+// ones hammers lock-guarded allocation caches inside drivers.
+struct CommandPool
+{
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandBuffer commandBuffer = VK_NULL_HANDLE;
+    std::vector<VkEvent> events;         // gpuSignalAfter's, one for each
+    std::vector<VkQueryPool> timestamps; // gpuWriteTimestamp's, with timestampsPerPool in each
+};
+static constexpr uint32_t timestampsPerPool = 64;
+
+// One of the device's queues, which can be more than one QUEUE.
+struct DeviceQueue
+{
+    VkQueue queue = VK_NULL_HANDLE;
+    uint32_t family = 0;
+    uint32_t index = 0; // in the family
+    bool timestamps = false;
+    std::vector<CommandPool> freePools; // guarded by poolFreeListMutex
+
+    // The rest is guarded by submitMutex. A timeline that goes up by one with each
+    // submission, to know when what it used is free again.
+    VkSemaphore progress = VK_NULL_HANDLE;
+    uint64_t submitted = 0;
+    struct InUse
+    {
+        uint64_t until; // progress
+        CommandPool pool;
+        VkSemaphore acquire;
+    };
+    std::deque<InUse> inUse;
+    std::vector<VkSemaphoreSubmitInfo> waits; // gpuWaitSemaphore's, for the next submission
+    // The last submission that set up textures, and which of other queues' this one has
+    // waited for.
+    uint64_t setUp = 0;
+    std::map<DeviceQueue*, uint64_t> waitedForSetUp;
+
+    // Descriptor-patching devices only: the texture heap that is bound, sampled and
+    // (writable) storage, as the device wants it. Each heap bind overwrites it once
+    // the queue is done with the last one, so no two queues can share it.
+    void* patchedDescriptors = nullptr;
+    void* rwPatchedDescriptors = nullptr;
+};
+// Stages, and how they use memory.
+struct Accesses
+{
+    VkPipelineStageFlags2 stages = 0;
+    VkAccessFlags2 access = 0;
+};
 struct GpuQueue_T
 {
-    VkQueue queue;
+    DeviceQueue* queue;
     GpuDevice device;
+    QUEUE kind; // as asked for: the queue may be able to do more
 };
 struct GpuCommandBuffer_T
 {
     VkCommandBuffer commandBuffer;
     GpuDevice device;
-    // Each command buffer owns its pool so recording needs no cross-thread
-    // synchronization (Vulkan command pools are externally synchronized,
-    // including during vkCmd* recording). The pool is destroyed when the
-    // submission it went into is retired by gpuWaitSemaphore.
-    VkCommandPool pool = VK_NULL_HANDLE;
+    DeviceQueue* queue;
+    QUEUE kind;
+    CommandPool pool; // the command buffer's; free again when its submission is done
     // Recording-local state; a command buffer is owned by one thread at a time.
     GpuPipeline currentPipeline = nullptr;
     // The compute bind point's pipeline, restored after descriptor patching
@@ -135,11 +188,25 @@ struct GpuCommandBuffer_T
     GpuPipeline computePipeline = nullptr;
     std::optional<GpuBlendDesc> blend; // gpuSetBlendState's
     uint2 targetSize = { 0, 0 };       // the render pass's; zero outside one
+    // Which textures have to be set up before it runs: any, or those it copies and draws to.
+    bool usesTextureHeap = false;
+    std::vector<GpuTexture> textures;
+    struct Signal
+    {
+        VkEvent event; // null: waiting for it waits for everything
+        Accesses before;
+        void* ptrGpu;
+        uint64_t value;
+        SIGNAL signal;
+    };
+    std::vector<Signal> signals;
+    std::vector<void*> timestamps; // where gpuWriteTimestamp's go
 };
 struct GpuSemaphore_T
 {
     VkSemaphore semaphore;
     GpuDevice device;
+    uint64_t submitted = 0; // what everything submitted so far gets it to; guarded by submitMutex
 };
 #ifdef GPU_SURFACE_EXTENSION
 struct GpuSurface_T
@@ -159,6 +226,7 @@ struct GpuSwapchain_T
     // retires it (resize, scale change, ...).
     VkSurfaceKHR surface = VK_NULL_HANDLE;
     VkQueue presentQueue = VK_NULL_HANDLE;
+    uint32_t presentFamily = 0;
     uint32_t imageIndex = 0;
     GpuTextureDesc desc = {};
     std::vector<GpuTexture> images;
@@ -846,38 +914,20 @@ struct VulkanDevice
     PFN_vkCmdInsertDebugUtilsLabelEXT cmdInsertDebugUtilsLabel = nullptr;
     PFN_vkSetDebugUtilsObjectNameEXT setDebugUtilsObjectName = nullptr;
 
-    // Vulkan objects
-    VkQueue graphicsQueue = VK_NULL_HANDLE;
-    uint32_t graphicsQueueFamily = 0;
-    // Every command buffer has a pool of its own, so that recording is
-    // lock-free across threads.
-    // A retired pool is reset (keeping its driver-side memory warm) and
-    // recycled together with its command buffer instead of being destroyed;
-    // pool churn hammers lock-guarded allocation caches inside drivers.
-    struct RecycledCommandPool
-    {
-        VkCommandPool pool;
-        VkCommandBuffer commandBuffer;
-    };
-    std::map<std::pair<VkSemaphore, uint64_t>, std::vector<RecycledCommandPool>> submittedCommandPools;
-    std::vector<RecycledCommandPool> commandPoolFreeList;
+    // The queues in use, which don't move, and by QUEUE the one that does it.
+    std::deque<DeviceQueue> queues;
+    DeviceQueue* queueOf[3] = {};
+    // For memory and textures to work on all of them. A driver either lets any queue
+    // use them as they are, or has to be told the families that will.
+    std::vector<uint32_t> queueFamilies;
+    bool tellBuffersFamilies = false;
+    bool tellImagesFamilies = false;
 
-    // What the library has to do on the GPU itself, which goes along with the
-    // next submission (submitToQueue) so that nothing has to wait for it. All
+    // What the library has to do on the GPU itself, which goes along with a
+    // submission (submitToQueue) so that nothing has to wait for it. All
     // guarded by submitMutex, but newTextures.
     std::unordered_set<GpuTexture> newTextures; // still in VK_IMAGE_LAYOUT_UNDEFINED
     std::vector<VkSemaphore> acquires;          // of swapchain images; signaled when they can be drawn to
-    // A timeline of the submissions that had any, to know when what they used
-    // is free again: the app only knows about its own work.
-    VkSemaphore progress = VK_NULL_HANDLE;
-    uint64_t submittedProgress = 0;
-    struct InUse
-    {
-        uint64_t until; // progress
-        RecycledCommandPool pool;
-        VkSemaphore acquire;
-    };
-    std::deque<InUse> inUse;
     std::vector<VkSemaphore> acquireFreeList;
     std::atomic<bool> reportedLost = false;
     VkSampler defaultSampler = VK_NULL_HANDLE;
@@ -887,7 +937,7 @@ struct VulkanDevice
     VkDescriptorSetLayout samplerSetLayout;
 
     // Thread safety. submitMutex serializes the externally-synchronized
-    // VkQueue (submits, the present transition and the retirement map);
+    // VkQueues (submits, presents) and what DeviceQueue has for them;
     // newTexturesMutex is apart from it, as creating a texture shouldn't have
     // to wait for a present, and is taken after it when both are;
     // allocationsMutex guards the allocation maps (lookups dominate);
@@ -943,15 +993,92 @@ struct VulkanDevice
     uint32_t descriptorCount = 0; // of each texture heap: GpuDeviceOptions::textureHeapSize
     static constexpr uint32_t samplerCount = 1024;
     GpuPipeline patchDescriptorsPipeline = nullptr;
-    void* descriptorDataCpu = nullptr;          // the raw descriptor data, possibly out of order
-    void* rwDescriptorDataCpu = nullptr;        // the raw read/write descriptor data, possibly out of order
-    void* patchedDescriptorDataCpu = nullptr;   // the temporary patched descriptor data
-    void* rwPatchedDescriptorDataCpu = nullptr; // the temporary patched read/write descriptor data
+    void* descriptorDataCpu = nullptr;   // the raw descriptor data, possibly out of order
+    void* rwDescriptorDataCpu = nullptr; // the raw read/write descriptor data, possibly out of order
     // Slot allocation in descriptorDataCpu [0] / rwDescriptorDataCpu [1]:
     // slots are handed out once per view and returned when its texture is destroyed.
     std::mutex patchSlotMutex;
     uint32_t nextPatchSlot[2] = { 0, 0 };
     std::vector<uint32_t> freePatchSlots[2];
+
+    // Which of the device's queues to use for each QUEUE. Returns all to create.
+    std::vector<vkb::CustomQueueDescription> chooseQueues()
+    {
+        const std::vector<VkQueueFamilyProperties> families = physicalDevice.get_queue_families();
+        std::vector<uint32_t> counts(families.size(), 1); // presenting may be up to any of them
+        const auto find = [&](auto suits) -> DeviceQueue*
+        {
+            for (uint32_t i = 0; i < families.size(); i++)
+            {
+                if (suits(families[i]))
+                {
+                    queues.push_back({ .family = i, .timestamps = families[i].timestampValidBits != 0 });
+                    queueFamilies.push_back(i);
+                    return &queues.back();
+                }
+            }
+            return nullptr;
+        };
+
+        DeviceQueue* graphics = find([](const VkQueueFamilyProperties& family)
+                                     { return (family.queueFlags & VK_QUEUE_GRAPHICS_BIT) != 0; });
+        DeviceQueue* compute = find([](const VkQueueFamilyProperties& family)
+                                    { return (family.queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) == VK_QUEUE_COMPUTE_BIT; });
+        // Not one that is there for video, nor one that can't copy just any part of
+        // a texture.
+        DeviceQueue* transfer = find([](const VkQueueFamilyProperties& family)
+                                     {
+                                         const VkExtent3D& granularity = family.minImageTransferGranularity;
+                                         return (family.queueFlags & VK_QUEUE_TRANSFER_BIT) &&
+                                                !(family.queueFlags & ~(VK_QUEUE_TRANSFER_BIT | VK_QUEUE_SPARSE_BINDING_BIT | VK_QUEUE_PROTECTED_BIT)) &&
+                                                granularity.width == 1 && granularity.height == 1 && granularity.depth == 1; });
+        if (transfer == nullptr && compute != nullptr && families[compute->family].queueCount > 1)
+        {
+            counts[compute->family] = 2;
+            queues.push_back({ .family = compute->family, .index = 1, .timestamps = compute->timestamps });
+            transfer = &queues.back();
+        }
+        queueOf[QUEUE_GRAPHICS] = graphics;
+        queueOf[QUEUE_COMPUTE] = compute != nullptr ? compute : graphics;
+        queueOf[QUEUE_TRANSFER] = transfer != nullptr ? transfer : queueOf[QUEUE_COMPUTE];
+
+        std::vector<vkb::CustomQueueDescription> descriptions;
+        for (uint32_t i = 0; i < families.size(); i++)
+        {
+            descriptions.push_back(vkb::CustomQueueDescription(i, std::vector<float>(counts[i], 1.0f)));
+        }
+        return descriptions;
+    }
+
+    // Whether textures can be used by all queues as they are, which VK_KHR_maintenance9
+    // tells. (Memory always can with it.)
+    bool sharesImages()
+    {
+#ifdef VK_KHR_maintenance9
+        uint32_t count = 0;
+        vulkanInstance->instanceDispatchTable.getPhysicalDeviceQueueFamilyProperties2(physicalDevice, &count, nullptr);
+        std::vector<VkQueueFamilyOwnershipTransferPropertiesKHR> transfers(count, { .sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_OWNERSHIP_TRANSFER_PROPERTIES_KHR });
+        std::vector<VkQueueFamilyProperties2> properties(count, { .sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2 });
+        for (uint32_t i = 0; i < count; i++)
+        {
+            properties[i].pNext = &transfers[i];
+        }
+        vulkanInstance->instanceDispatchTable.getPhysicalDeviceQueueFamilyProperties2(physicalDevice, &count, properties.data());
+        for (uint32_t from : queueFamilies)
+        {
+            for (uint32_t to : queueFamilies)
+            {
+                if (from != to && !(transfers[from].optimalImageTransferToQueueFamilies & (1u << to)))
+                {
+                    return false;
+                }
+            }
+        }
+        return true;
+#else
+        return false;
+#endif
+    }
 
     static VulkanDevice* createVulkan(uint32_t deviceIndex, const GpuDeviceOptions& options)
     {
@@ -1093,7 +1220,30 @@ struct VulkanDevice
             vulkanDevice->physicalDevice.enable_extension_if_present(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
         }
 
+        const std::vector<vkb::CustomQueueDescription> queueDescriptions = vulkanDevice->chooseQueues();
+        const bool severalFamilies = vulkanDevice->queueFamilies.size() > 1;
+        vulkanDevice->tellBuffersFamilies = severalFamilies;
+        vulkanDevice->tellImagesFamilies = severalFamilies;
+#ifdef VK_KHR_maintenance9
+        VkPhysicalDeviceMaintenance9FeaturesKHR maintenance9Features = {};
+        maintenance9Features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_9_FEATURES_KHR;
+        maintenance9Features.maintenance9 = VK_TRUE;
+        const bool maintenance9 = severalFamilies && vulkanDevice->physicalDevice.enable_extension_if_present(VK_KHR_MAINTENANCE_9_EXTENSION_NAME);
+        if (maintenance9)
+        {
+            vulkanDevice->tellBuffersFamilies = false;
+            vulkanDevice->tellImagesFamilies = !vulkanDevice->sharesImages();
+        }
+#endif
+
         vkb::DeviceBuilder deviceBuilder{ vulkanDevice->physicalDevice };
+        deviceBuilder.custom_queue_setup(queueDescriptions);
+#ifdef VK_KHR_maintenance9
+        if (maintenance9)
+        {
+            deviceBuilder.add_pNext(&maintenance9Features);
+        }
+#endif
         deviceBuilder
             .add_pNext(&physicalDeviceVulkan12Features)
             .add_pNext(&physicalDeviceVulkan13Features)
@@ -1136,16 +1286,17 @@ struct VulkanDevice
             vulkanDevice->setDebugUtilsObjectName = reinterpret_cast<PFN_vkSetDebugUtilsObjectNameEXT>(getDeviceProcAddr(vkDevice, "vkSetDebugUtilsObjectNameEXT"));
         }
 
-        vulkanDevice->graphicsQueueFamily = vulkanDevice->device.get_queue_index(vkb::QueueType::graphics).value();
-        vulkanDevice->graphicsQueue = vulkanDevice->device.get_queue(vkb::QueueType::graphics).value();
-
         VkSemaphoreTypeCreateInfo timelineInfo = {};
         timelineInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
         timelineInfo.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
         VkSemaphoreCreateInfo progressInfo = {};
         progressInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
         progressInfo.pNext = &timelineInfo;
-        vulkanDevice->dispatchTable.createSemaphore(&progressInfo, nullptr, &vulkanDevice->progress);
+        for (DeviceQueue& queue : vulkanDevice->queues)
+        {
+            vulkanDevice->dispatchTable.getDeviceQueue(queue.family, queue.index, &queue.queue);
+            vulkanDevice->dispatchTable.createSemaphore(&progressInfo, nullptr, &queue.progress);
+        }
 
         VkSamplerCreateInfo samplerInfo{};
         samplerInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
@@ -1167,31 +1318,32 @@ struct VulkanDevice
     {
         dispatchTable.deviceWaitIdle();
 
-        for (auto& [key, pools] : submittedCommandPools)
+        for (DeviceQueue& queue : queues)
         {
-            for (auto& recycled : pools)
+            for (auto& used : queue.inUse)
             {
-                dispatchTable.destroyCommandPool(recycled.pool, nullptr);
+                queue.freePools.push_back(std::move(used.pool));
+                dispatchTable.destroySemaphore(used.acquire, nullptr);
             }
+            for (CommandPool& pool : queue.freePools)
+            {
+                dispatchTable.destroyCommandPool(pool.pool, nullptr);
+                for (VkEvent event : pool.events)
+                {
+                    dispatchTable.destroyEvent(event, nullptr);
+                }
+                for (VkQueryPool timestamps : pool.timestamps)
+                {
+                    dispatchTable.destroyQueryPool(timestamps, nullptr);
+                }
+            }
+            dispatchTable.destroySemaphore(queue.progress, nullptr);
         }
-        submittedCommandPools.clear();
-        for (auto& recycled : commandPoolFreeList)
-        {
-            dispatchTable.destroyCommandPool(recycled.pool, nullptr);
-        }
-        commandPoolFreeList.clear();
-        for (auto& used : inUse)
-        {
-            dispatchTable.destroyCommandPool(used.pool.pool, nullptr);
-            dispatchTable.destroySemaphore(used.acquire, nullptr);
-        }
-        inUse.clear();
         for (auto semaphore : acquireFreeList)
         {
             dispatchTable.destroySemaphore(semaphore, nullptr);
         }
         acquireFreeList.clear();
-        dispatchTable.destroySemaphore(progress, nullptr);
 
         if (patchDescriptorsPipeline != nullptr)
         {
@@ -1217,8 +1369,11 @@ struct VulkanDevice
         };
         freeOwn(descriptorDataCpu);
         freeOwn(rwDescriptorDataCpu);
-        freeOwn(patchedDescriptorDataCpu);
-        freeOwn(rwPatchedDescriptorDataCpu);
+        for (DeviceQueue& queue : queues)
+        {
+            freeOwn(queue.patchedDescriptors);
+            freeOwn(queue.rwPatchedDescriptors);
+        }
 
         if (samplerDescriptors.buffer != VK_NULL_HANDLE)
         {
@@ -1325,8 +1480,9 @@ struct VulkanDevice
         bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
         bufferInfo.size = room;
         bufferInfo.usage = usage;
-        bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-        bufferInfo.queueFamilyIndexCount = 0;
+        bufferInfo.sharingMode = tellBuffersFamilies ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE;
+        bufferInfo.queueFamilyIndexCount = tellBuffersFamilies ? static_cast<uint32_t>(queueFamilies.size()) : 0;
+        bufferInfo.pQueueFamilyIndices = queueFamilies.data();
         if (dispatchTable.createBuffer(&bufferInfo, nullptr, &alloc.buffer) != VK_SUCCESS)
         {
             return {};
@@ -1543,7 +1699,7 @@ struct VulkanDevice
         VkImageFormatListCreateInfo formatList = {};
         VkFormat formats[2] = {};
 
-        explicit ImageInfo(const GpuTextureDesc& desc)
+        ImageInfo(const VulkanDevice& device, const GpuTextureDesc& desc)
         {
             const FormatInfo& format = formatInfo(desc.format);
             image.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -1555,7 +1711,9 @@ struct VulkanDevice
             image.format = format.vkFormat;
             image.tiling = VK_IMAGE_TILING_OPTIMAL;
             image.usage = gpuGpuUsageToVkUsage(desc.usage);
-            image.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            image.sharingMode = device.tellImagesFamilies ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE;
+            image.queueFamilyIndexCount = device.tellImagesFamilies ? static_cast<uint32_t>(device.queueFamilies.size()) : 0;
+            image.pQueueFamilyIndices = device.queueFamilies.data();
             image.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
             if (isCube(desc.type))
             {
@@ -1639,7 +1797,7 @@ struct VulkanDevice
             return "the device has no cube arrays";
         }
 
-        const ImageInfo info(desc);
+        const ImageInfo info(*this, desc);
         VkPhysicalDeviceImageFormatInfo2 query = {};
         query.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2;
         query.pNext = info.image.pNext;
@@ -1670,7 +1828,7 @@ struct VulkanDevice
     // Null when the driver is out of memory.
     VkImage createImage(const GpuTextureDesc& desc)
     {
-        const ImageInfo info(desc);
+        const ImageInfo info(*this, desc);
         VkImage image = VK_NULL_HANDLE;
         return dispatchTable.createImage(&info.image, nullptr, &image) == VK_SUCCESS ? image : VK_NULL_HANDLE;
     }
@@ -1906,6 +2064,7 @@ static void gpuPopulateDeviceDescs()
         desc.dedicatedMemory = dedicatedMemory;
         desc.discrete = (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
         desc.cooperativeMatrix = supportsCooperativeMatrix(devices[i]);
+        desc.timestampPeriod = props.limits.timestampPeriod;
         vulkanInstance->deviceDescs.push_back(desc);
     }
 }
@@ -2299,7 +2458,7 @@ GpuTexture gpuCreateTexture(GpuDevice device, GpuTextureDesc desc, void* ptrGpu)
     GpuTexture texture = newTexture(desc, image, device);
 
     // The next submission starts by moving the image out of UNDEFINED into its
-    // resting layout (see submitToQueue): using it in UNDEFINED hangs the GPU on
+    // resting layout (see gpuSubmit): using it in UNDEFINED hangs the GPU on
     // drivers that honour layouts (RADV). Whatever uses the texture is submitted
     // after this, so command buffers can take that as done.
     texture->currentLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -2365,12 +2524,12 @@ static void waitForSetUp(VulkanDevice* vulkanDevice, GpuTexture texture)
     }
 
     uint64_t done = 0;
-    if (vulkanDevice->dispatchTable.getSemaphoreCounterValue(vulkanDevice->progress, &done) != VK_SUCCESS || done < setUpAt)
+    if (vulkanDevice->dispatchTable.getSemaphoreCounterValue(texture->setUpOn->progress, &done) != VK_SUCCESS || done < setUpAt)
     {
         VkSemaphoreWaitInfo waitInfo = {};
         waitInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
         waitInfo.semaphoreCount = 1;
-        waitInfo.pSemaphores = &vulkanDevice->progress;
+        waitInfo.pSemaphores = &texture->setUpOn->progress;
         waitInfo.pValues = &setUpAt;
         vulkanDevice->dispatchTable.waitSemaphores(&waitInfo, UINT64_MAX);
     }
@@ -2819,7 +2978,8 @@ GpuPipeline gpuCreateComputePipeline(GpuDevice device, ByteSpan computeIR, const
 // Everything here used to be created lazily on first use — including inside
 // command recording. Creating it all at device creation removes that whole
 // class of cross-thread first-use races; the sizes are bounded by
-// descriptorCount, so eager creation costs a few fixed buffers.
+// descriptorCount, so eager creation costs a few fixed buffers. (What each queue
+// has of its own is up to gpuCreateQueue.)
 void initDeviceResources(GpuDevice device)
 {
     VulkanDevice* vulkanDevice = device->vulkanDevice;
@@ -2833,10 +2993,6 @@ void initDeviceResources(GpuDevice device)
             gpuMallocHidden(vulkanDevice, props.sampledImageDescriptorSize * vulkanDevice->descriptorCount, GPU_DEFAULT_ALIGNMENT, MEMORY_DEFAULT);
         vulkanDevice->rwDescriptorDataCpu =
             gpuMallocHidden(vulkanDevice, props.storageImageDescriptorSize * vulkanDevice->descriptorCount, GPU_DEFAULT_ALIGNMENT, MEMORY_DEFAULT);
-        vulkanDevice->patchedDescriptorDataCpu =
-            gpuMallocHidden(vulkanDevice, props.sampledImageDescriptorSize * vulkanDevice->descriptorCount, props.descriptorBufferOffsetAlignment, MEMORY_DESCRIPTOR);
-        vulkanDevice->rwPatchedDescriptorDataCpu =
-            gpuMallocHidden(vulkanDevice, props.storageImageDescriptorSize * vulkanDevice->descriptorCount, props.descriptorBufferOffsetAlignment, MEMORY_DESCRIPTOR);
 
         // Embedded at build time (PatchDescriptorsSpv.h) so the library works
         // without a .spv file on disk; copied because ByteSpan is non-const.
@@ -3117,11 +3273,23 @@ void gpuFreeBlendState(GpuBlendState state)
     }
 }
 
-GpuQueue gpuCreateQueue(GpuDevice device)
+GpuQueue gpuCreateQueue(GpuDevice device, QUEUE kind)
 {
     VulkanDevice* vulkanDevice = device->vulkanDevice;
-    GpuQueue queue = new GpuQueue_T{ vulkanDevice->graphicsQueue, device };
-    return queue;
+    DeviceQueue* queue = vulkanDevice->queueOf[kind];
+    if (kind != QUEUE_TRANSFER && vulkanDevice->descriptorsNeedPatching())
+    {
+        std::lock_guard lock(vulkanDevice->submitMutex);
+        if (queue->patchedDescriptors == nullptr)
+        {
+            const auto& props = vulkanDevice->descriptorBufferProperties;
+            queue->patchedDescriptors =
+                gpuMallocHidden(vulkanDevice, props.sampledImageDescriptorSize * vulkanDevice->descriptorCount, props.descriptorBufferOffsetAlignment, MEMORY_DESCRIPTOR);
+            queue->rwPatchedDescriptors =
+                gpuMallocHidden(vulkanDevice, props.storageImageDescriptorSize * vulkanDevice->descriptorCount, props.descriptorBufferOffsetAlignment, MEMORY_DESCRIPTOR);
+        }
+    }
+    return new GpuQueue_T{ queue, device, kind };
 }
 
 void gpuDestroyQueue(GpuQueue queue)
@@ -3174,66 +3342,79 @@ static void setDepthStencil(GpuCommandBuffer cb, const GpuDepthStencilDesc& desc
     }
 }
 
-// A command buffer that has begun, with a pool of its own.
-static VulkanDevice::RecycledCommandPool beginCommandPool(VulkanDevice* vulkanDevice)
+// A command buffer that has begun, with a pool of its own: one that was used before if
+// there is any, which takes the lock once per command buffer and never per command.
+static CommandPool beginCommandPool(VulkanDevice* vulkanDevice, DeviceQueue* queue)
 {
-    // One pool per command buffer: recording threads never share a pool
-    // (pools are externally synchronized, including during vkCmd* recording).
-    // Pools are recycled through a free-list when their submission retires —
-    // the reset keeps the driver-side memory warm, and the free-list lock is
-    // taken once per command buffer, never per command.
-    VulkanDevice::RecycledCommandPool recycled = {};
+    CommandPool pool;
     {
         std::lock_guard lock(vulkanDevice->poolFreeListMutex);
-        if (!vulkanDevice->commandPoolFreeList.empty())
+        if (!queue->freePools.empty())
         {
-            recycled = vulkanDevice->commandPoolFreeList.back();
-            vulkanDevice->commandPoolFreeList.pop_back();
+            pool = std::move(queue->freePools.back());
+            queue->freePools.pop_back();
         }
     }
 
-    if (recycled.pool == VK_NULL_HANDLE)
+    if (pool.pool == VK_NULL_HANDLE)
     {
         VkCommandPoolCreateInfo poolInfo = {};
         poolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-        poolInfo.queueFamilyIndex = vulkanDevice->graphicsQueueFamily;
+        poolInfo.queueFamilyIndex = queue->family;
         poolInfo.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
-        vulkanDevice->dispatchTable.createCommandPool(&poolInfo, nullptr, &recycled.pool);
+        vulkanDevice->dispatchTable.createCommandPool(&poolInfo, nullptr, &pool.pool);
 
         VkCommandBufferAllocateInfo allocInfo = {};
         allocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-        allocInfo.commandPool = recycled.pool;
+        allocInfo.commandPool = pool.pool;
         allocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
         allocInfo.commandBufferCount = 1;
-        vulkanDevice->dispatchTable.allocateCommandBuffers(&allocInfo, &recycled.commandBuffer);
+        vulkanDevice->dispatchTable.allocateCommandBuffers(&allocInfo, &pool.commandBuffer);
     }
 
     VkCommandBufferBeginInfo beginInfo = {};
     beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vulkanDevice->dispatchTable.beginCommandBuffer(recycled.commandBuffer, &beginInfo);
-    return recycled;
+    vulkanDevice->dispatchTable.beginCommandBuffer(pool.commandBuffer, &beginInfo);
+    return pool;
 }
 
 // For pools whose command buffers the GPU is done with, or never got.
-static void recycleCommandPools(VulkanDevice* vulkanDevice, const std::vector<VulkanDevice::RecycledCommandPool>& pools)
+static void recycleCommandPools(VulkanDevice* vulkanDevice, DeviceQueue* queue, std::vector<CommandPool> pools)
 {
     // Reset outside the lock, and without releasing resources: that keeps the
     // pool's memory warm.
-    for (const auto& recycled : pools)
+    for (const CommandPool& pool : pools)
     {
-        vulkanDevice->dispatchTable.resetCommandPool(recycled.pool, 0);
+        vulkanDevice->dispatchTable.resetCommandPool(pool.pool, 0);
     }
     std::lock_guard lock(vulkanDevice->poolFreeListMutex);
-    vulkanDevice->commandPoolFreeList.insert(vulkanDevice->commandPoolFreeList.end(), pools.begin(), pools.end());
+    std::move(pools.begin(), pools.end(), std::back_inserter(queue->freePools));
 }
 
 GpuCommandBuffer gpuStartCommandRecording(GpuQueue queue)
 {
-    const VulkanDevice::RecycledCommandPool recycled = beginCommandPool(queue->device->vulkanDevice);
-    auto cb = new GpuCommandBuffer_T{ recycled.commandBuffer, queue->device, recycled.pool };
-    setDepthStencil(cb, {}); // dynamic in every pipeline, so it must be set to draw
+    CommandPool pool = beginCommandPool(queue->device->vulkanDevice, queue->queue);
+    const VkCommandBuffer commandBuffer = pool.commandBuffer;
+    auto cb = new GpuCommandBuffer_T{ commandBuffer, queue->device, queue->queue, queue->kind, std::move(pool) };
+    if (queue->kind == QUEUE_GRAPHICS)
+    {
+        setDepthStencil(cb, {}); // dynamic in every pipeline, so it must be set to draw
+    }
     return cb;
+}
+
+// Whether the command buffer's queue does what `needed` does; says so if not. By the kind
+// of queue that was asked for, so that a mistake shows on every GPU, also when the queue
+// is the graphics one for want of another.
+static bool runsOn(GpuCommandBuffer cb, QUEUE needed, const char* function)
+{
+    if (cb->kind <= needed)
+    {
+        return true;
+    }
+    report("%s does nothing: a %s queue can't do that", function, cb->kind == QUEUE_COMPUTE ? "compute" : "transfer");
+    return false;
 }
 
 static VkSemaphoreSubmitInfo semaphoreSubmitInfo(VkSemaphore semaphore, uint64_t value = 0)
@@ -3246,164 +3427,276 @@ static VkSemaphoreSubmitInfo semaphoreSubmitInfo(VkSemaphore semaphore, uint64_t
     return info;
 }
 
-// Takes back what the submissions that are done used. With submitMutex held.
-static void releaseFinished(VulkanDevice* vulkanDevice)
+// Takes back what the queue's submissions that are done used, and returns their pools
+// (recycleCommandPools). With submitMutex held.
+static std::vector<CommandPool> takeFinished(VulkanDevice* vulkanDevice, DeviceQueue* queue)
 {
+    std::vector<CommandPool> pools;
     uint64_t done = 0;
-    if (vulkanDevice->inUse.empty() || vulkanDevice->dispatchTable.getSemaphoreCounterValue(vulkanDevice->progress, &done) != VK_SUCCESS)
+    if (queue->inUse.empty() || vulkanDevice->dispatchTable.getSemaphoreCounterValue(queue->progress, &done) != VK_SUCCESS)
     {
-        return;
+        return pools;
     }
-    std::vector<VulkanDevice::RecycledCommandPool> pools;
-    while (!vulkanDevice->inUse.empty() && vulkanDevice->inUse.front().until <= done)
+    while (!queue->inUse.empty() && queue->inUse.front().until <= done)
     {
-        const VulkanDevice::InUse& used = vulkanDevice->inUse.front();
+        DeviceQueue::InUse& used = queue->inUse.front();
         if (used.pool.pool != VK_NULL_HANDLE)
         {
-            pools.push_back(used.pool);
+            pools.push_back(std::move(used.pool));
         }
         if (used.acquire != VK_NULL_HANDLE)
         {
             vulkanDevice->acquireFreeList.push_back(used.acquire);
         }
-        vulkanDevice->inUse.pop_front();
+        queue->inUse.pop_front();
     }
-    recycleCommandPools(vulkanDevice, pools);
+    return pools;
 }
 
-// The one place that submits to the graphics queue, with submitMutex held. Adds
-// what the library has to do itself: new textures are moved to the layout they
-// are used in, and the work waits for the swapchain images acquired before it.
-// As both hold for everything submitted later too, it doesn't matter whose
-// submission takes them along. `own` is a pool of the library's to take back.
-static VkResult submitToQueue(VulkanDevice* vulkanDevice, std::vector<VkCommandBuffer> commandBuffers, std::vector<VkSemaphoreSubmitInfo> waits, std::vector<VkSemaphoreSubmitInfo> signals, VulkanDevice::RecycledCommandPool own = {})
+struct Submission
 {
-    releaseFinished(vulkanDevice);
+    std::vector<VkCommandBuffer> commandBuffers;
+    std::vector<VkSemaphoreSubmitInfo> waits;
+    std::vector<VkSemaphoreSubmitInfo> signals;
+    std::vector<CommandPool> pools;           // the command buffers', taken back when it is done
+    std::vector<GpuTexture> newTextures;      // to set up first
+    std::map<DeviceQueue*, uint64_t> setUpOn; // where other queues' progress is when they have set up the rest
+    std::vector<VkSemaphore> acquires;        // of swapchain images it has to wait for
+};
 
-    std::vector<VulkanDevice::RecycledCommandPool> pools;
-    if (own.pool != VK_NULL_HANDLE)
-    {
-        pools.push_back(own);
-    }
+static std::vector<GpuTexture> takeNewTextures(VulkanDevice* vulkanDevice)
+{
+    std::lock_guard lock(vulkanDevice->newTexturesMutex);
+    std::vector<GpuTexture> textures(vulkanDevice->newTextures.begin(), vulkanDevice->newTextures.end());
+    vulkanDevice->newTextures.clear();
+    return textures;
+}
 
-    std::unordered_set<GpuTexture> newTextures;
-    {
-        std::lock_guard lock(vulkanDevice->newTexturesMutex);
-        newTextures.swap(vulkanDevice->newTextures);
-    }
+// The one place that submits, with submitMutex held. If it fails nothing was submitted,
+// and what the library had to do is left for the next submission.
+static VkResult submitToQueue(VulkanDevice* vulkanDevice, DeviceQueue* queue, Submission submission)
+{
     VkResult result = VK_SUCCESS;
-    if (!newTextures.empty())
+    if (!submission.newTextures.empty())
     {
+        // Moved to the layout they are used in, which holds for everything
+        // submitted to this queue later too.
         std::vector<VkImageMemoryBarrier> barriers;
-        barriers.reserve(newTextures.size());
-        for (GpuTexture texture : newTextures)
+        barriers.reserve(submission.newTextures.size());
+        for (GpuTexture texture : submission.newTextures)
         {
             barriers.push_back(layoutBarrier(texture, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL));
             barriers.back().srcAccessMask = 0; // there is nothing in them to wait for
         }
-        pools.push_back(beginCommandPool(vulkanDevice));
+        submission.pools.push_back(beginCommandPool(vulkanDevice, queue));
+        const VkCommandBuffer commandBuffer = submission.pools.back().commandBuffer;
         vulkanDevice->dispatchTable.cmdPipelineBarrier(
-            pools.back().commandBuffer,
+            commandBuffer,
             VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
             0,
             0, nullptr,
             0, nullptr,
             static_cast<uint32_t>(barriers.size()), barriers.data());
-        result = vulkanDevice->dispatchTable.endCommandBuffer(pools.back().commandBuffer);
-        commandBuffers.insert(commandBuffers.begin(), pools.back().commandBuffer);
+        result = vulkanDevice->dispatchTable.endCommandBuffer(commandBuffer);
+        submission.commandBuffers.insert(submission.commandBuffers.begin(), commandBuffer);
     }
 
-    for (VkSemaphore acquire : vulkanDevice->acquires)
+    for (VkSemaphore acquire : submission.acquires)
     {
-        waits.push_back(semaphoreSubmitInfo(acquire));
+        submission.waits.push_back(semaphoreSubmitInfo(acquire));
     }
-    const uint64_t progress = vulkanDevice->submittedProgress + 1;
-    if (!pools.empty() || !vulkanDevice->acquires.empty())
+    for (const auto& [other, at] : submission.setUpOn)
     {
-        signals.push_back(semaphoreSubmitInfo(vulkanDevice->progress, progress));
+        submission.waits.push_back(semaphoreSubmitInfo(other->progress, at));
     }
+    const uint64_t progress = queue->submitted + 1;
+    submission.signals.push_back(semaphoreSubmitInfo(queue->progress, progress));
 
     std::vector<VkCommandBufferSubmitInfo> commandBufferInfos;
-    commandBufferInfos.reserve(commandBuffers.size());
-    for (VkCommandBuffer commandBuffer : commandBuffers)
+    commandBufferInfos.reserve(submission.commandBuffers.size());
+    for (VkCommandBuffer commandBuffer : submission.commandBuffers)
     {
         commandBufferInfos.push_back({ .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = commandBuffer });
     }
     VkSubmitInfo2 submitInfo = {};
     submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
-    submitInfo.waitSemaphoreInfoCount = static_cast<uint32_t>(waits.size());
-    submitInfo.pWaitSemaphoreInfos = waits.data();
+    submitInfo.waitSemaphoreInfoCount = static_cast<uint32_t>(submission.waits.size());
+    submitInfo.pWaitSemaphoreInfos = submission.waits.data();
     submitInfo.commandBufferInfoCount = static_cast<uint32_t>(commandBufferInfos.size());
     submitInfo.pCommandBufferInfos = commandBufferInfos.data();
-    submitInfo.signalSemaphoreInfoCount = static_cast<uint32_t>(signals.size());
-    submitInfo.pSignalSemaphoreInfos = signals.data();
+    submitInfo.signalSemaphoreInfoCount = static_cast<uint32_t>(submission.signals.size());
+    submitInfo.pSignalSemaphoreInfos = submission.signals.data();
     if (result == VK_SUCCESS)
     {
-        result = vulkanDevice->dispatchTable.queueSubmit2(vulkanDevice->graphicsQueue, 1, &submitInfo, VK_NULL_HANDLE);
+        result = vulkanDevice->dispatchTable.queueSubmit2(queue->queue, 1, &submitInfo, VK_NULL_HANDLE);
     }
 
     if (result != VK_SUCCESS)
     {
-        // Nothing was submitted, so the next submission has it all to do.
-        std::lock_guard lock(vulkanDevice->newTexturesMutex);
-        vulkanDevice->newTextures.merge(newTextures);
-        recycleCommandPools(vulkanDevice, pools);
+        {
+            std::lock_guard lock(vulkanDevice->newTexturesMutex);
+            vulkanDevice->newTextures.insert(submission.newTextures.begin(), submission.newTextures.end());
+        }
+        recycleCommandPools(vulkanDevice, queue, std::move(submission.pools));
         return result;
     }
 
-    if (!pools.empty() || !vulkanDevice->acquires.empty())
+    queue->submitted = progress;
+    for (GpuTexture texture : submission.newTextures)
     {
-        vulkanDevice->submittedProgress = progress;
-    }
-    for (GpuTexture texture : newTextures)
-    {
+        texture->setUpOn = queue;
         texture->setUpAt.store(progress, std::memory_order_release);
+        queue->setUp = progress;
     }
-    for (const auto& pool : pools)
+    for (const auto& [other, at] : submission.setUpOn)
     {
-        vulkanDevice->inUse.push_back({ progress, pool, VK_NULL_HANDLE });
+        queue->waitedForSetUp[other] = at;
     }
-    for (VkSemaphore acquire : vulkanDevice->acquires)
+    for (CommandPool& pool : submission.pools)
     {
-        vulkanDevice->inUse.push_back({ progress, {}, acquire });
+        queue->inUse.push_back({ progress, std::move(pool), VK_NULL_HANDLE });
     }
-    vulkanDevice->acquires.clear();
+    for (VkSemaphore acquire : submission.acquires)
+    {
+        queue->inUse.push_back({ progress, {}, acquire });
+        std::erase(vulkanDevice->acquires, acquire);
+    }
     return VK_SUCCESS;
 }
 
-RESULT gpuSubmit(GpuQueue queue, Span<GpuCommandBuffer> commandBuffers, GpuSemaphore semaphore, uint64_t value)
+// Has the submission set up new textures, or wait until another queue has set up those
+// that it uses. The graphics queue sets up all there are, as that holds for everything
+// submitted to it later too. Another queue does so for textures it is told the names of,
+// in copies. But a texture heap can have any: then the graphics queue sets them up first,
+// so that it never has to wait for the other queues itself because of this.
+static VkResult setUpTextures(VulkanDevice* vulkanDevice, DeviceQueue* queue, bool usesTextureHeap, const std::vector<GpuTexture>& textures, Submission* submission)
+{
+    DeviceQueue* graphics = vulkanDevice->queueOf[QUEUE_GRAPHICS];
+    if (queue == graphics)
+    {
+        submission->newTextures = takeNewTextures(vulkanDevice);
+    }
+    else if (usesTextureHeap)
+    {
+        std::vector<GpuTexture> newTextures = takeNewTextures(vulkanDevice);
+        if (!newTextures.empty())
+        {
+            const VkResult result = submitToQueue(vulkanDevice, graphics, { .newTextures = std::move(newTextures) });
+            if (result != VK_SUCCESS)
+            {
+                return result;
+            }
+        }
+        submission->setUpOn[graphics] = graphics->setUp;
+    }
+    for (GpuTexture texture : textures)
+    {
+        std::lock_guard lock(vulkanDevice->newTexturesMutex);
+        if (vulkanDevice->newTextures.erase(texture) != 0)
+        {
+            submission->newTextures.push_back(texture);
+        }
+        else if (texture->setUpOn != nullptr && texture->setUpOn != queue)
+        {
+            uint64_t& at = submission->setUpOn[texture->setUpOn];
+            at = std::max(at, texture->setUpAt.load(std::memory_order_acquire));
+        }
+    }
+    std::erase_if(submission->setUpOn, [&](const auto& setUp)
+                  { return setUp.second <= queue->waitedForSetUp[setUp.first]; }); // once is enough
+    return VK_SUCCESS;
+}
+
+// What comes after the last command: gpuSignalAfter's events are reset, to be used again,
+// and gpuWriteTimestamp's times written where they go.
+static VkResult endRecording(GpuCommandBuffer cb)
+{
+    VulkanDevice* vulkanDevice = cb->device->vulkanDevice;
+    for (const auto& signal : cb->signals)
+    {
+        if (signal.event != VK_NULL_HANDLE)
+        {
+            vulkanDevice->dispatchTable.cmdResetEvent(cb->commandBuffer, signal.event, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+        }
+    }
+    for (uint32_t i = 0; i < cb->timestamps.size(); i++)
+    {
+        const VkDeviceAddress address = reinterpret_cast<VkDeviceAddress>(cb->timestamps[i]);
+        const Allocation to = vulkanDevice->findAllocation(address);
+        vulkanDevice->dispatchTable.cmdCopyQueryPoolResults(
+            cb->commandBuffer, cb->pool.timestamps[i / timestampsPerPool], i % timestampsPerPool, 1,
+            to.buffer, address - to.address, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+    }
+    // Running out of memory while recording is only told here.
+    return vulkanDevice->dispatchTable.endCommandBuffer(cb->commandBuffer);
+}
+
+RESULT gpuSubmit(GpuQueue gpuQueue, Span<GpuCommandBuffer> commandBuffers, GpuSemaphore semaphore, uint64_t value)
 {
     NGAPI_PROFILE("gpu.submit");
-    VulkanDevice* vulkanDevice = queue->device->vulkanDevice;
+    VulkanDevice* vulkanDevice = gpuQueue->device->vulkanDevice;
+    DeviceQueue* queue = gpuQueue->queue;
+    if (std::any_of(commandBuffers.begin(), commandBuffers.end(), [&](GpuCommandBuffer cb)
+                    { return cb->kind != gpuQueue->kind; }))
+    {
+        for (auto cb : commandBuffers)
+        {
+            vulkanDevice->dispatchTable.endCommandBuffer(cb->commandBuffer);
+            recycleCommandPools(vulkanDevice, cb->queue, { std::move(cb->pool) });
+            delete cb;
+        }
+        report("work not submitted: a command buffer was started on another kind of queue");
+        return RESULT_FAILURE;
+    }
+
     VkResult result = VK_SUCCESS;
-    std::vector<VkCommandBuffer> vkCommandBuffers;
-    std::vector<VulkanDevice::RecycledCommandPool> pools;
-    pools.reserve(commandBuffers.size());
+    bool usesTextureHeap = false;
+    std::vector<GpuTexture> textures;
+    Submission submission;
     for (auto cb : commandBuffers)
     {
-        // Running out of memory while recording is only told here.
-        const VkResult ended = vulkanDevice->dispatchTable.endCommandBuffer(cb->commandBuffer);
+        const VkResult ended = endRecording(cb);
         result = result == VK_SUCCESS ? ended : result;
-        vkCommandBuffers.push_back(cb->commandBuffer);
-        pools.push_back({ cb->pool, cb->commandBuffer });
-        delete cb; // Frees the wrapper; the pool lives until the submission retires
+        submission.commandBuffers.push_back(cb->commandBuffer);
+        submission.pools.push_back(std::move(cb->pool));
+        usesTextureHeap = usesTextureHeap || cb->usesTextureHeap;
+        textures.insert(textures.end(), cb->textures.begin(), cb->textures.end());
+        delete cb; // Frees the wrapper; the pool lives until the submission is done
     }
+    submission.signals.push_back(semaphoreSubmitInfo(semaphore->semaphore, value));
+
+    std::unique_lock lock(vulkanDevice->submitMutex);
+    std::vector<CommandPool> finished = takeFinished(vulkanDevice, queue);
+    if (result == VK_SUCCESS)
+    {
+        result = setUpTextures(vulkanDevice, queue, usesTextureHeap, textures, &submission);
+    }
+    if (result == VK_SUCCESS)
+    {
+        submission.waits = queue->waits;
+        if (queue == vulkanDevice->queueOf[QUEUE_GRAPHICS])
+        {
+            submission.acquires = vulkanDevice->acquires; // whoever's submission it is
+        }
+        result = submitToQueue(vulkanDevice, queue, std::move(submission));
+    }
+    else
+    {
+        recycleCommandPools(vulkanDevice, queue, std::move(submission.pools));
+    }
+    if (result == VK_SUCCESS)
+    {
+        queue->waits.clear();
+        semaphore->submitted = std::max(semaphore->submitted, value);
+    }
+    lock.unlock();
+    recycleCommandPools(vulkanDevice, queue, std::move(finished));
 
     if (result == VK_SUCCESS)
     {
-        // VkQueue is externally synchronized (and every GpuQueue aliases the
-        // same graphics queue); the retirement map shares the same lock.
-        std::lock_guard lock(vulkanDevice->submitMutex);
-        result = submitToQueue(vulkanDevice, std::move(vkCommandBuffers), {}, { semaphoreSubmitInfo(semaphore->semaphore, value) });
-        if (result == VK_SUCCESS)
-        {
-            vulkanDevice->submittedCommandPools[{ semaphore->semaphore, value }] = std::move(pools);
-            return RESULT_SUCCESS;
-        }
+        return RESULT_SUCCESS;
     }
-
-    recycleCommandPools(vulkanDevice, pools);
     if (result != VK_ERROR_DEVICE_LOST)
     {
         report("work not submitted: %s", result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY ? "the driver is out of memory" : "the driver refused it");
@@ -3430,7 +3723,7 @@ GpuSemaphore gpuCreateSemaphore(GpuDevice device, uint64_t initValue)
     VkSemaphore semaphore;
     vulkanDevice->dispatchTable.createSemaphore(&semaphoreInfo, nullptr, &semaphore);
 
-    return new GpuSemaphore_T{ semaphore, device };
+    return new GpuSemaphore_T{ semaphore, device, initValue };
 }
 
 RESULT gpuWaitSemaphore(GpuSemaphore sema, uint64_t value, uint64_t timeout)
@@ -3445,37 +3738,49 @@ RESULT gpuWaitSemaphore(GpuSemaphore sema, uint64_t value, uint64_t timeout)
 
     if (vulkanDevice->dispatchTable.waitSemaphores(&waitInfo, timeout) != VK_SUCCESS)
     {
-        // VK_TIMEOUT (or device loss): submissions up to `value` may still be
-        // executing, so their command pools must not be reset and recycled.
-        return RESULT_FAILURE;
+        return RESULT_FAILURE; // VK_TIMEOUT, or the device is lost
     }
 
-    // Retire the command pools for this semaphore value and any earlier ones.
-    // Collected under the submit lock, and recycled outside it.
-    std::vector<VulkanDevice::RecycledCommandPool> retired;
+    // Something is done, so there may be command buffers to use again.
+    for (DeviceQueue& queue : vulkanDevice->queues)
     {
-        std::lock_guard lock(vulkanDevice->submitMutex);
-        for (size_t i = value; i > 0; i--)
+        std::vector<CommandPool> pools;
         {
-            auto it = vulkanDevice->submittedCommandPools.find({ sema->semaphore, i });
-            if (it == vulkanDevice->submittedCommandPools.end())
-            {
-                break;
-            }
-            retired.insert(retired.end(), it->second.begin(), it->second.end());
-            vulkanDevice->submittedCommandPools.erase(it);
+            std::lock_guard lock(vulkanDevice->submitMutex);
+            pools = takeFinished(vulkanDevice, &queue);
         }
+        recycleCommandPools(vulkanDevice, &queue, std::move(pools));
     }
-    if (!retired.empty())
+    return RESULT_SUCCESS;
+}
+
+RESULT gpuWaitSemaphore(GpuQueue queue, GpuSemaphore sema, uint64_t value)
+{
+    std::lock_guard lock(sema->device->vulkanDevice->submitMutex);
+    // Waiting for what is still to be submitted would work between two queues, but where
+    // both are the same one it would never end.
+    if (sema->submitted < value)
     {
-        recycleCommandPools(vulkanDevice, retired);
+        report("the queue doesn't wait: nothing submitted so far gets the semaphore to %llu, only to %llu",
+               static_cast<unsigned long long>(value), static_cast<unsigned long long>(sema->submitted));
+        return RESULT_FAILURE;
     }
+    queue->queue->waits.push_back(semaphoreSubmitInfo(sema->semaphore, value));
     return RESULT_SUCCESS;
 }
 
 void gpuDestroySemaphore(GpuSemaphore sema)
 {
     VulkanDevice* vulkanDevice = sema->device->vulkanDevice;
+    {
+        std::lock_guard lock(vulkanDevice->submitMutex);
+        for (DeviceQueue& queue : vulkanDevice->queues)
+        {
+            // Of a queue that nothing was submitted to since.
+            std::erase_if(queue.waits, [&](const VkSemaphoreSubmitInfo& wait)
+                          { return wait.semaphore == sema->semaphore; });
+        }
+    }
     vulkanDevice->dispatchTable.destroySemaphore(sema->semaphore, nullptr);
     delete sema;
 }
@@ -3530,14 +3835,41 @@ static bool textureCopy(GpuTexture texture, GpuTextureRegion region, GpuTextureL
     return true;
 }
 
+// Before commands that use a texture they are told the name of.
+static void useTexture(GpuCommandBuffer cb, GpuTexture texture)
+{
+    transitionImageLayout(cb->device->vulkanDevice, cb->commandBuffer, texture, VK_IMAGE_LAYOUT_GENERAL);
+    cb->textures.push_back(texture);
+}
+
+// Whether the command buffer's queue can copy the texture; says so if not.
+static bool copiesOn(GpuCommandBuffer cb, GpuTexture texture, void* ptrGpu)
+{
+    if (cb->kind == QUEUE_GRAPHICS)
+    {
+        return true;
+    }
+    if (texture->swapchain || imageAspects(texture->desc.format) != VK_IMAGE_ASPECT_COLOR_BIT)
+    {
+        report("texture not copied: only the graphics queue can copy %s", texture->swapchain ? "swapchain images" : "depth");
+        return false;
+    }
+    if (reinterpret_cast<uintptr_t>(ptrGpu) % 4 != 0)
+    {
+        report("texture not copied: except on the graphics queue, the memory has to start at a multiple of 4 bytes");
+        return false;
+    }
+    return true;
+}
+
 void gpuCopyToTexture(GpuCommandBuffer cb, void* srcGpu, GpuTexture texture, GpuTextureRegion region, GpuTextureLayout layout)
 {
     VulkanDevice* vulkanDevice = cb->device->vulkanDevice;
     Allocation src = vulkanDevice->findAllocation(reinterpret_cast<VkDeviceAddress>(srcGpu));
     VkBufferImageCopy copy;
-    if (textureCopy(texture, region, layout, reinterpret_cast<VkDeviceAddress>(srcGpu) - src.address, &copy))
+    if (textureCopy(texture, region, layout, reinterpret_cast<VkDeviceAddress>(srcGpu) - src.address, &copy) && copiesOn(cb, texture, srcGpu))
     {
-        transitionImageLayout(vulkanDevice, cb->commandBuffer, texture, VK_IMAGE_LAYOUT_GENERAL);
+        useTexture(cb, texture);
         vulkanDevice->dispatchTable.cmdCopyBufferToImage(cb->commandBuffer, src.buffer, texture->image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
     }
 }
@@ -3547,15 +3879,19 @@ void gpuCopyFromTexture(GpuCommandBuffer cb, void* destGpu, GpuTexture texture, 
     VulkanDevice* vulkanDevice = cb->device->vulkanDevice;
     Allocation dst = vulkanDevice->findAllocation(reinterpret_cast<VkDeviceAddress>(destGpu));
     VkBufferImageCopy copy;
-    if (textureCopy(texture, region, layout, reinterpret_cast<VkDeviceAddress>(destGpu) - dst.address, &copy))
+    if (textureCopy(texture, region, layout, reinterpret_cast<VkDeviceAddress>(destGpu) - dst.address, &copy) && copiesOn(cb, texture, destGpu))
     {
-        transitionImageLayout(vulkanDevice, cb->commandBuffer, texture, VK_IMAGE_LAYOUT_GENERAL);
+        useTexture(cb, texture);
         vulkanDevice->dispatchTable.cmdCopyImageToBuffer(cb->commandBuffer, texture->image, VK_IMAGE_LAYOUT_GENERAL, dst.buffer, 1, &copy);
     }
 }
 
 void gpuBlitTexture(GpuCommandBuffer cb, GpuTexture destTexture, GpuTexture srcTexture, GpuTextureRegion destRegion, GpuTextureRegion srcRegion, FILTER filter)
 {
+    if (!runsOn(cb, QUEUE_GRAPHICS, "gpuBlitTexture"))
+    {
+        return;
+    }
     VulkanDevice* vulkanDevice = cb->device->vulkanDevice;
     const VkFormatFeatureFlags2 srcFeatures = vulkanDevice->formatFeatures[formatInfo(srcTexture->desc.format).format];
     const VkFormatFeatureFlags2 destFeatures = vulkanDevice->formatFeatures[formatInfo(destTexture->desc.format).format];
@@ -3597,8 +3933,8 @@ void gpuBlitTexture(GpuCommandBuffer cb, GpuTexture destTexture, GpuTexture srcT
 
     const bool linear = filter == FILTER_LINEAR && (srcFeatures & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT) &&
                         formatAspect(srcTexture->desc.format) == VK_IMAGE_ASPECT_COLOR_BIT;
-    transitionImageLayout(vulkanDevice, cb->commandBuffer, srcTexture, VK_IMAGE_LAYOUT_GENERAL);
-    transitionImageLayout(vulkanDevice, cb->commandBuffer, destTexture, VK_IMAGE_LAYOUT_GENERAL);
+    useTexture(cb, srcTexture);
+    useTexture(cb, destTexture);
     vulkanDevice->dispatchTable.cmdBlitImage(
         cb->commandBuffer,
         srcTexture->image,
@@ -3618,11 +3954,35 @@ static constexpr VkPipelineStageFlags2 allShaderStages =
     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
 
+// The stages a kind of queue has.
+static VkPipelineStageFlags2 stagesOf(QUEUE kind)
+{
+    switch (kind)
+    {
+    case QUEUE_COMPUTE:
+        return VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+               VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+    case QUEUE_TRANSFER:
+        return VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    default:
+        return ~VkPipelineStageFlags2(0);
+    }
+}
+
 void gpuSetActiveTextureHeapPtr(GpuCommandBuffer cb, void* ptrGpu)
 {
+    if (!runsOn(cb, QUEUE_COMPUTE, "gpuSetActiveTextureHeapPtr"))
+    {
+        return;
+    }
     GpuDevice device = cb->device;
     VulkanDevice* vulkanDevice = device->vulkanDevice;
     auto alloc = vulkanDevice->findAllocation(reinterpret_cast<VkDeviceAddress>(ptrGpu));
+    // Of the device's queue: draws on it may be using the patched heaps too, also
+    // where this is a compute queue to the app.
+    const bool draws = cb->queue == vulkanDevice->queueOf[QUEUE_GRAPHICS];
+    const VkPipelineStageFlags2 shaderStages = draws ? allShaderStages : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    cb->usesTextureHeap = true;
 
     VkDeviceAddress address = reinterpret_cast<VkDeviceAddress>(ptrGpu);
     VkDeviceAddress rwAddress = address;
@@ -3636,8 +3996,8 @@ void gpuSetActiveTextureHeapPtr(GpuCommandBuffer cb, void* ptrGpu)
         // buffer: a host-visible parameter block written here, at record time,
         // would be read at execution time, after a later heap bind in the same
         // submission had overwritten it with its own heap.
-        auto patchedDescriptorDataGpu = gpuHostToDevicePointer(device, vulkanDevice->patchedDescriptorDataCpu);
-        auto rwPatchedDescriptorDataGpu = gpuHostToDevicePointer(device, vulkanDevice->rwPatchedDescriptorDataCpu);
+        auto patchedDescriptorDataGpu = gpuHostToDevicePointer(device, cb->queue->patchedDescriptors);
+        auto rwPatchedDescriptorDataGpu = gpuHostToDevicePointer(device, cb->queue->rwPatchedDescriptors);
 
         PatchDescriptorsData patchData = {};
         patchData.numDescriptors = static_cast<uint32_t>(std::min<VkDeviceSize>((alloc.size - (address - alloc.address)) / sizeof(GpuTextureDescriptor), vulkanDevice->descriptorCount));
@@ -3649,13 +4009,13 @@ void gpuSetActiveTextureHeapPtr(GpuCommandBuffer cb, void* ptrGpu)
         patchData.dstDescriptors = static_cast<uint8_t*>(patchedDescriptorDataGpu);
         patchData.rwDstDescriptors = static_cast<uint8_t*>(rwPatchedDescriptorDataGpu);
 
-        // The patched heaps are device-global, shared by every heap bind: let
+        // The patched heaps are shared by every heap bind on this queue: let
         // shader reads of their previous contents -- earlier in this command
-        // buffer or in earlier submissions (all on the same queue) -- finish
-        // before overwriting them.
+        // buffer or in earlier submissions to the queue -- finish before
+        // overwriting them.
         VkMemoryBarrier2 barrier = {};
         barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
-        barrier.srcStageMask = allShaderStages;
+        barrier.srcStageMask = shaderStages;
         barrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
         VkDependencyInfo dependencyInfo = {};
         dependencyInfo.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
@@ -3673,7 +4033,7 @@ void gpuSetActiveTextureHeapPtr(GpuCommandBuffer cb, void* ptrGpu)
         // reads them (not just compute: draws read them too).
         barrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
         barrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
-        barrier.dstStageMask = allShaderStages;
+        barrier.dstStageMask = shaderStages;
         barrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT;
         vulkanDevice->dispatchTable.cmdPipelineBarrier2(cb->commandBuffer, &dependencyInfo);
 
@@ -3728,6 +4088,10 @@ void gpuSetActiveTextureHeapPtr(GpuCommandBuffer cb, void* ptrGpu)
     // work and does not depend on (or need) a pipeline being bound first.
     for (VkPipelineBindPoint bindPoint : { VK_PIPELINE_BIND_POINT_GRAPHICS, VK_PIPELINE_BIND_POINT_COMPUTE })
     {
+        if (bindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS && cb->kind != QUEUE_GRAPHICS)
+        {
+            continue;
+        }
         vulkanDevice->dispatchTable.cmdSetDescriptorBufferOffsetsEXT(
             cb->commandBuffer,
             bindPoint,
@@ -3739,7 +4103,73 @@ void gpuSetActiveTextureHeapPtr(GpuCommandBuffer cb, void* ptrGpu)
     }
 }
 
-void gpuBarrier(GpuCommandBuffer cb, STAGE before, STAGE after, HAZARD_FLAGS hazards)
+static VkAccessFlags2 stageWriteAccess(STAGE stage)
+{
+    switch (stage)
+    {
+    case STAGE_TRANSFER:
+        return VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    case STAGE_COMPUTE:
+    case STAGE_PIXEL_SHADER:
+    case STAGE_VERTEX_SHADER:
+    case STAGE_TASK_SHADER:
+    case STAGE_MESH_SHADER:
+        return VK_ACCESS_2_SHADER_WRITE_BIT;
+    case STAGE_RASTER_COLOR_OUT:
+        // Includes the fragment-test stages (see gpuStageToVkStage), so
+        // depth writes are flushed along with color.
+        return VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    case STAGE_ACCELERATION_STRUCTURE_BUILD:
+        return VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+    default:
+        return VK_ACCESS_2_MEMORY_WRITE_BIT;
+    }
+}
+
+static VkAccessFlags2 stageReadWriteAccess(STAGE stage)
+{
+    switch (stage)
+    {
+    case STAGE_TRANSFER:
+        return VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    case STAGE_COMPUTE:
+    case STAGE_PIXEL_SHADER:
+    case STAGE_VERTEX_SHADER:
+    case STAGE_TASK_SHADER:
+    case STAGE_MESH_SHADER:
+        return VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
+               VK_ACCESS_2_UNIFORM_READ_BIT;
+    case STAGE_RASTER_COLOR_OUT:
+        return VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+               VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    case STAGE_ACCELERATION_STRUCTURE_BUILD:
+        // SHADER_READ: the build's geometry/instance inputs.
+        return VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+               VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR |
+               VK_ACCESS_2_SHADER_READ_BIT;
+    default:
+        return VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+    }
+}
+
+static constexpr Accesses everythingWritten = { VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT };
+
+// What a barrier waits for (`before`) or holds up. Everything, having said so, if the
+// command buffer's queue has no such stage.
+static Accesses stageAccesses(GpuCommandBuffer cb, STAGE stage, bool before, const char* function)
+{
+    const VkPipelineStageFlags2 stages = gpuStageToVkStage(stage);
+    if (!(stages & stagesOf(cb->kind)))
+    {
+        report("%s: a %s queue has no such stage. To wait for another queue, use gpuWaitSemaphore", function, cb->kind == QUEUE_COMPUTE ? "compute" : "transfer");
+        return { VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT };
+    }
+    return { stages, before ? stageWriteAccess(stage) : stageReadWriteAccess(stage) };
+}
+
+// The part of a barrier that is up to what comes after it, and `before`; for all of
+// `events` if there are any, which then have to be of the stages in `before`.
+static void recordBarrier(GpuCommandBuffer cb, const Accesses& before, const Accesses& after, HAZARD_FLAGS hazards, const std::vector<VkEvent>& events = {})
 {
     VulkanDevice* vulkanDevice = cb->device->vulkanDevice;
     // One VkMemoryBarrier2 for the stage-to-stage dependency plus one per
@@ -3754,102 +4184,236 @@ void gpuBarrier(GpuCommandBuffer cb, STAGE before, STAGE after, HAZARD_FLAGS haz
     VkMemoryBarrier2 memoryBarriers[5];
     uint32_t memoryBarrierCount = 0;
 
-    auto stageWriteAccess = [](STAGE stage) -> VkAccessFlags2
+    // A hazard in stages that the queue doesn't have can't happen there.
+    auto addBarrier = [&](VkAccessFlags2 srcAccessMask, VkPipelineStageFlags2 dstStageMask, VkAccessFlags2 dstAccessMask)
     {
-        switch (stage)
+        dstStageMask &= stagesOf(cb->kind);
+        if (dstStageMask == 0)
         {
-        case STAGE_TRANSFER:
-            return VK_ACCESS_2_TRANSFER_WRITE_BIT;
-        case STAGE_COMPUTE:
-        case STAGE_PIXEL_SHADER:
-        case STAGE_VERTEX_SHADER:
-        case STAGE_TASK_SHADER:
-        case STAGE_MESH_SHADER:
-            return VK_ACCESS_2_SHADER_WRITE_BIT;
-        case STAGE_RASTER_COLOR_OUT:
-            // Includes the fragment-test stages (see gpuStageToVkStage), so
-            // depth writes are flushed along with color.
-            return VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-        case STAGE_ACCELERATION_STRUCTURE_BUILD:
-            return VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
-        default:
-            return VK_ACCESS_2_MEMORY_WRITE_BIT;
+            return;
         }
-    };
-
-    auto stageReadWriteAccess = [](STAGE stage) -> VkAccessFlags2
-    {
-        switch (stage)
-        {
-        case STAGE_TRANSFER:
-            return VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
-        case STAGE_COMPUTE:
-        case STAGE_PIXEL_SHADER:
-        case STAGE_VERTEX_SHADER:
-        case STAGE_TASK_SHADER:
-        case STAGE_MESH_SHADER:
-            return VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
-                   VK_ACCESS_2_UNIFORM_READ_BIT;
-        case STAGE_RASTER_COLOR_OUT:
-            return VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
-                   VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-        case STAGE_ACCELERATION_STRUCTURE_BUILD:
-            // SHADER_READ: the build's geometry/instance inputs.
-            return VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
-                   VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR |
-                   VK_ACCESS_2_SHADER_READ_BIT;
-        default:
-            return VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
-        }
-    };
-
-    const VkPipelineStageFlags2 srcStage = gpuStageToVkStage(before);
-    const VkAccessFlags2 srcAccess = stageWriteAccess(before);
-
-    auto addBarrier = [&](VkPipelineStageFlags2 srcStageMask, VkAccessFlags2 srcAccessMask,
-                          VkPipelineStageFlags2 dstStageMask, VkAccessFlags2 dstAccessMask)
-    {
         VkMemoryBarrier2 memoryBarrier = {};
         memoryBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
-        memoryBarrier.srcStageMask = srcStageMask;
+        memoryBarrier.srcStageMask = before.stages;
         memoryBarrier.srcAccessMask = srcAccessMask;
         memoryBarrier.dstStageMask = dstStageMask;
         memoryBarrier.dstAccessMask = dstAccessMask;
         memoryBarriers[memoryBarrierCount++] = memoryBarrier;
     };
 
-    addBarrier(srcStage, srcAccess, gpuStageToVkStage(after), stageReadWriteAccess(after));
+    addBarrier(before.access, after.stages, after.access);
 
     if (hazards & HAZARD_DRAW_ARGUMENTS)
     {
-        addBarrier(srcStage, srcAccess, VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
+        addBarrier(before.access, VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
     }
 
     if (hazards & HAZARD_DESCRIPTORS)
     {
-        addBarrier(srcStage, VK_ACCESS_2_MEMORY_WRITE_BIT,
+        addBarrier(VK_ACCESS_2_MEMORY_WRITE_BIT,
                    allShaderStages, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT);
     }
 
     if (hazards & HAZARD_DEPTH_STENCIL)
     {
-        addBarrier(srcStage, srcAccess,
+        addBarrier(before.access,
                    VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
                    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
     }
 
     if (hazards & HAZARD_ACCELERATION_STRUCTURE)
     {
-        addBarrier(srcStage, srcAccess,
+        addBarrier(before.access,
                    VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | allShaderStages,
                    VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR);
     }
 
-    VkDependencyInfo dependencyInfo = {};
-    dependencyInfo.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-    dependencyInfo.memoryBarrierCount = memoryBarrierCount;
-    dependencyInfo.pMemoryBarriers = memoryBarriers;
-    vulkanDevice->dispatchTable.cmdPipelineBarrier2(cb->commandBuffer, &dependencyInfo);
+    if (events.empty())
+    {
+        VkDependencyInfo dependencyInfo = {};
+        dependencyInfo.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        dependencyInfo.memoryBarrierCount = memoryBarrierCount;
+        dependencyInfo.pMemoryBarriers = memoryBarriers;
+        vulkanDevice->dispatchTable.cmdPipelineBarrier2(cb->commandBuffer, &dependencyInfo);
+        return;
+    }
+
+    // vkCmdWaitEvents2 has to be given the same barriers as the vkCmdSetEvent2 before
+    // it, when it isn't known yet who will wait. The first version takes them only
+    // here. Its flags are the same ones, without those that came later.
+    VkMemoryBarrier barriers[std::size(memoryBarriers)];
+    VkPipelineStageFlags dstStages = 0;
+    const auto olderAccess = [](VkAccessFlags2 access) -> VkAccessFlags
+    {
+        return static_cast<VkAccessFlags>(access) | (access >> 32 != 0 ? VK_ACCESS_MEMORY_READ_BIT : 0);
+    };
+    for (uint32_t i = 0; i < memoryBarrierCount; i++)
+    {
+        barriers[i] = {};
+        barriers[i].sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        barriers[i].srcAccessMask = olderAccess(memoryBarriers[i].srcAccessMask);
+        barriers[i].dstAccessMask = olderAccess(memoryBarriers[i].dstAccessMask);
+        dstStages |= static_cast<VkPipelineStageFlags>(memoryBarriers[i].dstStageMask);
+    }
+    vulkanDevice->dispatchTable.cmdWaitEvents(
+        cb->commandBuffer,
+        static_cast<uint32_t>(events.size()), events.data(),
+        static_cast<VkPipelineStageFlags>(before.stages), dstStages,
+        memoryBarrierCount, barriers,
+        0, nullptr,
+        0, nullptr);
+}
+
+void gpuBarrier(GpuCommandBuffer cb, STAGE before, STAGE after, HAZARD_FLAGS hazards)
+{
+    recordBarrier(cb, stageAccesses(cb, before, true, "gpuBarrier"), stageAccesses(cb, after, false, "gpuBarrier"), hazards);
+}
+
+// Vulkan can set and wait for events, but not wait for a number in memory. So a signal
+// sets an event of its own, and a wait looks up which of them make its condition true.
+// Nothing is written to ptrGpu, which only tells signals apart.
+void gpuSignalAfter(GpuCommandBuffer cb, STAGE before, void* ptrGpu, uint64_t value, SIGNAL signal)
+{
+    VulkanDevice* vulkanDevice = cb->device->vulkanDevice;
+    const Accesses accesses = stageAccesses(cb, before, true, "gpuSignalAfter");
+    VkEvent event = VK_NULL_HANDLE;
+    if (cb->kind != QUEUE_TRANSFER) // which has no events
+    {
+        const size_t used = std::count_if(cb->signals.begin(), cb->signals.end(), [](const auto& other)
+                                          { return other.event != VK_NULL_HANDLE; });
+        if (used < cb->pool.events.size())
+        {
+            event = cb->pool.events[used];
+        }
+        else
+        {
+            VkEventCreateInfo eventInfo = {};
+            eventInfo.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO;
+            if (vulkanDevice->dispatchTable.createEvent(&eventInfo, nullptr, &event) == VK_SUCCESS)
+            {
+                cb->pool.events.push_back(event);
+            }
+        }
+    }
+    if (event != VK_NULL_HANDLE)
+    {
+        vulkanDevice->dispatchTable.cmdSetEvent(cb->commandBuffer, event, static_cast<VkPipelineStageFlags>(accesses.stages));
+    }
+    cb->signals.push_back({ event, accesses, ptrGpu, value, signal });
+}
+
+void gpuWaitBefore(GpuCommandBuffer cb, STAGE after, void* ptrGpu, uint64_t value, OP op, HAZARD_FLAGS hazards, uint64_t mask)
+{
+    const Accesses accesses = stageAccesses(cb, after, false, "gpuWaitBefore");
+    const auto holds = [&](uint64_t memory)
+    {
+        switch (op)
+        {
+        case OP_LESS:
+            return (memory & mask) < value;
+        case OP_EQUAL:
+            return (memory & mask) == value;
+        case OP_LESS_EQUAL:
+            return (memory & mask) <= value;
+        case OP_GREATER:
+            return (memory & mask) > value;
+        case OP_NOT_EQUAL:
+            return (memory & mask) != value;
+        case OP_GREATER_EQUAL:
+            return (memory & mask) >= value;
+        default:
+            return false;
+        }
+    };
+
+    // What the signals would have written, up to where that is what is waited for. All
+    // of the bits in it may be needed, but otherwise only the last signal is.
+    Accesses before;
+    std::vector<VkEvent> events;
+    uint64_t memory = 0;
+    for (const auto& signal : cb->signals)
+    {
+        if (signal.ptrGpu != ptrGpu)
+        {
+            continue;
+        }
+        if (signal.signal != SIGNAL_ATOMIC_OR)
+        {
+            before = {};
+            events.clear();
+        }
+        if (signal.signal != SIGNAL_ATOMIC_OR || (signal.value & mask) != 0)
+        {
+            before.stages |= signal.before.stages;
+            before.access |= signal.before.access;
+            events.push_back(signal.event);
+        }
+        switch (signal.signal)
+        {
+        case SIGNAL_ATOMIC_OR:
+            memory |= signal.value;
+            break;
+        case SIGNAL_ATOMIC_MAX:
+            memory = std::max(memory, signal.value);
+            break;
+        default:
+            memory = signal.value;
+            break;
+        }
+        if (holds(memory))
+        {
+            if (std::find(events.begin(), events.end(), VK_NULL_HANDLE) != events.end())
+            {
+                break;
+            }
+            recordBarrier(cb, before, accesses, hazards, events);
+            return;
+        }
+    }
+    // The signal is in a command buffer that was submitted before this one, and a barrier
+    // after everything until now includes it.
+    recordBarrier(cb, everythingWritten, accesses, hazards);
+}
+
+void gpuWriteTimestamp(GpuCommandBuffer cb, void* ptrGpu)
+{
+    if (!runsOn(cb, QUEUE_COMPUTE, "gpuWriteTimestamp"))
+    {
+        return;
+    }
+    if (cb->targetSize.x != 0)
+    {
+        report("gpuWriteTimestamp does nothing inside a render pass");
+        return;
+    }
+    if (!cb->queue->timestamps)
+    {
+        report("gpuWriteTimestamp does nothing: the device can't tell the time on this queue");
+        return;
+    }
+    VulkanDevice* vulkanDevice = cb->device->vulkanDevice;
+    const uint32_t pool = static_cast<uint32_t>(cb->timestamps.size()) / timestampsPerPool;
+    const uint32_t query = static_cast<uint32_t>(cb->timestamps.size()) % timestampsPerPool;
+    if (pool == cb->pool.timestamps.size())
+    {
+        VkQueryPoolCreateInfo poolInfo = {};
+        poolInfo.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+        poolInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        poolInfo.queryCount = timestampsPerPool;
+        VkQueryPool created = VK_NULL_HANDLE;
+        if (vulkanDevice->dispatchTable.createQueryPool(&poolInfo, nullptr, &created) != VK_SUCCESS)
+        {
+            report("gpuWriteTimestamp does nothing: the driver is out of memory");
+            return;
+        }
+        cb->pool.timestamps.push_back(created);
+    }
+    if (query == 0)
+    {
+        vulkanDevice->dispatchTable.cmdResetQueryPool(cb->commandBuffer, cb->pool.timestamps[pool], 0, timestampsPerPool);
+    }
+    vulkanDevice->dispatchTable.cmdWriteTimestamp2(cb->commandBuffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, cb->pool.timestamps[pool], query);
+    cb->timestamps.push_back(ptrGpu); // see endRecording
 }
 
 void gpuBeginMarker(GpuCommandBuffer cb, const char* name, float3 color)
@@ -3901,25 +4465,6 @@ void gpuInsertMarker(GpuCommandBuffer cb, const char* name, float3 color)
     vulkanDevice->cmdInsertDebugUtilsLabel(cb->commandBuffer, &label);
 }
 
-// Declared but not implemented yet. Failing loudly beats a silent no-op: code
-// that relies on these for synchronization would otherwise run and race with
-// no indication why.
-[[noreturn]] static void gpuNotImplemented(const char* function)
-{
-    fprintf(stderr, "NoGraphicsAPI: %s is not implemented yet\n", function);
-    abort();
-}
-
-void gpuSignalAfter(GpuCommandBuffer cb, STAGE before, void* ptrGpu, uint64_t value, SIGNAL signal)
-{
-    gpuNotImplemented("gpuSignalAfter");
-}
-
-void gpuWaitBefore(GpuCommandBuffer cb, STAGE after, void* ptrGpu, uint64_t value, OP op, HAZARD_FLAGS hazards, uint64_t mask)
-{
-    gpuNotImplemented("gpuWaitBefore");
-}
-
 // Gives the bound pipeline gpuSetBlendState's blending, if it has none of its own.
 static void setBlend(GpuCommandBuffer cb)
 {
@@ -3948,6 +4493,10 @@ static void setBlend(GpuCommandBuffer cb)
 
 void gpuSetPipeline(GpuCommandBuffer cb, GpuPipeline pipeline)
 {
+    if (!runsOn(cb, pipeline->bindPoint == VK_PIPELINE_BIND_POINT_COMPUTE ? QUEUE_COMPUTE : QUEUE_GRAPHICS, "gpuSetPipeline"))
+    {
+        return;
+    }
     VulkanDevice* vulkanDevice = cb->device->vulkanDevice;
     vulkanDevice->dispatchTable.cmdBindPipeline(
         cb->commandBuffer,
@@ -3964,11 +4513,19 @@ void gpuSetPipeline(GpuCommandBuffer cb, GpuPipeline pipeline)
 
 void gpuSetDepthStencilState(GpuCommandBuffer cb, GpuDepthStencilState state)
 {
+    if (!runsOn(cb, QUEUE_GRAPHICS, "gpuSetDepthStencilState"))
+    {
+        return;
+    }
     setDepthStencil(cb, state != nullptr ? state->desc : GpuDepthStencilDesc{});
 }
 
 void gpuSetBlendState(GpuCommandBuffer cb, GpuBlendState state)
 {
+    if (!runsOn(cb, QUEUE_GRAPHICS, "gpuSetBlendState"))
+    {
+        return;
+    }
     VulkanDevice* vulkanDevice = cb->device->vulkanDevice;
     if (state != nullptr && !vulkanDevice->dynamicBlend && !vulkanDevice->reportedNoDynamicBlend.exchange(true))
     {
@@ -3980,6 +4537,10 @@ void gpuSetBlendState(GpuCommandBuffer cb, GpuBlendState state)
 
 void gpuDispatch(GpuCommandBuffer cb, void* dataGpu, uint3 gridDimensions)
 {
+    if (!runsOn(cb, QUEUE_COMPUTE, "gpuDispatch"))
+    {
+        return;
+    }
     VulkanDevice* vulkanDevice = cb->device->vulkanDevice;
     VkDeviceAddress address = reinterpret_cast<VkDeviceAddress>(dataGpu);
     vulkanDevice->dispatchTable.cmdPushConstants(
@@ -3999,6 +4560,10 @@ void gpuDispatch(GpuCommandBuffer cb, void* dataGpu, uint3 gridDimensions)
 
 void gpuDispatchIndirect(GpuCommandBuffer cb, void* dataGpu, void* gridDimensionsGpu)
 {
+    if (!runsOn(cb, QUEUE_COMPUTE, "gpuDispatchIndirect"))
+    {
+        return;
+    }
     VulkanDevice* vulkanDevice = cb->device->vulkanDevice;
     VkDeviceAddress address = reinterpret_cast<VkDeviceAddress>(dataGpu);
     vulkanDevice->dispatchTable.cmdPushConstants(
@@ -4104,6 +4669,10 @@ static VkClearColorValue clearColorValue(FORMAT format, const float4& color)
 
 void gpuBeginRenderPass(GpuCommandBuffer cb, GpuRenderPassDesc desc)
 {
+    if (!runsOn(cb, QUEUE_GRAPHICS, "gpuBeginRenderPass"))
+    {
+        return;
+    }
     VulkanDevice* vulkanDevice = cb->device->vulkanDevice;
 
     // The pass covers what all of its targets have.
@@ -4117,7 +4686,7 @@ void gpuBeginRenderPass(GpuCommandBuffer cb, GpuRenderPassDesc desc)
             const uint3 own = gpuMipDimensions(slice.texture->desc.dimensions, slice.mip);
             sameSize = sameSize && (size.x == UINT32_MAX || (size.x == own.x && size.y == own.y));
             size = { std::min(size.x, own.x), std::min(size.y, own.y) };
-            transitionImageLayout(vulkanDevice, cb->commandBuffer, slice.texture, VK_IMAGE_LAYOUT_GENERAL);
+            useTexture(cb, slice.texture);
         }
         return view;
     };
@@ -4201,6 +4770,10 @@ void gpuBeginRenderPass(GpuCommandBuffer cb, GpuRenderPassDesc desc)
 
 void gpuEndRenderPass(GpuCommandBuffer cb)
 {
+    if (!runsOn(cb, QUEUE_GRAPHICS, "gpuEndRenderPass"))
+    {
+        return;
+    }
     VulkanDevice* vulkanDevice = cb->device->vulkanDevice;
     vulkanDevice->dispatchTable.cmdEndRendering(cb->commandBuffer);
     cb->targetSize = { 0, 0 };
@@ -4218,6 +4791,10 @@ static bool insideRenderPass(GpuCommandBuffer cb, const char* function)
 
 void gpuSetViewport(GpuCommandBuffer cb, GpuViewport viewport)
 {
+    if (!runsOn(cb, QUEUE_GRAPHICS, "gpuSetViewport"))
+    {
+        return;
+    }
     if (!insideRenderPass(cb, "gpuSetViewport"))
     {
         return;
@@ -4239,6 +4816,10 @@ void gpuSetViewport(GpuCommandBuffer cb, GpuViewport viewport)
 
 void gpuSetScissor(GpuCommandBuffer cb, GpuScissor scissor)
 {
+    if (!runsOn(cb, QUEUE_GRAPHICS, "gpuSetScissor"))
+    {
+        return;
+    }
     if (!insideRenderPass(cb, "gpuSetScissor"))
     {
         return;
@@ -4253,6 +4834,10 @@ void gpuSetScissor(GpuCommandBuffer cb, GpuScissor scissor)
 
 void gpuDrawIndexedInstanced(GpuCommandBuffer cb, void* vertexDataGpu, void* pixelDataGpu, void* indicesGpu, uint32_t indexCount, uint32_t instanceCount)
 {
+    if (!runsOn(cb, QUEUE_GRAPHICS, "gpuDrawIndexedInstanced"))
+    {
+        return;
+    }
     VulkanDevice* vulkanDevice = cb->device->vulkanDevice;
     VkDeviceAddress pushConstants[3] = {
         reinterpret_cast<VkDeviceAddress>(vertexDataGpu),
@@ -4287,6 +4872,10 @@ void gpuDrawIndexedInstanced(GpuCommandBuffer cb, void* vertexDataGpu, void* pix
 
 void gpuDrawIndexedInstancedIndirect(GpuCommandBuffer cb, void* vertexDataGpu, void* pixelDataGpu, void* indicesGpu, void* argsGpu)
 {
+    if (!runsOn(cb, QUEUE_GRAPHICS, "gpuDrawIndexedInstancedIndirect"))
+    {
+        return;
+    }
     VulkanDevice* vulkanDevice = cb->device->vulkanDevice;
     VkDeviceAddress pushConstants[3] = {
         reinterpret_cast<VkDeviceAddress>(vertexDataGpu),
@@ -4331,6 +4920,10 @@ void gpuDrawIndexedInstancedIndirectMulti(
     void* drawCountGpu,
     uint32_t maxDrawCount)
 {
+    if (!runsOn(cb, QUEUE_GRAPHICS, "gpuDrawIndexedInstancedIndirectMulti"))
+    {
+        return;
+    }
     VulkanDevice* vulkanDevice = cb->device->vulkanDevice;
     VkDeviceAddress pushConstants[3] = {
         reinterpret_cast<VkDeviceAddress>(dataVxGpu),
@@ -4382,6 +4975,10 @@ void gpuDrawIndexedInstancedIndirectMulti(
 
 void gpuDrawMeshlets(GpuCommandBuffer cb, void* meshletDataGpu, void* pixelDataGpu, uint3 dim)
 {
+    if (!runsOn(cb, QUEUE_GRAPHICS, "gpuDrawMeshlets"))
+    {
+        return;
+    }
     VulkanDevice* vulkanDevice = cb->device->vulkanDevice;
     VkDeviceAddress pushConstants[2] = {
         reinterpret_cast<VkDeviceAddress>(meshletDataGpu),
@@ -4405,6 +5002,10 @@ void gpuDrawMeshlets(GpuCommandBuffer cb, void* meshletDataGpu, void* pixelDataG
 
 void gpuDrawMeshletsIndirect(GpuCommandBuffer cb, void* meshletDataGpu, void* pixelDataGpu, void* dimGpu)
 {
+    if (!runsOn(cb, QUEUE_GRAPHICS, "gpuDrawMeshletsIndirect"))
+    {
+        return;
+    }
     VulkanDevice* vulkanDevice = cb->device->vulkanDevice;
     VkDeviceAddress pushConstants[2] = {
         reinterpret_cast<VkDeviceAddress>(meshletDataGpu),
@@ -4505,7 +5106,8 @@ static void buildSwapchainResources(GpuSwapchain swapchain)
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
 
-    vkb::SwapchainBuilder builder{ vulkanDevice->device, swapchain->surface };
+    vkb::SwapchainBuilder builder{ vulkanDevice->physicalDevice, vulkanDevice->device, swapchain->surface,
+                                   vulkanDevice->queueOf[QUEUE_GRAPHICS]->family, swapchain->presentFamily };
     builder.add_image_usage_flags(VK_IMAGE_USAGE_TRANSFER_DST_BIT)
         .set_old_swapchain(swapchain->swapchain);
     // A UNORM swapchain: the app renders display-ready (sRGB-encoded) values and blits them in.
@@ -4555,6 +5157,7 @@ static void buildSwapchainResources(GpuSwapchain swapchain)
     for (const auto& image : vkbSwapchain.get_images().value())
     {
         swapchain->images.push_back(newTexture(swapchain->desc, image, swapchain->device));
+        swapchain->images.back()->swapchain = true;
     }
 
     for (size_t i = 0; i < swapchain->images.size(); i++)
@@ -4574,7 +5177,7 @@ static void waitForDevice(VulkanDevice* vulkanDevice)
     std::lock_guard lock(vulkanDevice->submitMutex);
     if (!vulkanDevice->acquires.empty())
     {
-        submitToQueue(vulkanDevice, {}, {}, {});
+        submitToQueue(vulkanDevice, vulkanDevice->queueOf[QUEUE_GRAPHICS], { .acquires = vulkanDevice->acquires });
     }
     vulkanDevice->dispatchTable.deviceWaitIdle();
 }
@@ -4597,16 +5200,22 @@ GpuSwapchain gpuCreateSwapchain(GpuDevice device, GpuSurface surface, uint32_t i
 {
     VulkanDevice* vulkanDevice = device->vulkanDevice;
 
-    // vk-bootstrap's get_queue(present) needs the surface to query support.
-    vulkanDevice->device.surface = surface->surface;
-
     auto swapchain = new GpuSwapchain_T{};
     swapchain->surface = surface->surface;
     swapchain->fallbackWidth = surface->fallbackWidth;
     swapchain->fallbackHeight = surface->fallbackHeight;
     swapchain->minImages = images;
     swapchain->presentMode = presentMode;
-    swapchain->presentQueue = vulkanDevice->device.get_queue(vkb::QueueType::present).value();
+    // The graphics queue nearly always can present. If not, the first that can.
+    swapchain->presentFamily = vulkanDevice->queueOf[QUEUE_GRAPHICS]->family;
+    VkBool32 presents = VK_FALSE;
+    vkGetPhysicalDeviceSurfaceSupportKHR(vulkanDevice->physicalDevice, swapchain->presentFamily, surface->surface, &presents);
+    if (!presents)
+    {
+        vulkanDevice->device.surface = surface->surface; // which get_queue_index looks at
+        swapchain->presentFamily = vulkanDevice->device.get_queue_index(vkb::QueueType::present).value();
+    }
+    vulkanDevice->dispatchTable.getDeviceQueue(swapchain->presentFamily, 0, &swapchain->presentQueue);
     swapchain->device = device;
 
     buildSwapchainResources(swapchain);
@@ -4636,11 +5245,12 @@ GpuTexture gpuSwapchainImage(GpuSwapchain swapchain)
     VulkanDevice* vulkanDevice = swapchain->device->vulkanDevice;
 
     // Signaled when the image can be drawn to, which may be after this returns.
-    // The next submission waits for it, on the GPU.
+    // The next submission to the graphics queue waits for it, on the GPU.
     VkSemaphore acquired = VK_NULL_HANDLE;
     {
         std::lock_guard lock(vulkanDevice->submitMutex);
-        releaseFinished(vulkanDevice);
+        DeviceQueue* graphics = vulkanDevice->queueOf[QUEUE_GRAPHICS];
+        recycleCommandPools(vulkanDevice, graphics, takeFinished(vulkanDevice, graphics));
         if (!vulkanDevice->acquireFreeList.empty())
         {
             acquired = vulkanDevice->acquireFreeList.back();
@@ -4701,10 +5311,16 @@ void gpuPresent(GpuSwapchain swapchain, GpuSemaphore sema, uint64_t value)
     // graphics are separate families this would otherwise be a spec violation.
     // The binary semaphore it signals is waited on by the present below —
     // signalling on one queue and waiting on another is valid.
-    const VulkanDevice::RecycledCommandPool transition = beginCommandPool(vulkanDevice);
-    transitionImageLayout(vulkanDevice, transition.commandBuffer, swapchain->images[swapchain->imageIndex], VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
-    vulkanDevice->dispatchTable.endCommandBuffer(transition.commandBuffer);
+    DeviceQueue* graphics = vulkanDevice->queueOf[QUEUE_GRAPHICS];
+    CommandPool pool = beginCommandPool(vulkanDevice, graphics);
+    transitionImageLayout(vulkanDevice, pool.commandBuffer, swapchain->images[swapchain->imageIndex], VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    vulkanDevice->dispatchTable.endCommandBuffer(pool.commandBuffer);
     const VkSemaphore presentSemaphore = swapchain->presentSemaphores[swapchain->imageIndex];
+    Submission transition;
+    transition.commandBuffers.push_back(pool.commandBuffer);
+    transition.pools.push_back(std::move(pool));
+    transition.waits.push_back(semaphoreSubmitInfo(sema->semaphore, value));
+    transition.signals.push_back(semaphoreSubmitInfo(presentSemaphore));
 
     VkPresentInfoKHR presentInfo = {};
     presentInfo.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
@@ -4718,7 +5334,10 @@ void gpuPresent(GpuSwapchain swapchain, GpuSemaphore sema, uint64_t value)
     {
         // Both queues are externally synchronized; one lock covers them.
         std::lock_guard lock(vulkanDevice->submitMutex);
-        result = submitToQueue(vulkanDevice, { transition.commandBuffer }, { semaphoreSubmitInfo(sema->semaphore, value) }, { semaphoreSubmitInfo(presentSemaphore) }, transition);
+        recycleCommandPools(vulkanDevice, graphics, takeFinished(vulkanDevice, graphics));
+        transition.newTextures = takeNewTextures(vulkanDevice);
+        transition.acquires = vulkanDevice->acquires;
+        result = submitToQueue(vulkanDevice, graphics, std::move(transition));
         if (result == VK_SUCCESS)
         {
             result = vulkanDevice->dispatchTable.queuePresentKHR(swapchain->presentQueue, &presentInfo);
@@ -4929,6 +5548,10 @@ GpuAccelerationStructure gpuCreateAccelerationStructure(GpuDevice device, GpuAcc
 
 void gpuBuildAccelerationStructures(GpuCommandBuffer cb, Span<GpuAccelerationStructure> as, void* scratchGpu, MODE mode)
 {
+    if (!runsOn(cb, QUEUE_COMPUTE, "gpuBuildAccelerationStructures"))
+    {
+        return;
+    }
     VulkanDevice* vulkanDevice = cb->device->vulkanDevice;
     std::vector<VkAccelerationStructureBuildGeometryInfoKHR> buildInfos;
     std::vector<VkAccelerationStructureBuildRangeInfoKHR*> buildRanges;
