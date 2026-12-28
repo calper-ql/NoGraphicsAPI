@@ -40,7 +40,18 @@ Error handling (section 5) can go in alongside any step.
   document that the scratch size is the sum.
 - **Barriers leave out the mesh and task stages.** `allShaderStages` in
   `gpuBarrier` and `shaderStages` in the descriptor patch pass omit them. The
-  comment there says the mesh features aren't enabled, but they now are.
+  comment there says the mesh features aren't enabled, but they now are. `STAGE`
+  has no mesh or task value either, so a barrier such as compute to mesh can't
+  be expressed. Fix: add both to the enum as well as to the two masks.
+- **`ColorTarget::writeMask` is ignored when a blend state is set.** The
+  pipeline then takes `GpuBlendDesc::colorWriteMask` for every target. Fix:
+  apply both masks.
+- **`gpuCreateSwapchain` ignores `images`.** The image count is always
+  vk-bootstrap's default. So is the present mode (mailbox, or FIFO without it),
+  so an app can't choose vsync; add that along with the fix.
+- **The header needs `GPU_RAY_TRACING_EXTENSION`.** `LOAD_OP` is defined inside
+  that block but `GpuRenderPassDesc` always uses it, so turning ray tracing off
+  in `Config.h` doesn't compile. Fix: move the enum out of the block.
 
 ## 2. Textures
 
@@ -70,7 +81,9 @@ Error handling (section 5) can go in alongside any step.
 - **Scissor and viewport:** both are always the full target. They are already
   dynamic state, so this only needs API calls.
 - **Stencil:** `gpuSetDepthStencilState` sets it, but no render pass attaches a
-  stencil target, and `OP` lacks replace, increment, decrement and invert.
+  stencil target, and `OP` lacks replace, increment, decrement and invert. It
+  also turns the stencil test off when both faces test `OP_ALWAYS`, which is the
+  usual way to write a mask, so it needs an explicit enable.
 - **Separate blend state:** `gpuSetBlendState` aborts when called. Blending only
   works through `GpuRasterDesc::blendState`.
 
@@ -90,6 +103,9 @@ Error handling (section 5) can go in alongside any step.
   Fix: record the pending transitions at the start of the next submission.
 - **Swapchain acquire blocks the CPU.** `gpuSwapchainImage` waits on a fence
   straight after acquiring. Fix: make the next submission wait on a semaphore.
+  `gpuPresent` resets the image's command buffer on the assumption that its last
+  present has finished, which this fence backs up, so it then needs a check of
+  its own.
 
 ### Error handling
 
@@ -98,18 +114,23 @@ Error handling (section 5) can go in alongside any step.
   These should be reported to the caller.
 - **Unchecked results:** `gpuCreateTexture` doesn't check image, memory binding
   or view creation, so a failure returns a broken texture instead of `nullptr`.
+  `gpuSubmit` ignores the result of `vkQueueSubmit`, so a lost device goes
+  unnoticed there.
 - **No detail:** pipeline creation returns `nullptr` with no reason. A message
   callback set by the app would cover this and the `stderr` output.
 
 ## 6. Tests and upkeep
 
 - **Untested calls:** no sample or test uses meshlet pipelines, indirect draws
-  or indirect dispatch.
+  or indirect dispatch. Multisampling, `resolveTargets` and `depthClear` are
+  unused too.
 - **Allocator:** `RangeAllocator`, `gpuReserveMemory` and `gpuMemoryStats` have
   no tests of their own.
 - **Windowed paths:** CI compiles the samples but never runs them, which is how
   the swapchain format bug got in. Running them briefly under Xvfb with
   validation on finds it.
+- **Multithreading:** the `multithreading` sample checks itself and needs no
+  window, so CI could run it as it is.
 - **Windows:** nothing builds there in CI.
 - **Real GPUs:** CI only runs lavapipe, which patches descriptors. The path that
   binds them directly is only covered by running the tests on real hardware.
