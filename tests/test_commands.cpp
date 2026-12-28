@@ -1,7 +1,7 @@
 // Headless checks of the command paths no golden image covers: what a render
-// pass loads, clears, resolves and masks, indirect draws and dispatches,
-// meshlets, and acceleration structures built together. Each draws or computes
-// something small enough to know the exact answer.
+// pass loads, clears, resolves and masks, culling, indirect draws and
+// dispatches, meshlets, and acceleration structures built together. Each draws
+// or computes something small enough to know the exact answer.
 #include "test_common.h"
 
 #include "Utilities.h"        // LinearAllocator, loadIR
@@ -317,6 +317,46 @@ namespace
         gpuFreeDepthStencilState(noDepth);
     }
 
+    // A clockwise rectangle in the left half and a counter-clockwise one, its
+    // corners mirrored, in the right half.
+    void testCulling(Context& ctx)
+    {
+        struct Case
+        {
+            CULL cull;
+            bool clockwise, counterClockwise; // drawn
+            const char* what;
+        };
+        const Case cases[] = {
+            { CULL_CCW, true, false, "CULL_CCW leaves out counter-clockwise triangles only" },
+            { CULL_CW, false, true, "CULL_CW leaves out clockwise triangles only" },
+            { CULL_ALL, false, false, "CULL_ALL leaves out both" },
+            { CULL_NONE, true, true, "CULL_NONE leaves out neither" },
+        };
+
+        auto noDepth = gpuCreateDepthStencilState({});
+        ColorTarget colorTarget = { .format = FORMAT_RGBA8_UNORM };
+        GpuTexture color = ctx.target(FORMAT_RGBA8_UNORM);
+        for (const auto& c : cases)
+        {
+            auto pipeline = ctx.graphics("RectVertex", "RectPixel", { .cull = c.cull, .colorTargets = Span<ColorTarget>(&colorTarget, 1) });
+            ctx.run([&](GpuCommandBuffer cb)
+                    {
+                        gpuSetPipeline(cb, pipeline);
+                        gpuSetDepthStencilState(cb, noDepth);
+                        gpuBeginRenderPass(cb, { .colorTargets = Span<GpuTexture>(&color, 1) });
+                        ctx.draw(cb, ctx.rect(0, 0, SIZE / 2, SIZE), ctx.color(RED));
+                        ctx.draw(cb, ctx.rect(SIZE, 0, SIZE / 2, SIZE), ctx.color(GREEN));
+                        gpuEndRenderPass(cb);
+                        gpuBarrier(cb, STAGE_RASTER_COLOR_OUT, STAGE_TRANSFER); });
+            auto image = ctx.read(color);
+            checkValid(filled(image, 0, 0, SIZE / 2, SIZE, c.clockwise ? RED : CLEARED) &&
+                           filled(image, SIZE / 2, 0, SIZE, SIZE, c.counterClockwise ? GREEN : CLEARED),
+                       c.what);
+        }
+        gpuFreeDepthStencilState(noDepth);
+    }
+
     void testIndirect(Context& ctx)
     {
         auto noDepth = gpuCreateDepthStencilState({});
@@ -606,6 +646,7 @@ int main(int argc, char** argv)
     {
         Context ctx(device, queue);
         testColor(ctx);
+        testCulling(ctx);
         testIndirect(ctx);
         testMeshlets(ctx);
         testAccelerationStructures(ctx);

@@ -108,7 +108,7 @@ int main(int argc, char** argv)
     colorTargets[0].format = FORMAT_RGBA8_UNORM;
     colorTargets[1].format = FORMAT_RGBA32_FLOAT;
     GpuRasterDesc rasterPipeDesc = {
-        .cull = CULL_CCW,
+        .cull = CULL_CW,
         .depthFormat = FORMAT_D32_FLOAT,
         .colorTargets = Span<ColorTarget>(colorTargets, 2)
     };

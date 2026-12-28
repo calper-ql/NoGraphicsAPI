@@ -103,10 +103,11 @@ enum MEMORY
     MEMORY_READBACK,
     MEMORY_DESCRIPTOR
 };
+// The triangles that are not drawn, by the way they go on screen.
 enum CULL
 {
-    CULL_CCW,
-    CULL_CW,
+    CULL_CCW, // counter-clockwise ones
+    CULL_CW,  // clockwise ones
     CULL_ALL,
     CULL_NONE
 };

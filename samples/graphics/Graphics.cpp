@@ -130,7 +130,7 @@ int main()
     colorTargets[1].format = motionVectorsTexture.format;
 
     GpuRasterDesc rasterDesc = {
-        .cull = CULL_CCW,
+        .cull = CULL_CW,
         .depthFormat = depthDesc.format,
         .colorTargets = Span<ColorTarget>(colorTargets, 2)
     };

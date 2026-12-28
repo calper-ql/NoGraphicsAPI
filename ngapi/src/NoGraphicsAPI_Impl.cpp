@@ -2851,7 +2851,8 @@ VkPipeline gpuCreateGraphicsPipelineInternal(VulkanDevice* vulkanDevice, ByteSpa
     rasterizationState.cullMode = desc.cull == CULL_NONE  ? VK_CULL_MODE_NONE
                                   : desc.cull == CULL_ALL ? VK_CULL_MODE_FRONT_AND_BACK
                                                           : VK_CULL_MODE_BACK_BIT;
-    rasterizationState.frontFace = desc.cull == CULL_CW ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    // The back is culled, so the front is the side that CULL doesn't name.
+    rasterizationState.frontFace = desc.cull == CULL_CCW ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
     rasterizationState.lineWidth = 1.0f;
     rasterizationState.depthClampEnable = VK_FALSE;
     rasterizationState.rasterizerDiscardEnable = VK_FALSE;
