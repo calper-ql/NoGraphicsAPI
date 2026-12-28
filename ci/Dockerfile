@@ -16,8 +16,8 @@ FROM archlinux:base-devel
 # --- Mesa / toolchain, pinned to a single Arch Linux Archive snapshot --------
 # Snapshot 2026-06-09 -> Mesa 26.1.2 (the first lavapipe with the
 # descriptor-buffer fix this project's bindless path depends on). The tests
-# fail without the validation layer; the X11/Wayland headers are for GLFW, so
-# the (windowed) samples compile here too even though only the tests run.
+# fail without the validation layer; the X11/Wayland headers are for GLFW, which
+# the windowed samples use, and Xvfb is the display they and test_swapchain run on.
 ARG ALA_SNAPSHOT=2026/06/09
 RUN printf 'Server=https://archive.archlinux.org/repos/%s/$repo/os/$arch\n' "$ALA_SNAPSHOT" \
         > /etc/pacman.d/mirrorlist \
@@ -26,6 +26,7 @@ RUN printf 'Server=https://archive.archlinux.org/repos/%s/$repo/os/$arch\n' "$AL
         cmake ninja git curl \
         vulkan-headers vulkan-icd-loader vulkan-swrast vulkan-validation-layers \
         libx11 libxrandr libxinerama libxcursor libxi libxkbcommon wayland \
+        xorg-server-xvfb \
  && pacman -Scc --noconfirm
 
 # --- slang, pinned to a fixed release for deterministic SPIR-V ----------------

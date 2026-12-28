@@ -179,6 +179,20 @@ compile_shader(SOURCE samples/learning/Tensor.slang STAGE compute OUTPUT learnin
 if(NGAPI_BUILD_TESTS)
     compile_shader(SOURCE tests/shaders/HeapProbe.slang STAGE compute OUTPUT tests/HeapProbe.spv
         EXTRA_DEPENDS ${COMMON_SHADER_DEPS} "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/HeapProbe.h")
+    set(COMMANDS_SHADER_DEPS ${COMMON_SHADER_DEPS}
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/Commands.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/RectCorner.slang")
+    compile_shader(SOURCE tests/shaders/Commands.slang STAGE compute OUTPUT tests/Commands.spv
+        ENTRY countThreads copyRect traceRays
+        EXTRA_DEPENDS ${COMMANDS_SHADER_DEPS})
+    foreach(shader RectVertex:vertex RectMultiVertex:vertex RectMesh:mesh
+                   RectPixel:fragment RectMultiPixel:fragment DepthOnlyPixel:fragment)
+        string(REPLACE ":" ";" shader ${shader})
+        list(GET shader 0 name)
+        list(GET shader 1 stage)
+        compile_shader(SOURCE tests/shaders/${name}.slang STAGE ${stage} OUTPUT tests/${name}.spv
+            EXTRA_DEPENDS ${COMMANDS_SHADER_DEPS})
+    endforeach()
 endif()
 
 add_custom_target(shaders ALL DEPENDS ${NGAPI_SHADER_OUTPUTS})

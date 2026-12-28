@@ -134,6 +134,9 @@ struct GpuSwapchain_T
     // Desired extent when the surface does not report its own size (Wayland).
     uint32_t fallbackWidth = 0;
     uint32_t fallbackHeight = 0;
+    // As asked for by the app, for every rebuild.
+    uint32_t minImages = 0;
+    PRESENT_MODE presentMode = PRESENT_MODE_MAILBOX;
     GpuDevice device;
 };
 #endif // GPU_SURFACE_EXTENSION
@@ -143,6 +146,7 @@ struct GpuAccelerationStructure_T
     VkAccelerationStructureBuildGeometryInfoKHR buildInfo = {};
     std::vector<VkAccelerationStructureBuildRangeInfoKHR> buildRanges;
     std::vector<VkAccelerationStructureGeometryKHR> geometries;
+    GpuAccelerationStructureSizes sizes = {};
     GpuDevice device;
 };
 #endif // GPU_RAY_TRACING_EXTENSION
@@ -170,6 +174,10 @@ VkPipelineStageFlags gpuStageToVkStage(STAGE stage)
         return VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
     case STAGE_ACCELERATION_STRUCTURE_BUILD:
         return VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+    case STAGE_TASK_SHADER:
+        return VK_PIPELINE_STAGE_TASK_SHADER_BIT_EXT;
+    case STAGE_MESH_SHADER:
+        return VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT;
     default:
         return VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
     }
@@ -183,6 +191,8 @@ FORMAT gpuVkFormatToGpuFormat(VkFormat format)
         return FORMAT_RGBA8_UNORM;
     case VK_FORMAT_B8G8R8A8_SRGB:
         return FORMAT_BGRA8_SRGB;
+    case VK_FORMAT_B8G8R8A8_UNORM:
+        return FORMAT_BGRA8_UNORM;
     case VK_FORMAT_D32_SFLOAT:
         return FORMAT_D32_FLOAT;
     case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
@@ -212,6 +222,8 @@ VkFormat gpuFormatToVkFormat(FORMAT format)
         return VK_FORMAT_R8G8B8A8_UNORM;
     case FORMAT_BGRA8_SRGB:
         return VK_FORMAT_B8G8R8A8_SRGB;
+    case FORMAT_BGRA8_UNORM:
+        return VK_FORMAT_B8G8R8A8_UNORM;
     case FORMAT_D32_FLOAT:
         return VK_FORMAT_D32_SFLOAT;
     case FORMAT_RG11B10_FLOAT:
@@ -636,6 +648,9 @@ struct VulkanDevice
     // Subgroup-size limits; cooperative-matrix pipelines pin a required,
     // fully-populated subgroup size and must stay within [min, max].
     VkPhysicalDeviceSubgroupSizeControlProperties subgroupSizeControlProperties = {};
+#ifdef GPU_RAY_TRACING_EXTENSION
+    VkPhysicalDeviceAccelerationStructurePropertiesKHR accelerationStructureProperties = {};
+#endif // GPU_RAY_TRACING_EXTENSION
 
     // Allocation tracking: every buffer by its start, the device address and (mapped) the host
     // pointer, to find the one a pointer is in.
@@ -755,6 +770,10 @@ struct VulkanDevice
         vulkanDevice->descriptorBufferProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT;
         vulkanDevice->subgroupSizeControlProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES;
         vulkanDevice->descriptorBufferProperties.pNext = &vulkanDevice->subgroupSizeControlProperties;
+#ifdef GPU_RAY_TRACING_EXTENSION
+        vulkanDevice->accelerationStructureProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR;
+        vulkanDevice->subgroupSizeControlProperties.pNext = &vulkanDevice->accelerationStructureProperties;
+#endif // GPU_RAY_TRACING_EXTENSION
         vulkanDevice->physicalDeviceProperties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
         vulkanDevice->physicalDeviceProperties2.pNext = &vulkanDevice->descriptorBufferProperties;
         vulkanInstance->instanceDispatchTable.getPhysicalDeviceProperties2(vulkanDevice->physicalDevice, &vulkanDevice->physicalDeviceProperties2);
@@ -1290,6 +1309,7 @@ void* gpuVulkanInstance()
     return vulkanInstance->instance.instance;
 }
 
+#ifdef GPU_SURFACE_EXTENSION
 GpuSurface gpuCreateSurface(void* vulkanSurface, uint32_t fallbackWidth, uint32_t fallbackHeight)
 {
     auto surface = new GpuSurface_T{ static_cast<VkSurfaceKHR>(vulkanSurface), {} };
@@ -1317,6 +1337,7 @@ void gpuDestroySurface(GpuSurface surface)
 
     delete surface;
 }
+#endif // GPU_SURFACE_EXTENSION
 
 RESULT gpuCreateInstance()
 {
@@ -2285,6 +2306,7 @@ VkPipeline gpuCreateGraphicsPipelineInternal(VulkanDevice* vulkanDevice, ByteSpa
         colorFormats.push_back(gpuFormatToVkFormat(target.format));
 
         VkPipelineColorBlendAttachmentState blendAttachment = {};
+        uint8_t writeMask = target.writeMask;
 
         if (desc.blendState)
         {
@@ -2296,11 +2318,7 @@ VkPipeline gpuCreateGraphicsPipelineInternal(VulkanDevice* vulkanDevice, ByteSpa
             blendAttachment.srcAlphaBlendFactor = gpuFactorToVkFactor(blendDesc.srcAlphaFactor);
             blendAttachment.dstAlphaBlendFactor = gpuFactorToVkFactor(blendDesc.dstAlphaFactor);
             blendAttachment.alphaBlendOp = gpuBlendOpToVkBlendOp(blendDesc.alphaOp);
-            blendAttachment.colorWriteMask =
-                ((blendDesc.colorWriteMask & 0x1) ? VK_COLOR_COMPONENT_R_BIT : 0) |
-                ((blendDesc.colorWriteMask & 0x2) ? VK_COLOR_COMPONENT_G_BIT : 0) |
-                ((blendDesc.colorWriteMask & 0x4) ? VK_COLOR_COMPONENT_B_BIT : 0) |
-                ((blendDesc.colorWriteMask & 0x8) ? VK_COLOR_COMPONENT_A_BIT : 0);
+            writeMask &= blendDesc.colorWriteMask;
         }
         else
         {
@@ -2311,12 +2329,12 @@ VkPipeline gpuCreateGraphicsPipelineInternal(VulkanDevice* vulkanDevice, ByteSpa
             blendAttachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
             blendAttachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
             blendAttachment.alphaBlendOp = VK_BLEND_OP_ADD;
-            blendAttachment.colorWriteMask =
-                ((target.writeMask & 0x1) ? VK_COLOR_COMPONENT_R_BIT : 0) |
-                ((target.writeMask & 0x2) ? VK_COLOR_COMPONENT_G_BIT : 0) |
-                ((target.writeMask & 0x4) ? VK_COLOR_COMPONENT_B_BIT : 0) |
-                ((target.writeMask & 0x8) ? VK_COLOR_COMPONENT_A_BIT : 0);
         }
+        blendAttachment.colorWriteMask =
+            ((writeMask & 0x1) ? VK_COLOR_COMPONENT_R_BIT : 0) |
+            ((writeMask & 0x2) ? VK_COLOR_COMPONENT_G_BIT : 0) |
+            ((writeMask & 0x4) ? VK_COLOR_COMPONENT_B_BIT : 0) |
+            ((writeMask & 0x8) ? VK_COLOR_COMPONENT_A_BIT : 0);
 
         blendAttachments.push_back(blendAttachment);
     }
@@ -2740,6 +2758,14 @@ void gpuBlitTexture(GpuCommandBuffer cb, GpuTexture destTexture, GpuTexture srcT
         VK_FILTER_NEAREST);
 }
 
+// Every stage that can read descriptors or acceleration structures.
+static constexpr VkPipelineStageFlags2 allShaderStages =
+    VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+    VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT |
+    VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT |
+    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+
 void gpuSetActiveTextureHeapPtr(GpuCommandBuffer cb, void* ptrGpu)
 {
     GpuDevice device = cb->device;
@@ -2771,17 +2797,13 @@ void gpuSetActiveTextureHeapPtr(GpuCommandBuffer cb, void* ptrGpu)
         patchData.dstDescriptors = static_cast<uint8_t*>(patchedDescriptorDataGpu);
         patchData.rwDstDescriptors = static_cast<uint8_t*>(rwPatchedDescriptorDataGpu);
 
-        // Every stage that reads descriptors.
-        constexpr VkPipelineStageFlags2 shaderStages =
-            VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-
         // The patched heaps are device-global, shared by every heap bind: let
         // shader reads of their previous contents -- earlier in this command
         // buffer or in earlier submissions (all on the same queue) -- finish
         // before overwriting them.
         VkMemoryBarrier2 barrier = {};
         barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
-        barrier.srcStageMask = shaderStages;
+        barrier.srcStageMask = allShaderStages;
         barrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
         VkDependencyInfo dependencyInfo = {};
         dependencyInfo.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
@@ -2800,7 +2822,7 @@ void gpuSetActiveTextureHeapPtr(GpuCommandBuffer cb, void* ptrGpu)
         // reads them (not just compute: draws read them too).
         barrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
         barrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
-        barrier.dstStageMask = shaderStages;
+        barrier.dstStageMask = allShaderStages;
         barrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT;
         vulkanDevice->dispatchTable.cmdPipelineBarrier2(cb->commandBuffer, &dependencyInfo);
 
@@ -2890,6 +2912,8 @@ void gpuBarrier(GpuCommandBuffer cb, STAGE before, STAGE after, HAZARD_FLAGS haz
         case STAGE_COMPUTE:
         case STAGE_PIXEL_SHADER:
         case STAGE_VERTEX_SHADER:
+        case STAGE_TASK_SHADER:
+        case STAGE_MESH_SHADER:
             return VK_ACCESS_2_SHADER_WRITE_BIT;
         case STAGE_RASTER_COLOR_OUT:
             // Includes the fragment-test stages (see gpuStageToVkStage), so
@@ -2911,6 +2935,8 @@ void gpuBarrier(GpuCommandBuffer cb, STAGE before, STAGE after, HAZARD_FLAGS haz
         case STAGE_COMPUTE:
         case STAGE_PIXEL_SHADER:
         case STAGE_VERTEX_SHADER:
+        case STAGE_TASK_SHADER:
+        case STAGE_MESH_SHADER:
             return VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
                    VK_ACCESS_2_UNIFORM_READ_BIT;
         case STAGE_RASTER_COLOR_OUT:
@@ -2925,14 +2951,6 @@ void gpuBarrier(GpuCommandBuffer cb, STAGE before, STAGE after, HAZARD_FLAGS haz
             return VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
         }
     };
-
-    // Every stage that can read descriptors or acceleration structures. (No
-    // task/mesh bits: those are only valid once the mesh shader features are
-    // enabled, which the device does not do.)
-    constexpr VkPipelineStageFlags2 allShaderStages =
-        VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
-        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
-        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
 
     const VkPipelineStageFlags2 srcStage = gpuStageToVkStage(before);
     const VkAccessFlags2 srcAccess = stageWriteAccess(before);
@@ -3177,6 +3195,8 @@ void gpuBeginRenderPass(GpuCommandBuffer cb, GpuRenderPassDesc desc)
         transitionImageLayout(vulkanDevice, cb->commandBuffer, desc.depthStencilTarget, VK_IMAGE_LAYOUT_GENERAL);
     }
 
+    const VkAttachmentLoadOp loadOp = desc.loadOp == LOAD_OP_LOAD ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
+
     std::vector<VkRenderingAttachmentInfo> colorAttachments;
     for (const auto& colorTarget : desc.colorTargets)
     {
@@ -3184,7 +3204,7 @@ void gpuBeginRenderPass(GpuCommandBuffer cb, GpuRenderPassDesc desc)
         colorAttachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
         colorAttachment.imageView = colorTarget->view;
         colorAttachment.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-        colorAttachment.loadOp = desc.loadOp == LOAD_OP_LOAD ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
+        colorAttachment.loadOp = loadOp;
         colorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         colorAttachment.clearValue.color = { 0.0f, 0.0f, 0.0f, 1.0f };
         // (Vega) Resolved at the end into its resolve target, the samples averaged.
@@ -3205,13 +3225,16 @@ void gpuBeginRenderPass(GpuCommandBuffer cb, GpuRenderPassDesc desc)
         depthAttachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
         depthAttachment.imageView = desc.depthStencilTarget->view;
         depthAttachment.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-        depthAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        depthAttachment.loadOp = loadOp;
         depthAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         depthAttachment.clearValue.depthStencil = { desc.depthClear, 0 };
     }
 
-    auto& colorTarget = desc.colorTargets[0];
-    renderingInfo.renderArea.extent = { colorTarget->desc.dimensions.x, colorTarget->desc.dimensions.y };
+    // The pass covers its first target; a depth-only one (a shadow map) has
+    // no colour target to take the size from.
+    assert((!desc.colorTargets.empty() || desc.depthStencilTarget != nullptr) && "a render pass needs a target");
+    const uint3 size = (!desc.colorTargets.empty() ? desc.colorTargets[0] : desc.depthStencilTarget)->desc.dimensions;
+    renderingInfo.renderArea.extent = { size.x, size.y };
     renderingInfo.layerCount = 1;
     renderingInfo.colorAttachmentCount = desc.colorTargets.size();
     renderingInfo.pColorAttachments = colorAttachments.data();
@@ -3223,15 +3246,15 @@ void gpuBeginRenderPass(GpuCommandBuffer cb, GpuRenderPassDesc desc)
     VkViewport viewport = {};
     viewport.x = 0.0f;
     viewport.y = 0.0f;
-    viewport.width = static_cast<float>(colorTarget->desc.dimensions.x);
-    viewport.height = static_cast<float>(colorTarget->desc.dimensions.y);
+    viewport.width = static_cast<float>(size.x);
+    viewport.height = static_cast<float>(size.y);
     viewport.minDepth = 0.0f;
     viewport.maxDepth = 1.0f;
     vulkanDevice->dispatchTable.cmdSetViewport(cb->commandBuffer, 0, 1, &viewport);
 
     VkRect2D scissor = {};
     scissor.offset = { 0, 0 };
-    scissor.extent = { colorTarget->desc.dimensions.x, colorTarget->desc.dimensions.y };
+    scissor.extent = { size.x, size.y };
     vulkanDevice->dispatchTable.cmdSetScissor(cb->commandBuffer, 0, 1, &scissor);
 }
 
@@ -3347,15 +3370,20 @@ void gpuDrawIndexedInstancedIndirectMulti(
 
     Allocation countAlloc = vulkanDevice->findAllocation(reinterpret_cast<VkDeviceAddress>(drawCountGpu));
 
-    VkDrawIndexedIndirectCommand drawCommand = {};
+    // The API takes no maximum: the count is trusted, but the draws Vulkan is
+    // told it may read must all lie inside the arguments' buffer.
+    const VkDeviceSize argsOffset = reinterpret_cast<VkDeviceAddress>(argsGpu) - argsAlloc.address;
+    const VkDeviceSize argsRoom = (argsAlloc.size - argsOffset) / sizeof(VkDrawIndexedIndirectCommand);
+    const uint32_t maxDrawCount = static_cast<uint32_t>(
+        std::min<VkDeviceSize>(argsRoom, vulkanDevice->physicalDeviceProperties2.properties.limits.maxDrawIndirectCount));
 
     vulkanDevice->dispatchTable.cmdDrawIndexedIndirectCount(
         cb->commandBuffer,
         argsAlloc.buffer,
-        reinterpret_cast<VkDeviceAddress>(argsGpu) - argsAlloc.address,
+        argsOffset,
         countAlloc.buffer,
         reinterpret_cast<VkDeviceAddress>(drawCountGpu) - countAlloc.address,
-        vulkanDevice->physicalDeviceProperties2.properties.limits.maxDrawIndirectCount,
+        maxDrawCount,
         sizeof(VkDrawIndexedIndirectCommand));
 }
 
@@ -3502,6 +3530,19 @@ static void buildSwapchainResources(GpuSwapchain swapchain)
     // so the two looked different).
     builder.set_desired_format({ VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR })
         .add_fallback_format({ VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR });
+    // vk-bootstrap clamps the count to the surface's limits, and takes 0 as one
+    // more than its minimum. Present modes are in order of preference; FIFO is
+    // the one every surface has.
+    builder.set_desired_min_image_count(swapchain->minImages);
+    if (swapchain->presentMode == PRESENT_MODE_IMMEDIATE)
+    {
+        builder.add_fallback_present_mode(VK_PRESENT_MODE_IMMEDIATE_KHR);
+    }
+    if (swapchain->presentMode != PRESENT_MODE_FIFO)
+    {
+        builder.add_fallback_present_mode(VK_PRESENT_MODE_MAILBOX_KHR);
+    }
+    builder.add_fallback_present_mode(VK_PRESENT_MODE_FIFO_KHR);
     // When the surface dictates its own size (e.g. X11) vk-bootstrap uses
     // currentExtent and ignores this; when it does not (e.g. Wayland reports
     // currentExtent = 0xFFFFFFFF) vk-bootstrap would otherwise fall back to its
@@ -3585,7 +3626,7 @@ static void recreateSwapchain(GpuSwapchain swapchain)
     buildSwapchainResources(swapchain);
 }
 
-GpuSwapchain gpuCreateSwapchain(GpuDevice device, GpuSurface surface, uint32_t images)
+GpuSwapchain gpuCreateSwapchain(GpuDevice device, GpuSurface surface, uint32_t images, PRESENT_MODE presentMode)
 {
     VulkanDevice* vulkanDevice = device->vulkanDevice;
 
@@ -3596,6 +3637,8 @@ GpuSwapchain gpuCreateSwapchain(GpuDevice device, GpuSurface surface, uint32_t i
     swapchain->surface = surface->surface;
     swapchain->fallbackWidth = surface->fallbackWidth;
     swapchain->fallbackHeight = surface->fallbackHeight;
+    swapchain->minImages = images;
+    swapchain->presentMode = presentMode;
     swapchain->presentQueue = vulkanDevice->device.get_queue(vkb::QueueType::present).value();
     swapchain->device = device;
 
@@ -3891,10 +3934,18 @@ GpuAccelerationStructureSizes gpuAccelerationStructureSizes(GpuDevice device, Gp
         primitiveCounts.data(),
         &sizeInfo);
 
+    // Whole multiples of the scratch alignment, so that structures built
+    // together (gpuBuildAccelerationStructures) can have theirs end to end.
+    const VkDeviceSize alignment = std::max<VkDeviceSize>(1, vulkanDevice->accelerationStructureProperties.minAccelerationStructureScratchOffsetAlignment);
+    auto alignScratch = [alignment](VkDeviceSize size)
+    {
+        return (size + alignment - 1) & ~(alignment - 1);
+    };
+
     return {
         sizeInfo.accelerationStructureSize,
-        sizeInfo.updateScratchSize,
-        sizeInfo.buildScratchSize
+        alignScratch(sizeInfo.updateScratchSize),
+        alignScratch(sizeInfo.buildScratchSize)
     };
 }
 
@@ -3919,6 +3970,7 @@ GpuAccelerationStructure gpuCreateAccelerationStructure(GpuDevice device, GpuAcc
 
     auto as = new GpuAccelerationStructure_T();
     as->device = device;
+    as->sizes = gpuAccelerationStructureSizes(device, desc);
 
     as->buildInfo = gpuBuildInfoToVkBuildInfo(desc, as->geometries);
     as->buildInfo.dstAccelerationStructure = vkAs;
@@ -3941,6 +3993,7 @@ void gpuBuildAccelerationStructures(GpuCommandBuffer cb, Span<GpuAccelerationStr
     VulkanDevice* vulkanDevice = cb->device->vulkanDevice;
     std::vector<VkAccelerationStructureBuildGeometryInfoKHR> buildInfos;
     std::vector<VkAccelerationStructureBuildRangeInfoKHR*> buildRanges;
+    VkDeviceAddress scratch = reinterpret_cast<VkDeviceAddress>(scratchGpu);
     for (const auto& a : as)
     {
         if (mode == MODE_UPDATE)
@@ -3954,7 +4007,9 @@ void gpuBuildAccelerationStructures(GpuCommandBuffer cb, Span<GpuAccelerationStr
             a->buildInfo.srcAccelerationStructure = VK_NULL_HANDLE;
         }
 
-        a->buildInfo.scratchData.deviceAddress = reinterpret_cast<VkDeviceAddress>(scratchGpu);
+        // The builds may run at the same time, so none shares its scratch memory.
+        a->buildInfo.scratchData.deviceAddress = scratch;
+        scratch += mode == MODE_UPDATE ? a->sizes.updateScratchSize : a->sizes.buildScratchSize;
 
         buildInfos.push_back(a->buildInfo);
         buildRanges.push_back(a->buildRanges.data());

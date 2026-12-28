@@ -1,0 +1,137 @@
+// Swapchain checks. Unlike the other tests this one needs a window system;
+// ci-run.sh gives it a virtual one (Xvfb).
+#include "test_common.h"
+
+#include "Utilities.h" // loadIR
+#include "shaders/Commands.h"
+#include "window.h"
+
+#include <algorithm>
+#include <cstring>
+#include <iostream>
+#include <set>
+#include <string>
+
+namespace
+{
+    int failures = 0;
+
+    void check(bool ok, const std::string& what)
+    {
+        std::cout << (ok ? "  ok   " : "  FAIL ") << what << "\n";
+        if (!ok)
+        {
+            failures++;
+        }
+    }
+} // namespace
+
+int main(int argc, char** argv)
+{
+    test::Args args = test::parseArgs(argc, argv);
+
+    gpuCreateInstance();
+    test::beginValidationCapture();
+
+    auto device = gpuCreateDevice(args.device);
+    if (!device)
+    {
+        std::cerr << "FAIL [swapchain]: no suitable device at index " << args.device << "\n";
+        return 1;
+    }
+    auto window = ngapi::createWindow("NoGraphicsAPI - swapchain test", 64, 64);
+    auto surface = ngapi::createSurface(window);
+    auto queue = gpuCreateQueue(device);
+    {
+        LinearAllocator allocator(device);
+        auto indices = allocator.allocate<uint32_t>(6);
+        const uint32_t quad[] = { 0, 1, 2, 2, 1, 3 };
+        memcpy(indices.cpu, quad, sizeof(quad));
+        auto rect = allocator.allocate<RectData>();
+        *rect.cpu = { .rect = { -1, -1, 1, 1 } };
+        auto color = allocator.allocate<RectColor>();
+        color.cpu->color = { 1, 0, 0, 1 };
+        auto noDepth = gpuCreateDepthStencilState({});
+
+        auto vertexIR = loadIR(std::string(NGAPI_TEST_SHADER_DIR) + "/tests/RectVertex.spv");
+        auto pixelIR = loadIR(std::string(NGAPI_TEST_SHADER_DIR) + "/tests/RectPixel.spv");
+
+        struct Case
+        {
+            PRESENT_MODE mode;
+            uint32_t images;
+            const char* name;
+        };
+        const Case cases[] = {
+            { PRESENT_MODE_FIFO, 0, "FIFO, default images" },
+            { PRESENT_MODE_FIFO, 7, "FIFO, 7 images" },
+            { PRESENT_MODE_MAILBOX, 2, "MAILBOX, 2 images" },
+            { PRESENT_MODE_IMMEDIATE, 2, "IMMEDIATE, 2 images" }
+        };
+        size_t defaultImages = 0;
+        for (const Case& c : cases)
+        {
+            auto swapchain = gpuCreateSwapchain(device, surface, c.images, c.mode);
+            const FORMAT format = gpuSwapchainDesc(swapchain).format;
+            auto formats = gpuSurfaceFormats(device, surface);
+            check(format != FORMAT_NONE && std::find(formats.begin(), formats.end(), format) != formats.end(),
+                  std::string(c.name) + ": the format is known, and one of the surface's");
+
+            // A pipeline made for the format draws straight into the images.
+            ColorTarget colorTarget = { .format = format };
+            auto pipeline = gpuCreateGraphicsPipeline(device, ByteSpan(vertexIR), ByteSpan(pixelIR), { .colorTargets = Span<ColorTarget>(&colorTarget, 1) });
+            auto semaphore = gpuCreateSemaphore(device, 0);
+            std::set<GpuTexture> images;
+            for (uint64_t frame = 1; frame <= 32; frame++)
+            {
+                ngapi::pollEvents(window);
+                GpuTexture image = gpuSwapchainImage(swapchain);
+                images.insert(image);
+                auto cb = gpuStartCommandRecording(queue);
+                gpuSetPipeline(cb, pipeline);
+                gpuSetDepthStencilState(cb, noDepth);
+                gpuBeginRenderPass(cb, { .colorTargets = Span<GpuTexture>(&image, 1) });
+                gpuDrawIndexedInstanced(cb, rect.gpu, color.gpu, indices.gpu, 6, 1);
+                gpuEndRenderPass(cb);
+                gpuSubmit(queue, Span<GpuCommandBuffer>(&cb, 1), semaphore, frame);
+                gpuPresent(swapchain, semaphore, frame);
+                gpuWaitSemaphore(semaphore, frame);
+            }
+            std::cout << "       " << c.name << ": " << images.size() << " images used\n";
+            if (c.images == 0)
+            {
+                defaultImages = images.size();
+            }
+            else if (c.mode == PRESENT_MODE_FIFO)
+            {
+                // FIFO goes round all of them.
+                check(images.size() >= c.images && images.size() > defaultImages, std::string(c.name) + ": the swapchain has the images asked for");
+            }
+            check(!test::validationFailed(), std::string(c.name) + ": drawing and presenting is valid");
+
+            gpuDestroySwapchain(swapchain);
+            gpuDestroySemaphore(semaphore);
+            gpuFreePipeline(pipeline);
+        }
+        gpuFreeDepthStencilState(noDepth);
+    }
+    gpuDestroyQueue(queue);
+    ngapi::destroySurface(window, surface);
+    gpuDestroyDevice(device);
+    test::endValidationCapture();
+    ngapi::destroyWindow(window);
+    gpuDestroyInstance();
+
+    if (test::validationFailed())
+    {
+        std::cerr << "FAIL [swapchain]: Vulkan validation messages were emitted\n";
+        return 1;
+    }
+    if (failures > 0)
+    {
+        std::cerr << "FAIL [swapchain]: " << failures << " check(s) failed\n";
+        return 1;
+    }
+    std::cout << "PASS [swapchain]\n";
+    return 0;
+}

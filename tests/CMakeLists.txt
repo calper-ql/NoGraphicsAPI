@@ -31,12 +31,36 @@ endfunction()
 add_render_test(test_compute    test_compute.cpp    samples/compute)
 add_render_test(test_graphics   test_graphics.cpp   samples/graphics)
 add_render_test(test_heaps      test_heaps.cpp      samples/common) # no golden; texture-heap checks
+add_render_test(test_commands   test_commands.cpp   samples/common) # no golden; draws, passes, builds
 add_render_test(test_raytracing test_raytracing.cpp samples/raytracing)
 add_render_test(test_msdf       test_msdf.cpp       samples/common)
 
 # API contract checks: no golden image and no shaders.
 add_executable(test_api test_api.cpp)
 target_link_libraries(test_api PRIVATE test-common)
+
+# gpuMalloc's pools. RangeAllocator is internal to the library.
+add_executable(test_memory test_memory.cpp)
+target_link_libraries(test_memory PRIVATE test-common)
+target_include_directories(test_memory PRIVATE "${PROJECT_SOURCE_DIR}/ngapi/src")
+
+# Needs a window system, and the windowing backend that comes with the samples.
+if(NGAPI_BUILD_SAMPLES)
+    add_render_test(test_swapchain test_swapchain.cpp samples/common)
+    target_link_libraries(test_swapchain PRIVATE ngapi-platform)
+endif()
+
+# The library must also compile with either extension in Config.h turned off.
+# Defining Config.h's include guard empties it, so that these choose instead.
+function(add_config_check name)
+    add_library(${name} OBJECT "${PROJECT_SOURCE_DIR}/ngapi/src/NoGraphicsAPI_Impl.cpp")
+    target_compile_definitions(${name} PRIVATE NO_GRAPHICS_API_CONFIG_H ${ARGN})
+    target_include_directories(${name} PRIVATE "${NGAPI_INCLUDE_DIR}" "${PROJECT_SOURCE_DIR}/ngapi/src" "${PROJECT_SOURCE_DIR}/ngapi/shaders")
+    target_link_libraries(${name} PRIVATE Vulkan::Vulkan vk-bootstrap::vk-bootstrap)
+    target_compile_features(${name} PRIVATE cxx_std_20)
+endfunction()
+add_config_check(ngapi-without-ray-tracing GPU_SURFACE_EXTENSION)
+add_config_check(ngapi-without-surface     GPU_RAY_TRACING_EXTENSION)
 
 # LD_PRELOADed by ci-run.sh to run test_api as on a host without a window system.
 if(UNIX AND NOT APPLE)

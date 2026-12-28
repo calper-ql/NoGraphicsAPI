@@ -182,7 +182,9 @@ enum FORMAT
     FORMAT_RGBA16_FLOAT,
     // Single-channel 8-bit unorm: coverage masks (font atlases, rasterized
     // SVG icons). Appended so existing ordinals stay stable.
-    FORMAT_R8_UNORM /*, ...*/
+    FORMAT_R8_UNORM,
+    // What swapchains usually are (see gpuSwapchainDesc).
+    FORMAT_BGRA8_UNORM /*, ...*/
 };
 enum USAGE_FLAGS
 {
@@ -200,7 +202,9 @@ enum STAGE
     STAGE_RASTER_COLOR_OUT,
     STAGE_PIXEL_SHADER,
     STAGE_VERTEX_SHADER,
-    STAGE_ACCELERATION_STRUCTURE_BUILD /*, ...*/
+    STAGE_ACCELERATION_STRUCTURE_BUILD,
+    STAGE_TASK_SHADER,
+    STAGE_MESH_SHADER /*, ...*/
 };
 enum HAZARD_FLAGS
 {
@@ -216,6 +220,19 @@ enum SIGNAL
     SIGNAL_ATOMIC_MAX,
     SIGNAL_ATOMIC_OR /*, ...*/
 };
+enum LOAD_OP
+{
+    LOAD_OP_CLEAR,
+    LOAD_OP_LOAD
+};
+#ifdef GPU_SURFACE_EXTENSION
+enum PRESENT_MODE
+{
+    PRESENT_MODE_MAILBOX,  // no tearing, a waiting frame replaced by a newer one; FIFO where unsupported
+    PRESENT_MODE_FIFO,     // vsync: every frame shown, in order
+    PRESENT_MODE_IMMEDIATE // shown at once, may tear; MAILBOX, then FIFO, where unsupported
+};
+#endif // GPU_SURFACE_EXTENSION
 #ifdef GPU_RAY_TRACING_EXTENSION
 enum INDEX_TYPE
 {
@@ -236,11 +253,6 @@ enum TYPE
 {
     TYPE_BOTTOM_LEVEL,
     TYPE_TOP_LEVEL
-};
-enum LOAD_OP
-{
-    LOAD_OP_CLEAR,
-    LOAD_OP_LOAD
 };
 #endif // GPU_RAY_TRACING_EXTENSION
 
@@ -325,7 +337,7 @@ struct GpuRenderPassDesc
 {
     Span<GpuTexture> colorTargets = {};
     GpuTexture depthStencilTarget = nullptr;
-    LOAD_OP loadOp = LOAD_OP_CLEAR;
+    LOAD_OP loadOp = LOAD_OP_CLEAR; // every target's, the depth target's too
     // (Vega) Multisampled colour targets resolved into these at the pass's end, the samples
     // averaged: one for each colour target, or none. A resolved target's own samples aren't kept.
     Span<GpuTexture> resolveTargets = {};
@@ -430,6 +442,7 @@ struct GpuAccelerationStructureDesc
 
 #ifdef GPU_EXPOSE_INTERNAL
 void* gpuVulkanInstance();
+#ifdef GPU_SURFACE_EXTENSION
 // fallbackWidth/Height: the window's framebuffer size in pixels. Used as the
 // swapchain's desired extent when the surface does not report its own size
 // (e.g. Wayland, where currentExtent is 0xFFFFFFFF); ignored otherwise. Pass 0
@@ -437,6 +450,7 @@ void* gpuVulkanInstance();
 GpuSurface gpuCreateSurface(void* vulkanSurface, uint32_t fallbackWidth = 0, uint32_t fallbackHeight = 0);
 void* gpuVulkanSurface(GpuSurface surface);
 void gpuDestroySurface(GpuSurface surface);
+#endif // GPU_SURFACE_EXTENSION
 #endif // GPU_EXPOSE_INTERNAL
 
 // Instance
@@ -560,7 +574,9 @@ void gpuDrawMeshletsIndirect(GpuCommandBuffer cb, void* meshletDataGpu, void* pi
 #ifdef GPU_SURFACE_EXTENSION
 Span<FORMAT> gpuSurfaceFormats(GpuDevice device, GpuSurface surface);
 
-GpuSwapchain gpuCreateSwapchain(GpuDevice device, GpuSurface surface, uint32_t images);
+// images: the fewest images the swapchain should have, clamped to what the surface supports (it may
+// have more); 0 for one more than the surface's minimum.
+GpuSwapchain gpuCreateSwapchain(GpuDevice device, GpuSurface surface, uint32_t images, PRESENT_MODE presentMode = PRESENT_MODE_MAILBOX);
 void gpuDestroySwapchain(GpuSwapchain swapchain);
 
 GpuTextureDesc gpuSwapchainDesc(GpuSwapchain swapchain);
@@ -572,6 +588,8 @@ void gpuPresent(GpuSwapchain swapchain, GpuSemaphore sema, uint64_t value);
 #ifdef GPU_RAY_TRACING_EXTENSION
 GpuAccelerationStructureSizes gpuAccelerationStructureSizes(GpuDevice device, GpuAccelerationStructureDesc desc);
 GpuAccelerationStructure gpuCreateAccelerationStructure(GpuDevice device, GpuAccelerationStructureDesc desc, void* ptrGpu, uint64_t size);
+// The structures are built side by side, each in scratch memory of its own: scratchGpu needs the sum
+// of their buildScratchSize (updateScratchSize for MODE_UPDATE).
 void gpuBuildAccelerationStructures(GpuCommandBuffer cb, Span<GpuAccelerationStructure> as, void* scratchGpu, MODE mode);
 void gpuDestroyAccelerationStructure(GpuAccelerationStructure as);
 

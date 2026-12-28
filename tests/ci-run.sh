@@ -26,8 +26,8 @@ EXTRA_ARGS=("$@")
 # Deterministic floating point from lavapipe's rasteriser.
 export LP_NUM_THREADS="${LP_NUM_THREADS:-1}"
 
-# The samples are windowed and can't run here, but they are compiled so a
-# change that breaks one (on this compiler) fails CI instead of going unnoticed.
+# The samples too: a change that breaks one fails here instead of going unnoticed
+# (they are run further down).
 echo "==> Configure (core + tests + samples)"
 cmake -S "$ROOT" -B "$BUILD" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
@@ -42,7 +42,7 @@ cmake --build "$BUILD" -j"$(nproc)"
 cd "$BUILD/bin"
 
 status=0
-for t in test_api test_heaps test_compute test_graphics test_raytracing test_msdf; do
+for t in test_api test_memory test_heaps test_commands test_compute test_graphics test_raytracing test_msdf; do
     echo "==> $t ${MODE_ARGS[*]} ${EXTRA_ARGS[*]}"
     if ! "./$t" "${MODE_ARGS[@]}" "${EXTRA_ARGS[@]}"; then
         status=1
@@ -58,6 +58,59 @@ elif ! grep -q "no_wsi: hid" <<< "$no_wsi_out"; then
     status=1
 fi
 echo "$no_wsi_out"
+
+# Headless and self-checking. (Its timings are not checked.)
+echo "==> multithreading sample"
+if ! ./multithreading; then
+    status=1
+fi
+
+# Swapchains, on a virtual display: their own test, then the windowed samples
+# for a few seconds each, which must still be running then and must not have
+# made the validation layer report anything.
+echo "==> Windowed (Xvfb)"
+if command -v Xvfb > /dev/null; then
+    Xvfb -displayfd 3 -screen 0 1280x800x24 -nolisten tcp 3> xvfb_display.log 2> xvfb.log &
+    xvfb=$!
+    trap 'kill "$xvfb" 2> /dev/null || true' EXIT
+    for _ in $(seq 100); do
+        [[ -s xvfb_display.log ]] && break
+        sleep 0.1
+    done
+    windowed=(env -u WAYLAND_DISPLAY "DISPLAY=:$(cat xvfb_display.log)")
+
+    if ! "${windowed[@]}" ./test_swapchain "${EXTRA_ARGS[@]}"; then
+        status=1
+    fi
+
+    samples=(compute graphics raytracing msdf)
+    pids=()
+    for s in "${samples[@]}"; do
+        "${windowed[@]}" NGAPI_VALIDATION=1 timeout 10 "./$s" > "sample_$s.log" 2>&1 &
+        pids+=($!)
+    done
+    for i in "${!samples[@]}"; do
+        s="${samples[$i]}"
+        result=0
+        wait "${pids[$i]}" || result=$?
+        if [[ $result -ne 124 ]]; then # 124: timeout had to stop it
+            echo "FAIL [$s sample]: exited by itself with status $result"
+            tail -n 20 "sample_$s.log"
+            status=1
+        elif grep -qE "Validation (Error|Warning)" "sample_$s.log"; then
+            echo "FAIL [$s sample]: Vulkan validation messages were emitted"
+            grep -E -A 1 "Validation (Error|Warning)" "sample_$s.log" | head -n 10
+            status=1
+        else
+            echo "PASS [$s sample]"
+        fi
+    done
+elif [[ -n "${NGAPI_TEST_ALLOW_NO_WINDOW:-}" ]]; then
+    echo "warning: Xvfb is not installed; swapchains are not tested"
+else
+    echo "FAIL [windowed]: Xvfb is not installed. Install it, or set NGAPI_TEST_ALLOW_NO_WINDOW=1 to run without."
+    status=1
+fi
 
 # compile_shader's C++/GPU layout check must reject mismatched shared structs:
 # tests/layout/Mismatch.h has one of each kind the check reports.
