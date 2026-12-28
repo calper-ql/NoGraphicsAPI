@@ -1,0 +1,104 @@
+# Memory and shader data
+
+There are no buffer objects. `gpuMalloc` returns a pointer, structs hold
+pointers, and shaders follow them.
+
+## Allocating
+
+```cpp
+auto numbers = static_cast<float*>(gpuMalloc(device, 1024 * sizeof(float)));
+numbers[0] = 1.0f; // an ordinary CPU pointer
+
+auto numbersGpu = static_cast<float*>(gpuHostToDevicePointer(device, numbers));
+```
+
+The CPU and the GPU have different addresses for the same memory. Write through
+the pointer `gpuMalloc` returned. Everything the GPU uses, in structs and in
+calls that record commands, takes the one from `gpuHostToDevicePointer`. That
+works for a pointer into the middle of an allocation too.
+
+| Memory | `gpuMalloc` returns | Use it for |
+| --- | --- | --- |
+| `MEMORY_DEFAULT` | a CPU pointer | What the CPU writes and the GPU reads. Slow for the CPU to read. |
+| `MEMORY_GPU` | a **GPU** pointer | Textures, and data only the GPU touches |
+| `MEMORY_READBACK` | a CPU pointer | What the GPU writes and the CPU reads |
+| `MEMORY_DESCRIPTOR` | a CPU pointer | [Texture heaps](textures.md#the-heap), and nothing else |
+
+- `gpuFree` takes the pointer that `gpuMalloc` returned. The GPU must be done
+  with the memory: see [waiting](synchronization.md#submitting-and-waiting).
+- `gpuMalloc` returns `nullptr` when there is no memory left.
+- Memory isn't cleared, except `MEMORY_DESCRIPTOR`.
+- Allocations are cheap. They come from large blocks, and start at a multiple of
+  at least 256 bytes. `gpuReserveMemory` makes the blocks up front, and
+  `gpuMemoryStats` tells how full they are.
+
+To fill `MEMORY_GPU`, copy into it:
+
+```cpp
+void* fast = gpuMalloc(device, 1024 * sizeof(float), MEMORY_GPU);
+
+GpuCommandBuffer commandBuffer = gpuStartCommandRecording(queue);
+gpuMemCpy(commandBuffer, fast, numbersGpu, 1024 * sizeof(float)); // destination, source, bytes
+gpuBarrier(commandBuffer, STAGE_TRANSFER, STAGE_COMPUTE);
+```
+
+## Giving a shader its data
+
+Write one struct, in a header that both C++ and the shader include:
+
+```cpp
+#include "NoGraphicsAPI.h"
+
+struct alignas(16) BlurData
+{
+    float* input;
+    float* output;
+    uint count;
+};
+```
+
+The shader takes a pointer to it, and follows the pointers inside:
+
+```hlsl
+[numthreads(64, 1, 1)]
+void main(uint3 thread : SV_DispatchThreadID, BlurData* data)
+{
+    if (thread.x < data->count)
+        data->output[thread.x] = data->input[thread.x] * 0.5;
+}
+```
+
+Fill it in with GPU pointers, and pass a GPU pointer to it:
+
+```cpp
+auto data = static_cast<BlurData*>(gpuMalloc(device, sizeof(BlurData)));
+data->input = static_cast<float*>(fast);
+data->output = numbersGpu;
+data->count = 1024;
+
+gpuSetPipeline(commandBuffer, pipeline);
+gpuDispatch(commandBuffer, gpuHostToDevicePointer(device, data), { 1024 / 64, 1, 1 });
+```
+
+The GPU reads the struct when it runs, not when the command is recorded. Don't
+change it until that work has finished; to give two dispatches different data,
+use two structs.
+
+A vertex and a pixel shader each get two pointers, the vertex data and then the
+pixel data: see [Drawing](drawing.md#shaders).
+
+## Struct layout
+
+C++ and the shader compiler each lay the struct out, and must agree:
+
+- **Padding from `alignas` exists only in C++.** `alignas(16)` on the struct is
+  fine for a single one. If the shader indexes an array of them, make `sizeof` a
+  multiple of 16 with members of your own.
+- **`bool` is 1 byte in C++ and 4 on the GPU.** Use `uint`.
+- **A vector may not cross a 16-byte line.** A `float3` or `uint3` can start at
+  offset 0 or 4 of each 16 bytes, but not at 8 or 12. Put it first, or
+  put a scalar after it.
+
+`compile_shader`, the CMake helper, checks the first two and fails the build if
+the layouts differ. The last is reported by Vulkan's validation. More in
+[ngapi/README.md](../ngapi/README.md#struct-layout-check).

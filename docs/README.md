@@ -1,0 +1,28 @@
+# NGAPI documentation
+
+New here? Run the first example in the [main README](../README.md#windowless-usage),
+then read the guides in this order.
+
+| Guide | What it covers |
+| --- | --- |
+| [Memory and shader data](memory.md) | `gpuMalloc`, CPU and GPU pointers, how shaders get their data |
+| [Textures](textures.md) | Every type, mips, copies, views, formats, the texture heap |
+| [Samplers](samplers.md) | Declaring samplers in shader code |
+| [Drawing](drawing.md) | Pipelines, render passes, depth, blending, indirect draws, meshlets, windows |
+| [Synchronization](synchronization.md) | Submitting work, waiting for it, frames in flight, barriers |
+| [Ray tracing](raytracing.md) | Building acceleration structures and tracing rays |
+| [Multithreading](multithreading.md) | What can be called from which thread, and how that was made to work |
+| [Planned improvements](improvements.md) | What is still missing, and the order to do it in |
+
+Building the library into your project, and compiling shaders for it, is in
+[ngapi/README.md](../ngapi/README.md).
+
+## Finding mistakes
+
+Set the environment variable `NGAPI_VALIDATION=1` to turn on Vulkan's validation
+layers. They report most mistakes, missing barriers excepted; add
+`VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true` to have those reported too. It makes
+everything much slower, so it is off by default.
+
+`NGAPI_MARKERS=1` turns on `gpuBeginMarker`, `gpuEndMarker` and `gpuInsertMarker`,
+which name parts of a frame in tools such as RenderDoc.
