@@ -14,11 +14,12 @@
 FROM archlinux:base-devel
 
 # --- Mesa / toolchain, pinned to a single Arch Linux Archive snapshot --------
-# Snapshot 2026-06-09 -> Mesa 26.1.2 (the first lavapipe with the
-# descriptor-buffer fix this project's bindless path depends on). The tests
+# Snapshot 2026-10-10 -> Mesa 26.2.4. (26.1.2 is the first lavapipe with the
+# descriptor-buffer fix this project's bindless path depends on, but it blits a
+# 2D texture to the wrong slice of a 3D one.) The tests
 # fail without the validation layer; the X11/Wayland headers are for GLFW, which
 # the windowed samples use, and Xvfb is the display they and test_swapchain run on.
-ARG ALA_SNAPSHOT=2026/06/09
+ARG ALA_SNAPSHOT=2026/10/10
 RUN printf 'Server=https://archive.archlinux.org/repos/%s/$repo/os/$arch\n' "$ALA_SNAPSHOT" \
         > /etc/pacman.d/mirrorlist \
  && sed -i 's/^ *SigLevel.*/SigLevel = Never/' /etc/pacman.conf \
@@ -30,7 +31,8 @@ RUN printf 'Server=https://archive.archlinux.org/repos/%s/$repo/os/$arch\n' "$AL
  && pacman -Scc --noconfirm
 
 # --- slang, pinned to a fixed release for deterministic SPIR-V ----------------
-ARG SLANG_VERSION=2026.10.2
+# Not 2026.4 to 2026.10.2: see ngapi/cmake/CompileShaders.cmake.
+ARG SLANG_VERSION=2026.24.2
 RUN curl -fsSL -o /tmp/slang.tar.gz \
       "https://github.com/shader-slang/slang/releases/download/v${SLANG_VERSION}/slang-${SLANG_VERSION}-linux-x86_64.tar.gz" \
  && mkdir -p /opt/slang \

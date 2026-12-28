@@ -101,7 +101,9 @@ add_custom_target(my_shaders ALL DEPENDS ${NGAPI_SHADER_OUTPUTS})
 ```
 
 `slangc` is picked up from `PATH` or the `VULKAN_SDK` environment variable;
-pass `-DSLANGC=/path/to/slangc` to override.
+pass `-DSLANGC=/path/to/slangc` to override. Avoid versions 2026.4 to 2026.10.2:
+with those, neighbouring pixels or threads that use different textures read the
+wrong ones. `CompileShaders.cmake` warns about them.
 
 ### Struct layout check
 

@@ -40,6 +40,18 @@ if(NOT SLANGC)
         HINTS "${VULKAN_SDK}/Bin" "${VULKAN_SDK}/bin" "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/bin")
 endif()
 
+# These versions leave a mark out of the SPIR-V that says a texture index may
+# differ between neighbouring threads (NonUniform, on the loaded image). Some of
+# the threads then read another's texture, and nothing reports it.
+if(SLANGC)
+    execute_process(COMMAND "${SLANGC}" -v OUTPUT_VARIABLE _ngapi_slang_version ERROR_VARIABLE _ngapi_slang_version)
+    if(_ngapi_slang_version MATCHES "([0-9]+\\.[0-9]+(\\.[0-9]+)?)"
+            AND CMAKE_MATCH_1 VERSION_GREATER_EQUAL 2026.4 AND CMAKE_MATCH_1 VERSION_LESS 2026.11)
+        message(WARNING "slangc ${CMAKE_MATCH_1} compiles shaders in which neighbouring pixels or threads use "
+            "different textures so that they read the wrong ones. Use 2026.11 or later (${SLANGC}).")
+    endif()
+endif()
+
 option(NGAPI_SHADER_LAYOUT_CHECK
     "Fail the shader build when a struct shared between C++ and a shader has a different layout on each side" ON)
 
