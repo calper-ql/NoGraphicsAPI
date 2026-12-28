@@ -117,7 +117,7 @@ int main(int argc, char** argv)
     auto pixelIR = loadIR(std::string(NGAPI_TEST_SHADER_DIR) + "/graphics/Pixel.spv");
     auto pipeline = gpuCreateGraphicsPipeline(device, ByteSpan(vertexIR), ByteSpan(pixelIR), rasterPipeDesc);
 
-    GpuDepthStencilDesc depthDescState = { .depthMode = (DEPTH_FLAGS)(DEPTH_READ | DEPTH_WRITE), .depthTest = OP_LESS };
+    GpuDepthStencilDesc depthDescState = { .depthMode = DEPTH_READ | DEPTH_WRITE, .depthTest = OP_LESS };
     auto depthState = gpuCreateDepthStencilState(depthDescState);
 
     auto taaIR = loadIR(std::string(NGAPI_TEST_SHADER_DIR) + "/common/TAA.spv");
@@ -233,15 +233,9 @@ int main(int argc, char** argv)
             gpuBarrier(commandBuffer, STAGE_TRANSFER, STAGE_PIXEL_SHADER);
         }
 
-        GpuTexture colorTargetsGpu[2] = { rasterOutput, motionVectors };
-        GpuRenderPassDesc renderPassDesc = {
-            .colorTargets = Span<GpuTexture>(colorTargetsGpu, 2),
-            .depthStencilTarget = depthTexture
-        };
-
         gpuSetPipeline(commandBuffer, pipeline);
         gpuSetActiveTextureHeapPtr(commandBuffer, textureHeap.gpu);
-        gpuBeginRenderPass(commandBuffer, renderPassDesc);
+        gpuBeginRenderPass(commandBuffer, { .color = { { rasterOutput }, { motionVectors } }, .depth = { depthTexture } });
         gpuSetDepthStencilState(commandBuffer, depthState);
         gpuDrawIndexedInstanced(commandBuffer, vertexData.gpu, pixelData.gpu, indices.gpu, 36, 2);
         gpuEndRenderPass(commandBuffer);

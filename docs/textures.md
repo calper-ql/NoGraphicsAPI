@@ -122,7 +122,8 @@ blit the format: compressed ones can't be, so bring their mips from a file.
 
 `gpuBlitTexture` scales any region to any other, also between textures and
 formats, and from a 2D texture to a slice of a 3D one or a face of a cube. It
-can't filter integers or depth, and takes the nearest texel for those.
+can't filter integers or depth, and takes the nearest texel for those. Depth can
+only go to the same format.
 
 ## Giving it to a shader
 
@@ -213,6 +214,7 @@ without the typed index.
 | `R16`, `RG16`, `RGBA16`, `R32`, `RG32`, `RGBA32`, `RG11B10` `_FLOAT` | HDR colour and data. Not every device can filter the 32-bit ones. |
 | `R8`, `RGBA8`, `R16`, `RG16`, `RGBA16`, `R32`, `RG32`, `RGBA32` `_UINT`, `R32_SINT` | Never filtered; read through `Tex2DUint`, `Tex2DInt`, ... |
 | `D32_FLOAT`, `D16_UNORM` | Depth targets. Read as the first component. |
+| `D32_FLOAT_S8_UINT` | The same with a [stencil](drawing.md#stencil), which shaders and copies don't see. |
 | `BC1`, `BC3`, `BC7` `_UNORM` and `_SRGB`, `BC4_UNORM`, `BC5_UNORM`, `BC6H_UFLOAT` | Compressed, in blocks of 4 x 4 texels. Only read and copied. |
 | `RGB32_FLOAT` | For [vertices](raytracing.md); few devices have such textures |
 

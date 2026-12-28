@@ -218,11 +218,6 @@ TextRenderer::TextRenderer(GpuDevice gpuDevice, GpuTextureDesc textureDesc)
 
     pipeline = gpuCreateGraphicsPipeline(device, ByteSpan(textIRVertex), ByteSpan(textIRPixel), rasterDesc);
 
-    // The text pass has no depth/stencil buffer. The graphics pipeline declares
-    // depth/stencil/depth-bias enable as dynamic state, so a (disabled) state
-    // must be set before drawing; a default-constructed desc disables them all.
-    depthStencilState = gpuCreateDepthStencilState(GpuDepthStencilDesc{});
-
     std::vector<uint32_t> indices = { 0, 1, 2, 2, 3, 0 };
 
     vertexData = allocator->allocate<TextVertexData>(vertexSlots);
@@ -270,7 +265,6 @@ TextRenderer::TextRenderer(GpuDevice gpuDevice, GpuTextureDesc textureDesc)
 TextRenderer::~TextRenderer()
 {
     gpuFreePipeline(pipeline);
-    gpuFreeDepthStencilState(depthStencilState);
     gpuDestroyTexture(atlas);
     gpuFree(device, atlasPtr);
     allocator->reset();
@@ -304,16 +298,10 @@ void TextRenderer::renderText(GpuCommandBuffer cmd, GpuTexture target, const std
 
     pixelData.cpu->atlas = 0;
 
-    GpuTexture colorTargets[] = { target };
-    GpuRenderPassDesc renderPassDesc = {
-        .colorTargets = Span<GpuTexture>(colorTargets, 1),
-        .loadOp = LOAD_OP_LOAD
-    };
-
     gpuSetPipeline(cmd, pipeline);
-    gpuSetDepthStencilState(cmd, depthStencilState);
+    gpuSetDepthStencilState(cmd, nullptr); // whatever was drawn before
     gpuSetActiveTextureHeapPtr(cmd, textureHeap.gpu);
-    gpuBeginRenderPass(cmd, renderPassDesc);
+    gpuBeginRenderPass(cmd, { .color = { { .texture = target, .loadOp = LOAD_OP_LOAD } } });
     gpuDrawIndexedInstanced(cmd, vertexData.gpu + vertexSlot, pixelData.gpu, indexData.gpu, 6, static_cast<uint32_t>(text.size()));
     gpuEndRenderPass(cmd);
 

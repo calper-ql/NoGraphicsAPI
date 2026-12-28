@@ -577,10 +577,6 @@ MsdfTextRenderer::MsdfTextRenderer(GpuDevice gpuDevice, FORMAT colorTargetFormat
     };
     pipeline = gpuCreateGraphicsPipeline(device, ByteSpan(vertexIR), ByteSpan(pixelIR), rasterDesc);
 
-    // The text pass has no depth/stencil target, but depth/stencil enable is
-    // dynamic pipeline state, so a disabled state must be bound before drawing.
-    depthStencilState = gpuCreateDepthStencilState(GpuDepthStencilDesc{});
-
     heapAlloc = gpuMalloc(device, sizeof(GpuTextureDescriptor) * heapCapacity, MEMORY_DESCRIPTOR);
     heapCpu = static_cast<GpuTextureDescriptor*>(heapAlloc);
     heapGpu = gpuHostToDevicePointer(device, heapAlloc);
@@ -611,10 +607,6 @@ MsdfTextRenderer::~MsdfTextRenderer()
     if (pipeline)
     {
         gpuFreePipeline(pipeline);
-    }
-    if (depthStencilState)
-    {
-        gpuFreeDepthStencilState(depthStencilState);
     }
     gpuFree(device, heapAlloc);
     gpuFree(device, instAlloc);
@@ -708,16 +700,10 @@ void MsdfTextRenderer::render(GpuCommandBuffer cmd, GpuTexture target, uint32_t 
 {
     vertexDataCpu->targetSize = { static_cast<float>(targetW), static_cast<float>(targetH) };
 
-    GpuTexture targets[] = { target };
-    GpuRenderPassDesc renderPassDesc{
-        .colorTargets = Span<GpuTexture>(targets, 1),
-        .loadOp = loadOp
-    };
-
     gpuSetPipeline(cmd, pipeline);
-    gpuSetDepthStencilState(cmd, depthStencilState);
+    gpuSetDepthStencilState(cmd, nullptr); // whatever was drawn before
     gpuSetActiveTextureHeapPtr(cmd, heapGpu);
-    gpuBeginRenderPass(cmd, renderPassDesc);
+    gpuBeginRenderPass(cmd, { .color = { { .texture = target, .loadOp = loadOp } } });
     if (count > 0)
     {
         gpuDrawIndexedInstanced(cmd, vertexDataGpu, pixelDataGpu, indexDataGpu, 6, count);

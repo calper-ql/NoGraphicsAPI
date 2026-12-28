@@ -3,7 +3,9 @@
 - [Shaders](#shaders)
 - [Pipelines](#pipelines)
 - [Render passes](#render-passes)
+- [Viewport and scissor](#viewport-and-scissor)
 - [Depth](#depth)
+- [Stencil](#stencil)
 - [Blending](#blending)
 - [Multisampling](#multisampling)
 - [Indirect draws](#indirect-draws)
@@ -86,7 +88,7 @@ A render pass is a stretch of drawing to the same targets:
 ```cpp
 gpuSetActiveTextureHeapPtr(commandBuffer, heapGpu);
 
-gpuBeginRenderPass(commandBuffer, { .colorTargets = Span<GpuTexture>(&color, 1), .depthStencilTarget = depth });
+gpuBeginRenderPass(commandBuffer, { .color = { { color } }, .depth = { depth } });
 gpuSetPipeline(commandBuffer, pipeline);
 gpuSetDepthStencilState(commandBuffer, depthState);
 gpuDrawIndexedInstanced(commandBuffer, vertexData, pixelData, indices, indexCount, 1);
@@ -97,38 +99,116 @@ gpuBarrier(commandBuffer, STAGE_RASTER_COLOR_OUT, STAGE_COMPUTE); // to read it 
 
 - Targets need `USAGE_COLOR_ATTACHMENT` or `USAGE_DEPTH_STENCIL_ATTACHMENT`, and
   the pipeline's formats.
-- They are cleared first, colour to opaque black and depth to `depthClear`.
-  `.loadOp = LOAD_OP_LOAD` keeps what is in them.
-- The pass draws to mip 0 of a texture's first layer or slice, and to all of it.
+- They must all be the same size.
 - Indices are 32 bits each. All pointers are GPU pointers.
 - Between begin and end there can only be draws and setting state. Do copies,
   dispatches, barriers and `gpuSetActiveTextureHeapPtr` outside.
 
-A pass can have several colour targets. The pixel shader then returns a struct
-with `SV_Target0`, `SV_Target1` and so on.
+Each target has settings of its own:
+
+```cpp
+gpuBeginRenderPass(commandBuffer, {
+    .color = {
+        { .texture = color, .loadOp = LOAD_OP_LOAD },             // draw over what is there
+        { .texture = normals, .clearColor = { 0.5f, 0.5f, 1, 1 } },
+    },
+    .depth = { .texture = depth, .storeOp = STORE_OP_DONT_CARE }, // not needed afterwards
+});
+```
+
+- **`loadOp`** is what is in the target at the start. `LOAD_OP_CLEAR`, the
+  default, clears it, `LOAD_OP_LOAD` keeps what was there, and
+  `LOAD_OP_DONT_CARE` is for when the pass draws over all of it anyway.
+- **`clearColor`** is opaque black by default, and is rounded for integer formats.
+  Depth has `clearDepth`, by default 1.
+- **`storeOp`** is `STORE_OP_STORE`, or `STORE_OP_DONT_CARE` when nothing reads the
+  target after the pass. That can save a lot of memory traffic.
+
+There can be up to 8 colour targets. The pixel shader then returns a struct with
+`SV_Target0`, `SV_Target1` and so on.
+
+`mip` and `layer` pick which part of a texture to draw to. The layer is one of an
+array's, a cube's face, or a 3D texture's slice. For a shadow map with cascades:
+
+```cpp
+for (uint16_t cascade = 0; cascade < cascadeCount; cascade++)
+{
+    gpuBeginRenderPass(commandBuffer, { .depth = { .texture = shadowMaps, .layer = cascade } });
+    drawCasters(commandBuffer, cascade);
+    gpuEndRenderPass(commandBuffer);
+}
+```
+
+A pass draws to one layer; there is no drawing to several at once.
+
+## Viewport and scissor
+
+Every pass starts with both as the whole target. To change them inside a pass:
+
+```cpp
+gpuSetViewport(commandBuffer, { .offset = { 8, 0 }, .size = { 8, 16 } }); // where the picture goes
+gpuSetScissor(commandBuffer, { .offset = { 8, 4 }, .size = { 4, 4 } });   // what can be drawn to
+```
+
+Both are in pixels, from the top left, and `{}` is the whole target again. A
+scissor may reach past the target, and one without a size draws nothing.
 
 ## Depth
 
 ```cpp
 GpuDepthStencilState depthState = gpuCreateDepthStencilState({
-    .depthMode = static_cast<DEPTH_FLAGS>(DEPTH_READ | DEPTH_WRITE),
+    .depthMode = DEPTH_READ | DEPTH_WRITE,
     .depthTest = OP_LESS,
 });
 ```
 
-Set one in every command buffer that draws, **also when there is no depth
-target**. `gpuCreateDepthStencilState({})` is no depth test.
+`gpuSetDepthStencilState` can be called any time, and lasts until the next one. A
+command buffer starts without a depth test, and `nullptr` goes back to that.
 
 For a reversed depth, where 1 is near, test with `OP_GREATER` and clear with
-`.depthClear = 0.0f`. For a shadow map, leave out the colour targets of both the
-pipeline and the pass; it still needs a pixel shader, which can be empty.
+`.clearDepth = 0`.
+
+For a shadow map, leave out the colour targets of both the pipeline and the pass.
+The pipeline then needs no pixel shader either:
+
+```cpp
+GpuPipeline shadowPipeline = gpuCreateGraphicsPipeline(device, vertexIR, {}, { .depthFormat = FORMAT_D32_FLOAT });
+```
 
 To read a depth texture in a shader, give it `USAGE_SAMPLED` and use it as a
 `Tex2D`. Shadow map comparisons are in [Samplers](samplers.md#shadow-maps).
 
+## Stencil
+
+The stencil is a number from 0 to 255 for each pixel, next to its depth, for
+drawing only where something else was drawn. It takes a depth target with the
+format `FORMAT_D32_FLOAT_S8_UINT`, also as the pipeline's `depthFormat`.
+
+```cpp
+// Writes 1 wherever it draws.
+Stencil write = { .passOp = OP_REPLACE, .reference = 1 };
+GpuDepthStencilState writeMask = gpuCreateDepthStencilState({ .stencilTest = true, .stencilFront = write, .stencilBack = write });
+
+// Draws only where there is a 1.
+Stencil read = { .test = OP_EQUAL, .reference = 1 };
+GpuDepthStencilState insideMask = gpuCreateDepthStencilState({ .stencilTest = true, .stencilFront = read, .stencilBack = read });
+```
+
+- The front is for triangles that go counter-clockwise on screen, the back for
+  clockwise ones.
+- `test` compares `reference` with the stencil: `OP_LESS` passes where the
+  reference is less.
+- `passOp` is what happens to the stencil where a pixel is drawn, `failOp` where
+  the stencil test fails, and `depthFailOp` where only the depth test does.
+- The pass clears the stencil to `clearStencil`, by default 0. The depth's
+  `loadOp` and `storeOp` are the stencil's too.
+
+Shaders and copies only see the depth.
+
 ## Blending
 
-Blending is part of the pipeline. For ordinary transparency:
+Without a blend state, what is drawn replaces what was there. For ordinary
+transparency:
 
 ```cpp
 GpuBlendDesc blend = {
@@ -137,28 +217,41 @@ GpuBlendDesc blend = {
     .srcAlphaFactor = FACTOR_ONE,
     .dstAlphaFactor = FACTOR_ONE_MINUS_SRC_ALPHA,
 };
-GpuPipeline transparent = gpuCreateGraphicsPipeline(device, vertexIR, pixelIR, {
+GpuBlendState transparent = gpuCreateBlendState(blend);
+```
+
+`gpuSetBlendState(commandBuffer, transparent)` can be called any time, and lasts
+until the next one; `nullptr` turns blending off again. It applies to every colour
+target, except those with an integer format, which can't blend.
+
+A pipeline can also have blending built in. It then ignores `gpuSetBlendState`:
+
+```cpp
+GpuPipeline transparentPipeline = gpuCreateGraphicsPipeline(device, vertexIR, pixelIR, {
     .colorTargets = Span<ColorTarget>(&target, 1),
     .blendState = &blend,
 });
 ```
 
-It applies to every colour target. `gpuSetBlendState` isn't implemented, and ends
-the program.
+`gpuSetBlendState` needs `VK_EXT_extended_dynamic_state3`, which most desktop GPUs
+have with current drivers. On a device without it, it prints a message and does
+nothing, but built-in blending still works.
 
 ## Multisampling
 
 Create the targets and the pipeline with the same `sampleCount`, and give the
-pass a texture with one sample to average them into:
+target a texture with one sample to average them into:
 
 ```cpp
 gpuBeginRenderPass(commandBuffer, {
-    .colorTargets = Span<GpuTexture>(&color4x, 1),
-    .resolveTargets = Span<GpuTexture>(&color, 1),
+    .color = { { .texture = color4x, .storeOp = STORE_OP_DONT_CARE, .resolve = { color } } },
 });
 ```
 
-The samples themselves aren't kept.
+`STORE_OP_DONT_CARE` is for the samples, which are rarely needed once they are
+averaged. Leave it out if a later pass draws on. `resolve` takes a `mip` and a
+`layer` too. Integers aren't averaged: one of the samples is taken. Depth can't be
+resolved.
 
 ## Indirect draws
 
@@ -166,8 +259,10 @@ The GPU can write what to draw. `gpuDrawIndexedInstancedIndirect` reads a
 `GpuIndirectDrawArgs`, and `gpuDispatchIndirect` a `uint3`.
 
 `gpuDrawIndexedInstancedIndirectMulti` makes many draws from an array of
-arguments, and reads how many from memory as well. Each draw has data of its own,
-which the shader finds with the strides it gets as a third parameter:
+arguments. It reads how many from memory as well, or makes `maxDrawCount` of them
+if that pointer is `nullptr`. It never makes more than `maxDrawCount`. Each draw
+has data of its own, which the shader finds with the strides it gets as a third
+parameter:
 
 ```hlsl
 float4 main(uint vertexId : SV_VertexID, uint draw : SV_DrawIndex,

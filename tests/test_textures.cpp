@@ -862,35 +862,63 @@ namespace
         check(kept == 10 || kept == 20, "integers are never mixed");
     }
 
-    // A render pass draws to mip 0 of the first layer or slice, whatever else there is.
+    // Every mip of every layer, face or slice, each cleared to a colour of its
+    // own by its own pass.
     void testTargets(Context& context)
     {
-        const uint32_t white = 0xffffffff, cleared = 0xff000000;
-        const std::pair<const char*, GpuTextureDesc> targets[] = {
-            { "2D", { .dimensions = { 4, 4 }, .mipCount = ALL_MIPS } },
-            { "2D array", { .type = TEXTURE_2D_ARRAY, .dimensions = { 4, 4 }, .mipCount = ALL_MIPS, .layerCount = 2 } },
-            { "cube", { .type = TEXTURE_CUBE, .dimensions = { 4, 4 }, .mipCount = ALL_MIPS } },
-            { "3D", { .type = TEXTURE_3D, .dimensions = { 4, 4, 4 }, .mipCount = ALL_MIPS } },
-        };
-        for (auto [name, desc] : targets)
+        for (const Shape& shape : shapes)
         {
+            GpuTextureDesc desc = shape.desc;
+            desc.mipCount = ALL_MIPS;
             desc.format = FORMAT_RGBA8_UNORM;
             desc.usage = COPIED | USAGE_COLOR_ATTACHMENT;
             GpuTexture texture = context.texture(desc);
-            const size_t bytes = gpuTextureDataSize(desc), mipBytes = gpuTextureDataSize(desc, { .mip = 1 });
-            context.upload(texture, std::vector<uint32_t>(bytes / 4, white));
-            context.upload(texture, std::vector<uint32_t>(mipBytes / 4, white), { .mip = 1 });
             context.run([&](GpuCommandBuffer cb)
                         {
-                            gpuBarrier(cb, STAGE_TRANSFER, STAGE_RASTER_COLOR_OUT);
-                            gpuBeginRenderPass(cb, { .colorTargets = Span<GpuTexture>(&texture, 1) });
-                            gpuEndRenderPass(cb);
+                            for (uint8_t mip = 0; mip < shape.mipCount; mip++)
+                            {
+                                for (uint16_t layer = 0; layer < mipSize(shape, mip).z; layer++)
+                                {
+                                    gpuBeginRenderPass(cb, { .color = { { .texture = texture, .mip = mip, .layer = layer, .clearColor = { (layer + 1) / 255.0f, (mip + 1) / 255.0f, 0, 1 } } } });
+                                    gpuEndRenderPass(cb);
+                                }
+                            }
                             gpuBarrier(cb, STAGE_RASTER_COLOR_OUT, STAGE_TRANSFER); });
-            std::vector<uint32_t> expected(bytes / 4, white);
-            std::fill(expected.begin(), expected.begin() + 16, cleared);
-            check(context.download(texture, bytes) == expected && context.download(texture, mipBytes, { .mip = 1 }) == std::vector<uint32_t>(mipBytes / 4, white),
-                  std::string("a render pass to a ") + name + " texture with mips");
+            bool right = true;
+            for (uint8_t mip = 0; mip < shape.mipCount; mip++)
+            {
+                const uint3 size = mipSize(shape, mip);
+                const auto texels = context.download(texture, size_t(size.x) * size.y * size.z * 4, { .mip = mip });
+                for (size_t i = 0; i < texels.size(); i++)
+                {
+                    right = right && texels[i] == (0xff000000 | (mip + 1u) << 8 | (i / (size.x * size.y) + 1));
+                }
+            }
+            check(right, std::string("render passes to each mip and layer of a ") + shape.name + " texture");
         }
+
+        // The depth of depth with stencil: copied, and read by a shader.
+        GpuTexture depth = context.texture({ .type = TEXTURE_2D_ARRAY, .dimensions = { 4, 4 }, .mipCount = 2, .layerCount = 3, .format = FORMAT_D32_FLOAT_S8_UINT, .usage = USAGE_SAMPLED | USAGE_TRANSFER_SRC | USAGE_TRANSFER_DST | USAGE_DEPTH_STENCIL_ATTACHMENT });
+        context.run([&](GpuCommandBuffer cb)
+                    {
+                        for (uint16_t layer = 0; layer < 3; layer++)
+                        {
+                            for (uint8_t mip = 0; mip < 2; mip++)
+                            {
+                                gpuBeginRenderPass(cb, { .depth = { .texture = depth, .mip = mip, .layer = layer, .clearDepth = layer * 0.25f + mip * 0.125f, .clearStencil = 0xff } });
+                                gpuEndRenderPass(cb);
+                            }
+                        }
+                        gpuBarrier(cb, STAGE_RASTER_COLOR_OUT, STAGE_TRANSFER);
+                        gpuBarrier(cb, STAGE_RASTER_COLOR_OUT, STAGE_COMPUTE); });
+        std::vector<float> expected(12, 0.125f);
+        std::fill(expected.begin() + 4, expected.begin() + 8, 0.375f);
+        std::fill(expected.begin() + 8, expected.end(), 0.625f);
+        check(context.download<float>(depth, 48, { .mip = 1 }) == expected &&
+                  context.firstTexel(context.index<Tex2D>(depth, { .baseLayer = 2, .layerCount = 1, .type = TEXTURE_2D })).x == 0.5f,
+              "render passes to each mip and layer of depth with stencil");
+        context.upload(depth, std::vector<float>(16, 0.75f), { .baseLayer = 1, .layerCount = 1 });
+        check(context.download<float>(depth, 64, { .baseLayer = 1, .layerCount = 1 }) == std::vector<float>(16, 0.75f), "copying to depth with stencil");
     }
 
     // What can't be done: said so on stderr, and nothing invalid given to Vulkan.
@@ -979,9 +1007,74 @@ namespace
         check(context.download(texture, 64) == before, "no blit: to a compressed texture, or outside a texture");
         context.run([&](GpuCommandBuffer cb)
                     {
-                        gpuBeginRenderPass(cb, { .colorTargets = Span<GpuTexture>(&texture, 1) });
+                        gpuBeginRenderPass(cb, { .color = { { texture } } });
                         gpuEndRenderPass(cb); });
         check(context.download(texture, 64) == before, "no drawing: to a texture without the usage");
+
+        // Passes that would clear to green what they can't draw to, or only in part.
+        const float4 green = { 0, 1, 0, 1 };
+        const USAGE_FLAGS drawn = COPIED | USAGE_COLOR_ATTACHMENT;
+        GpuTexture target = context.texture({ .dimensions = { 4, 4 }, .mipCount = 2, .format = rgba8, .usage = drawn });
+        GpuTexture slices = context.texture({ .type = TEXTURE_3D, .dimensions = { 4, 4, 4 }, .mipCount = 2, .format = rgba8, .usage = drawn });
+        GpuTexture small = context.texture({ .dimensions = { 2, 3 }, .format = rgba8, .usage = drawn });
+        GpuTexture floats = context.texture({ .dimensions = { 4, 4 }, .format = FORMAT_RGBA16_FLOAT, .usage = drawn });
+        GpuTexture samples = context.texture({ .dimensions = { 4, 4 }, .sampleCount = 4, .format = rgba8, .usage = USAGE_COLOR_ATTACHMENT });
+        GpuTexture depth = context.texture({ .dimensions = { 4, 4 }, .format = FORMAT_D32_FLOAT, .usage = USAGE_DEPTH_STENCIL_ATTACHMENT | USAGE_TRANSFER_SRC | USAGE_TRANSFER_DST });
+        GpuTexture depth16 = context.texture({ .dimensions = { 4, 4 }, .format = FORMAT_D16_UNORM, .usage = USAGE_DEPTH_STENCIL_ATTACHMENT | USAGE_TRANSFER_SRC | USAGE_TRANSFER_DST });
+        const auto pass = [&](const GpuRenderPassDesc& desc)
+        {
+            context.run([&](GpuCommandBuffer cb)
+                        {
+                            gpuBarrier(cb, STAGE_TRANSFER, STAGE_RASTER_COLOR_OUT);
+                            gpuBeginRenderPass(cb, desc);
+                            gpuEndRenderPass(cb);
+                            gpuBarrier(cb, STAGE_RASTER_COLOR_OUT, STAGE_TRANSFER); });
+        };
+        context.upload(target, before);
+        const std::pair<const char*, GpuRenderPassDesc> passes[] = {
+            { "to no target", {} },
+            { "to a mip past the last", { .color = { { .texture = target, .mip = 2, .clearColor = green } } } },
+            { "to a layer past the last", { .color = { { .texture = target, .layer = 1, .clearColor = green } } } },
+            { "to a slice its mip doesn't have", { .color = { { .texture = slices, .mip = 1, .layer = 2 } } } },
+            { "to depth as colour", { .color = { { depth } } } },
+            { "to colour as depth", { .depth = { target } } },
+        };
+        for (const auto& [name, desc] : passes)
+        {
+            pass(desc);
+            check(context.download(target, 64) == before, std::string("no drawing: ") + name);
+        }
+        pass({ .color = { { .texture = target, .clearColor = green }, { .texture = small, .clearColor = green } } });
+        const auto partly = context.download(target, 64);
+        bool shared = context.download(small, 24) == std::vector<uint32_t>(6, 0xff00ff00);
+        for (uint32_t i = 0; i < 16; i++)
+        {
+            shared = shared && partly[i] == (i % 4 < 2 && i / 4 < 3 ? 0xff00ff00 : before[i]);
+        }
+        check(shared, "targets of different sizes: only what they share is drawn to");
+        context.upload(target, before);
+        pass({ .color = { { .texture = small, .resolve = { target } } } });
+        pass({ .color = { { .texture = samples, .clearColor = green, .resolve = { floats } } } });
+        pass({ .color = { { .texture = samples, .clearColor = green, .resolve = { samples } } } });
+        pass({ .color = { { .texture = samples, .clearColor = green, .resolve = { target, 5 } } } });
+        check(context.download(target, 64) == before, "no resolving: from one sample, to another format, to several samples, or outside a texture");
+        context.run([&](GpuCommandBuffer cb)
+                    {
+                        gpuSetScissor(cb, {});
+                        gpuSetViewport(cb, {});
+                        gpuBlitTexture(cb, depth16, depth);
+                        gpuBeginRenderPass(cb, { .color = { { target } } });
+                        gpuSetViewport(cb, { .offset = { 4, 0 } });
+                        gpuSetViewport(cb, { .size = { -4, 4 } });
+                        gpuEndRenderPass(cb); });
+        check(true, "no scissor or viewport outside a pass, no viewport without a width, no blit between depth formats");
+
+        auto ir = loadIR(std::string(NGAPI_TEST_SHADER_DIR) + "/tests/RectVertex.spv"), pixelIR = loadIR(std::string(NGAPI_TEST_SHADER_DIR) + "/tests/RectPixel.spv");
+        ColorTarget colorTargets[9];
+        std::fill(std::begin(colorTargets), std::end(colorTargets), ColorTarget{ .format = rgba8 });
+        check(gpuCreateGraphicsPipeline(context.device, ir, {}, { .colorTargets = Span<ColorTarget>(colorTargets, 1) }) == nullptr &&
+                  gpuCreateGraphicsPipeline(context.device, ir, pixelIR, { .colorTargets = colorTargets }) == nullptr,
+              "no pipeline: with a colour target but no pixel shader, or with 9 targets");
     }
 
     void testSizes()

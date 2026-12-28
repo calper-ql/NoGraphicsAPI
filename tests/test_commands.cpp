@@ -1,17 +1,20 @@
 // Headless checks of the command paths no golden image covers: what a render
-// pass loads, clears, resolves and masks, culling, indirect draws and
-// dispatches, meshlets, and acceleration structures built together. Each draws
-// or computes something small enough to know the exact answer.
+// pass loads, clears, resolves and masks, scissor and viewport, depth, stencil,
+// blending, culling, indirect draws and dispatches, meshlets, and acceleration
+// structures built together. Each draws or computes something small enough to
+// know the exact answer.
 #include "test_common.h"
 
 #include "Utilities.h"        // LinearAllocator, loadIR
 #include "shaders/Commands.h" // RectData, RectColor, ...
 
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <functional>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace
@@ -85,10 +88,11 @@ namespace
             return loadIR(std::string(NGAPI_TEST_SHADER_DIR) + "/tests/" + name + ".spv");
         }
 
+        // Without a pixel shader if `pixel` is empty.
         GpuPipeline graphics(const std::string& vertex, const std::string& pixel, const GpuRasterDesc& desc)
         {
             auto vertexIR = shader(vertex);
-            auto pixelIR = shader(pixel);
+            auto pixelIR = pixel.empty() ? std::vector<uint8_t>() : shader(pixel);
             pipelines.push_back(gpuCreateGraphicsPipeline(device, ByteSpan(vertexIR), ByteSpan(pixelIR), desc));
             return pipelines.back();
         }
@@ -110,7 +114,7 @@ namespace
 
         GpuTexture target(FORMAT format, uint32_t sampleCount = 1)
         {
-            const bool depth = format == FORMAT_D32_FLOAT;
+            const bool depth = format == FORMAT_D32_FLOAT || format == FORMAT_D32_FLOAT_S8_UINT;
             GpuTextureDesc desc = {
                 .type = TEXTURE_2D,
                 .dimensions = { SIZE, SIZE, 1 },
@@ -118,8 +122,13 @@ namespace
                 .format = format,
                 .usage = depth             ? USAGE_DEPTH_STENCIL_ATTACHMENT
                          : sampleCount > 1 ? USAGE_COLOR_ATTACHMENT
-                                           : static_cast<USAGE_FLAGS>(USAGE_COLOR_ATTACHMENT | USAGE_TRANSFER_SRC)
+                                           : USAGE_COLOR_ATTACHMENT | USAGE_TRANSFER_SRC
             };
+            return create(desc);
+        }
+
+        GpuTexture create(const GpuTextureDesc& desc)
+        {
             auto size = gpuTextureSizeAlign(device, desc);
             Texture texture;
             texture.memory = gpuMalloc(device, size.size, size.align, MEMORY_GPU);
@@ -172,6 +181,26 @@ namespace
         {
             return test::readbackRGBA8(device, queue, texture, SIZE, SIZE);
         }
+
+        template <typename T>
+        std::vector<T> readTexels(GpuTexture texture, size_t count, GpuTextureRegion region = {})
+        {
+            auto data = readback.allocate<T>(count);
+            run([&](GpuCommandBuffer cb)
+                { gpuCopyFromTexture(cb, data.gpu, texture, region); });
+            return std::vector<T>(data.cpu, data.cpu + count);
+        }
+
+        // Records a render pass, and what lets it be read afterwards.
+        void pass(const GpuRenderPassDesc& desc, const std::function<void(GpuCommandBuffer)>& record)
+        {
+            run([&](GpuCommandBuffer cb)
+                {
+                    gpuBeginRenderPass(cb, desc);
+                    record(cb);
+                    gpuEndRenderPass(cb);
+                    gpuBarrier(cb, STAGE_RASTER_COLOR_OUT, STAGE_TRANSFER); });
+        }
     };
 
     // Every pixel in [x0, x1) x [y0, y1) is `color`, to `tolerance` of 255.
@@ -197,19 +226,30 @@ namespace
 
     constexpr float4 CLEARED = { 0, 0, 0, 1 }; // what render passes clear colour to
 
+    // [x0, x1) x [y0, y1) is `color`, and the rest still cleared.
+    bool filledOnly(const test::Image& image, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, float4 color)
+    {
+        return filled(image, x0, y0, x1, y1, color) &&
+               filled(image, 0, 0, SIZE, y0, CLEARED) && filled(image, 0, y1, SIZE, SIZE, CLEARED) &&
+               filled(image, 0, y0, x0, y1, CLEARED) && filled(image, x1, y0, SIZE, y1, CLEARED);
+    }
+
+    void nothing(GpuCommandBuffer)
+    {
+    }
+
     void testDepth(Context& ctx)
     {
         ColorTarget colorTarget = { .format = FORMAT_RGBA8_UNORM };
         auto pipeline = ctx.graphics("RectVertex", "RectPixel", { .depthFormat = FORMAT_D32_FLOAT, .colorTargets = Span<ColorTarget>(&colorTarget, 1) });
-        auto depthOnly = ctx.graphics("RectVertex", "DepthOnlyPixel", { .depthFormat = FORMAT_D32_FLOAT });
+        auto depthOnly = ctx.graphics("RectVertex", "", { .depthFormat = FORMAT_D32_FLOAT });
 
-        const DEPTH_FLAGS readWrite = static_cast<DEPTH_FLAGS>(DEPTH_READ | DEPTH_WRITE);
+        const DEPTH_FLAGS readWrite = DEPTH_READ | DEPTH_WRITE;
         auto nearest = gpuCreateDepthStencilState({ .depthMode = readWrite, .depthTest = OP_LESS });
         auto reversed = gpuCreateDepthStencilState({ .depthMode = readWrite, .depthTest = OP_GREATER });
 
         GpuTexture color = ctx.target(FORMAT_RGBA8_UNORM);
         GpuTexture depth = ctx.target(FORMAT_D32_FLOAT);
-        const Span<GpuTexture> colorTargets(&color, 1);
 
         auto nearLeft = ctx.rect(0, 0, SIZE / 2, SIZE, 0.25f);
         auto farAll = ctx.rect(0, 0, SIZE, SIZE, 0.75f);
@@ -219,11 +259,11 @@ namespace
                 {
                     gpuSetPipeline(cb, pipeline);
                     gpuSetDepthStencilState(cb, nearest);
-                    gpuBeginRenderPass(cb, { .colorTargets = colorTargets, .depthStencilTarget = depth });
+                    gpuBeginRenderPass(cb, { .color = { { color } }, .depth = { depth } });
                     ctx.draw(cb, nearLeft, ctx.color(GREEN));
                     gpuEndRenderPass(cb);
                     gpuBarrier(cb, STAGE_RASTER_COLOR_OUT, STAGE_RASTER_COLOR_OUT, HAZARD_DEPTH_STENCIL);
-                    gpuBeginRenderPass(cb, { .colorTargets = colorTargets, .depthStencilTarget = depth, .loadOp = LOAD_OP_LOAD });
+                    gpuBeginRenderPass(cb, { .color = { { .texture = color, .loadOp = LOAD_OP_LOAD } }, .depth = { .texture = depth, .loadOp = LOAD_OP_LOAD } });
                     ctx.draw(cb, farAll, ctx.color(RED));
                     gpuEndRenderPass(cb);
                     gpuBarrier(cb, STAGE_RASTER_COLOR_OUT, STAGE_TRANSFER); });
@@ -238,12 +278,12 @@ namespace
                     {
                         gpuSetPipeline(cb, pipeline);
                         gpuSetDepthStencilState(cb, reversed);
-                        gpuBeginRenderPass(cb, { .colorTargets = colorTargets, .depthStencilTarget = depth, .depthClear = clear });
+                        gpuBeginRenderPass(cb, { .color = { { color } }, .depth = { .texture = depth, .clearDepth = clear } });
                         ctx.draw(cb, farAll, ctx.color(RED));
                         gpuEndRenderPass(cb);
                         gpuBarrier(cb, STAGE_RASTER_COLOR_OUT, STAGE_TRANSFER); });
             checkValid(filled(ctx.read(color), 0, 0, SIZE, SIZE, clear == 0.0f ? RED : CLEARED),
-                       clear == 0.0f ? "depthClear 0: a reversed depth test passes" : "depthClear 1: a reversed depth test fails");
+                       clear == 0.0f ? "clearDepth 0: a reversed depth test passes" : "clearDepth 1: a reversed depth test fails");
         }
 
         // As a shadow map: a pass with no colour target at all, its depth then
@@ -251,15 +291,15 @@ namespace
         ctx.run([&](GpuCommandBuffer cb)
                 {
                     gpuSetDepthStencilState(cb, nearest);
-                    gpuBeginRenderPass(cb, { .colorTargets = colorTargets });
+                    gpuBeginRenderPass(cb, { .color = { { color } } });
                     gpuEndRenderPass(cb);
                     gpuSetPipeline(cb, depthOnly);
-                    gpuBeginRenderPass(cb, { .depthStencilTarget = depth });
+                    gpuBeginRenderPass(cb, { .depth = { depth } });
                     ctx.draw(cb, nearLeft, ctx.color(GREEN));
                     gpuEndRenderPass(cb);
                     gpuBarrier(cb, STAGE_RASTER_COLOR_OUT, STAGE_RASTER_COLOR_OUT, HAZARD_DEPTH_STENCIL);
                     gpuSetPipeline(cb, pipeline);
-                    gpuBeginRenderPass(cb, { .colorTargets = colorTargets, .depthStencilTarget = depth, .loadOp = LOAD_OP_LOAD });
+                    gpuBeginRenderPass(cb, { .color = { { .texture = color, .loadOp = LOAD_OP_LOAD } }, .depth = { .texture = depth, .loadOp = LOAD_OP_LOAD } });
                     ctx.draw(cb, farAll, ctx.color(RED));
                     gpuEndRenderPass(cb);
                     gpuBarrier(cb, STAGE_RASTER_COLOR_OUT, STAGE_TRANSFER); });
@@ -286,7 +326,7 @@ namespace
                     {
                         gpuSetPipeline(cb, pipeline);
                         gpuSetDepthStencilState(cb, noDepth);
-                        gpuBeginRenderPass(cb, { .colorTargets = Span<GpuTexture>(&color, 1) });
+                        gpuBeginRenderPass(cb, { .color = { { color } } });
                         ctx.draw(cb, all, ctx.color(WHITE));
                         gpuEndRenderPass(cb);
                         gpuBarrier(cb, STAGE_RASTER_COLOR_OUT, STAGE_TRANSFER); });
@@ -304,7 +344,7 @@ namespace
                     {
                         gpuSetPipeline(cb, pipeline);
                         gpuSetDepthStencilState(cb, noDepth);
-                        gpuBeginRenderPass(cb, { .colorTargets = Span<GpuTexture>(&samples, 1), .resolveTargets = Span<GpuTexture>(&resolved, 1) });
+                        gpuBeginRenderPass(cb, { .color = { { .texture = samples, .storeOp = STORE_OP_DONT_CARE, .resolve = { resolved } } } });
                         ctx.draw(cb, ctx.rect(4.5f, 0, SIZE, SIZE), ctx.color(RED));
                         gpuEndRenderPass(cb);
                         gpuBarrier(cb, STAGE_RASTER_COLOR_OUT, STAGE_TRANSFER); });
@@ -315,6 +355,400 @@ namespace
         }
 
         gpuFreeDepthStencilState(noDepth);
+    }
+
+    // Each target's own load op, store op, clear value and resolve.
+    void testPasses(Context& ctx)
+    {
+        const float4 mixed = { 0.2f, 0.4f, 0.6f, 0.8f };
+        GpuTexture first = ctx.target(FORMAT_RGBA8_UNORM), second = ctx.target(FORMAT_RGBA8_UNORM);
+        ctx.pass({ .color = { { .texture = first, .clearColor = GREEN }, { .texture = second, .clearColor = RED } } }, nothing);
+        ctx.pass({ .color = { { .texture = first, .loadOp = LOAD_OP_LOAD }, { .texture = second, .clearColor = mixed } } }, nothing);
+        checkValid(filled(ctx.read(first), 0, 0, SIZE, SIZE, GREEN) && filled(ctx.read(second), 0, 0, SIZE, SIZE, mixed),
+                   "a pass loads one target and clears another, to its own colour");
+        ctx.pass({ .color = { {}, {}, { .texture = second, .clearColor = RED } } }, nothing);
+        checkValid(filled(ctx.read(second), 0, 0, SIZE, SIZE, RED), "targets before the first one used may be left out");
+        ctx.pass({ .color = { { .texture = first, .loadOp = LOAD_OP_DONT_CARE }, { .texture = second, .storeOp = STORE_OP_DONT_CARE } } }, [&](GpuCommandBuffer cb)
+                 {
+                     ColorTarget targets[] = { { .format = FORMAT_RGBA8_UNORM }, { .format = FORMAT_RGBA8_UNORM, .writeMask = 0 } };
+                     gpuSetPipeline(cb, ctx.graphics("RectVertex", "RectPixel", { .colorTargets = targets }));
+                     ctx.draw(cb, ctx.rect(0, 0, SIZE, SIZE), ctx.color(mixed)); });
+        checkValid(filled(ctx.read(first), 0, 0, SIZE, SIZE, mixed), "a target that isn't loaded, all drawn over, next to one that isn't stored");
+
+        const auto cleared = [&](FORMAT format, float4 clearColor)
+        {
+            GpuTexture texture = ctx.target(format);
+            ctx.pass({ .color = { { .texture = texture, .clearColor = clearColor } } }, nothing);
+            return ctx.readTexels<uint32_t>(texture, SIZE * SIZE).back();
+        };
+        checkValid(cleared(FORMAT_R32_UINT, { 4294967295.0f }) == 0xffffffff && cleared(FORMAT_R32_UINT, { 6.6f }) == 7 &&
+                       cleared(FORMAT_R32_UINT, { -3.0f }) == 0 && cleared(FORMAT_R32_UINT, { NAN }) == 0 &&
+                       cleared(FORMAT_RGBA8_UINT, { 1, 2, 3, 255 }) == 0xff030201 &&
+                       cleared(FORMAT_R32_SINT, { -5.0f }) == static_cast<uint32_t>(-5) && cleared(FORMAT_R32_SINT, { -1e20f }) == 0x80000000,
+                   "integer targets clear to the nearest number they have");
+
+        // To one mip of one layer, the samples kept for a second pass to
+        // resolve again.
+        ColorTarget colorTarget = { .format = FORMAT_RGBA8_UNORM };
+        auto pipeline = ctx.graphics("RectVertex", "RectPixel", { .sampleCount = 4, .colorTargets = Span<ColorTarget>(&colorTarget, 1) });
+        GpuTexture samples = ctx.target(FORMAT_RGBA8_UNORM, 4);
+        GpuTexture array = ctx.create({ .type = TEXTURE_2D_ARRAY, .dimensions = { 2 * SIZE, 2 * SIZE }, .mipCount = 2, .layerCount = 3, .format = FORMAT_RGBA8_UNORM, .usage = USAGE_COLOR_ATTACHMENT | USAGE_TRANSFER_SRC });
+        for (uint16_t layer = 0; layer < 3; layer++)
+        {
+            ctx.pass({ .color = { { .texture = array, .mip = 1, .layer = layer, .clearColor = GREEN } } }, nothing);
+        }
+        ctx.pass({ .color = { { .texture = samples, .resolve = { array, 1, 2 } } } }, [&](GpuCommandBuffer cb)
+                 {
+                     gpuSetPipeline(cb, pipeline);
+                     ctx.draw(cb, ctx.rect(4.5f, 0, SIZE, SIZE), ctx.color(RED)); });
+        ctx.pass({ .color = { { .texture = samples, .loadOp = LOAD_OP_LOAD, .resolve = { first } } } }, nothing);
+        const auto texels = ctx.readTexels<uint32_t>(array, 3 * SIZE * SIZE, { .mip = 1 });
+        const auto halfway = [](uint32_t texel)
+        {
+            return (texel & 0xff) >= 127 && (texel & 0xff) <= 128 && texel >> 8 == 0xff0000;
+        };
+        const uint32_t* row = &texels[2 * SIZE * SIZE];
+        checkValid(texels[0] == 0xff00ff00 && texels[2 * SIZE * SIZE - 1] == 0xff00ff00 && row[3] == 0xff000000 && halfway(row[4]) && row[5] == 0xff0000ff,
+                   "a target resolves to one mip of one layer");
+        const auto again = ctx.read(first);
+        checkValid(filled(again, 0, 0, 4, SIZE, CLEARED) && filled(again, 4, 0, 5, SIZE, { 0.5f, 0, 0, 1 }) && filled(again, 5, 0, SIZE, SIZE, RED),
+                   "and its samples are kept");
+
+        // The viewport is the mip's size, not the texture's.
+        ctx.pass({ .color = { { .texture = array, .mip = 1, .layer = 1 } } }, [&](GpuCommandBuffer cb)
+                 {
+                     gpuSetPipeline(cb, ctx.graphics("RectVertex", "RectPixel", { .colorTargets = Span<ColorTarget>(&colorTarget, 1) }));
+                     ctx.draw(cb, ctx.rect(0, 0, SIZE / 2, SIZE), ctx.color(RED)); });
+        const auto drawn = ctx.readTexels<uint32_t>(array, SIZE * SIZE, { .mip = 1, .baseLayer = 1, .layerCount = 1 });
+        checkValid(drawn[SIZE / 2 - 1] == 0xff0000ff && drawn[SIZE / 2] == 0xff000000 && drawn[SIZE * SIZE - SIZE / 2 - 1] == 0xff0000ff,
+                   "drawing to one mip of one layer");
+
+        const GpuTextureDesc integers = { .dimensions = { SIZE, SIZE }, .sampleCount = 4, .format = FORMAT_R32_UINT, .usage = USAGE_COLOR_ATTACHMENT };
+        if (gpuTextureSupported(ctx.device, integers))
+        {
+            GpuTexture resolved = ctx.target(FORMAT_R32_UINT);
+            ctx.pass({ .color = { { .texture = ctx.create(integers), .storeOp = STORE_OP_DONT_CARE, .clearColor = { 9 }, .resolve = { resolved } } } }, nothing);
+            checkValid(ctx.readTexels<uint32_t>(resolved, SIZE * SIZE).back() == 9, "integer samples resolve too");
+        }
+    }
+
+    void testScissor(Context& ctx)
+    {
+        ColorTarget colorTarget = { .format = FORMAT_RGBA8_UNORM };
+        auto pipeline = ctx.graphics("RectVertex", "RectPixel", { .depthFormat = FORMAT_D32_FLOAT, .colorTargets = Span<ColorTarget>(&colorTarget, 1) });
+        GpuTexture color = ctx.target(FORMAT_RGBA8_UNORM), depth = ctx.target(FORMAT_D32_FLOAT);
+
+        // Draws over everything after `set`; the pass before leaves behind a
+        // scissor and a viewport that must not matter.
+        const auto drawn = [&](const std::function<void(GpuCommandBuffer)>& set, float clearDepth = 1.0f, float width = SIZE)
+        {
+            ctx.run([&](GpuCommandBuffer cb)
+                    {
+                        gpuBeginRenderPass(cb, { .color = { { color } } });
+                        gpuSetScissor(cb, { .size = { 1, 1 } });
+                        gpuSetViewport(cb, { .size = { 1, 1 } });
+                        gpuEndRenderPass(cb);
+                        gpuBarrier(cb, STAGE_RASTER_COLOR_OUT, STAGE_RASTER_COLOR_OUT);
+                        gpuBeginRenderPass(cb, { .color = { { color } }, .depth = { .texture = depth, .clearDepth = clearDepth } });
+                        gpuSetPipeline(cb, pipeline);
+                        set(cb);
+                        ctx.draw(cb, ctx.rect(0, 0, width, SIZE), ctx.color(RED));
+                        gpuEndRenderPass(cb);
+                        gpuBarrier(cb, STAGE_RASTER_COLOR_OUT, STAGE_TRANSFER); });
+            return ctx.read(color);
+        };
+        checkValid(filled(drawn(nothing), 0, 0, SIZE, SIZE, RED), "a pass starts with the whole target");
+        checkValid(filledOnly(drawn([](GpuCommandBuffer cb)
+                                    { gpuSetScissor(cb, { .offset = { 4, 2 }, .size = { 8, 6 } }); }),
+                              4, 2, 12, 8, RED),
+                   "gpuSetScissor cuts off what is outside");
+        checkValid(filledOnly(drawn([](GpuCommandBuffer cb)
+                                    { gpuSetScissor(cb, { .offset = { 12, 10 }, .size = { 100, 100 } }); }),
+                              12, 10, SIZE, SIZE, RED),
+                   "a scissor may reach past the target");
+        checkValid(filled(drawn([](GpuCommandBuffer cb)
+                                { gpuSetScissor(cb, { .offset = { 4, 4 }, .size = { 0, 8 } }); }),
+                          0, 0, SIZE, SIZE, CLEARED) &&
+                       filled(drawn([](GpuCommandBuffer cb)
+                                    { gpuSetScissor(cb, { .offset = { 40, 4 } }); }),
+                              0, 0, SIZE, SIZE, CLEARED),
+                   "an empty scissor, or one outside the target, draws nothing");
+        checkValid(filled(drawn([](GpuCommandBuffer cb)
+                                {
+                                    gpuSetScissor(cb, { .size = { 2, 2 } });
+                                    gpuSetScissor(cb, {}); }),
+                          0, 0, SIZE, SIZE, RED),
+                   "a default scissor is the whole target again");
+        checkValid(filledOnly(drawn([](GpuCommandBuffer cb)
+                                    { gpuSetViewport(cb, { .offset = { 4, 6 }, .size = { 8, 4 } }); }),
+                              4, 6, 12, 10, RED),
+                   "gpuSetViewport moves and scales the picture");
+        checkValid(filledOnly(drawn([](GpuCommandBuffer cb)
+                                    { gpuSetViewport(cb, { .offset = { 10, 4 } }); }, 1.0f, SIZE / 2),
+                              10, 4, 13, SIZE, RED),
+                   "a viewport without a size is the rest of the target");
+
+        // The rectangle's depth is 0, which the viewport makes 0.5.
+        auto nearer = gpuCreateDepthStencilState({ .depthMode = DEPTH_READ, .depthTest = OP_LESS });
+        const auto behind = [&](GpuViewport viewport)
+        {
+            return drawn([&](GpuCommandBuffer cb)
+                         {
+                             gpuSetDepthStencilState(cb, nearer);
+                             gpuSetViewport(cb, viewport); }, 0.4f);
+        };
+        checkValid(filled(behind({}), 0, 0, SIZE, SIZE, RED) && filled(behind({ .minDepth = 0.5f }), 0, 0, SIZE, SIZE, CLEARED),
+                   "a viewport's depth range");
+        gpuFreeDepthStencilState(nearer);
+    }
+
+    void testStencil(Context& ctx)
+    {
+        const FORMAT format = FORMAT_D32_FLOAT_S8_UINT;
+        ColorTarget colorTarget = { .format = FORMAT_RGBA8_UNORM };
+        auto pipeline = ctx.graphics("RectVertex", "RectPixel", { .depthFormat = format, .colorTargets = Span<ColorTarget>(&colorTarget, 1) });
+        auto stencilOnly = ctx.graphics("RectVertex", "", { .depthFormat = format });
+        GpuTexture color = ctx.target(FORMAT_RGBA8_UNORM), depth = ctx.target(format);
+        auto all = ctx.rect(0, 0, SIZE, SIZE, 0.5f);
+        const auto both = [](Stencil stencil, GpuDepthStencilDesc desc = {})
+        {
+            desc.stencilTest = true;
+            desc.stencilFront = desc.stencilBack = stencil;
+            return gpuCreateDepthStencilState(desc);
+        };
+        const auto equals = [&](uint8_t value)
+        {
+            return both({ .test = OP_EQUAL, .reference = value });
+        };
+
+        // A pass that only writes the mask, and one that draws where it is.
+        auto writeMask = both({ .passOp = OP_REPLACE, .reference = 1 });
+        auto insideMask = equals(1);
+        ctx.run([&](GpuCommandBuffer cb)
+                {
+                    gpuBeginRenderPass(cb, { .depth = { depth } });
+                    gpuSetPipeline(cb, stencilOnly);
+                    gpuSetDepthStencilState(cb, writeMask);
+                    ctx.draw(cb, ctx.rect(4, 2, 12, 8), ctx.color(RED));
+                    gpuEndRenderPass(cb);
+                    gpuBarrier(cb, STAGE_RASTER_COLOR_OUT, STAGE_RASTER_COLOR_OUT, HAZARD_DEPTH_STENCIL);
+                    gpuBeginRenderPass(cb, { .color = { { color } }, .depth = { .texture = depth, .loadOp = LOAD_OP_LOAD } });
+                    gpuSetPipeline(cb, pipeline);
+                    gpuSetDepthStencilState(cb, insideMask);
+                    ctx.draw(cb, all, ctx.color(GREEN));
+                    gpuEndRenderPass(cb);
+                    gpuBarrier(cb, STAGE_RASTER_COLOR_OUT, STAGE_TRANSFER); });
+        checkValid(filledOnly(ctx.read(color), 4, 2, 12, 8, GREEN), "drawing only where an earlier pass wrote the stencil");
+
+        // Clears the stencil to `from`, draws with `state`, and tells whether
+        // it is then `to` everywhere.
+        const auto becomes = [&](uint8_t from, GpuDepthStencilState state, uint8_t to, bool clockwise = true)
+        {
+            auto expected = equals(to);
+            ctx.pass({ .color = { { color } }, .depth = { .texture = depth, .clearDepth = 0.25f, .clearStencil = from } }, [&](GpuCommandBuffer cb)
+                     {
+                         gpuSetPipeline(cb, pipeline);
+                         gpuSetDepthStencilState(cb, state);
+                         ctx.draw(cb, clockwise ? all : ctx.rect(SIZE, 0, 0, SIZE, 0.5f), ctx.color(RED));
+                         gpuSetDepthStencilState(cb, expected);
+                         ctx.draw(cb, all, ctx.color(GREEN)); });
+            gpuFreeDepthStencilState(expected);
+            return filled(ctx.read(color), 0, 0, SIZE, SIZE, GREEN);
+        };
+        const struct
+        {
+            OP op;
+            uint8_t from, to;
+            const char* what;
+        } ops[] = {
+            { OP_KEEP, 5, 5, "OP_KEEP" },
+            { OP_ZERO, 5, 0, "OP_ZERO" },
+            { OP_REPLACE, 5, 9, "OP_REPLACE" },
+            { OP_INCREMENT, 255, 0, "OP_INCREMENT" },
+            { OP_DECREMENT, 0, 255, "OP_DECREMENT" },
+            { OP_INCREMENT_CLAMP, 255, 255, "OP_INCREMENT_CLAMP" },
+            { OP_DECREMENT_CLAMP, 0, 0, "OP_DECREMENT_CLAMP" },
+            { OP_INCREMENT_CLAMP, 5, 6, "OP_INCREMENT_CLAMP below the limit" },
+            { OP_DECREMENT_CLAMP, 5, 4, "OP_DECREMENT_CLAMP above the limit" },
+            { OP_INVERT, 0x0f, 0xf0, "OP_INVERT" },
+        };
+        for (const auto& c : ops)
+        {
+            auto state = both({ .passOp = c.op, .reference = 9 });
+            checkValid(becomes(c.from, state, c.to), c.what);
+            gpuFreeDepthStencilState(state);
+        }
+
+        const std::tuple<GpuDepthStencilState, uint8_t, uint8_t, const char*> states[] = {
+            { both({ .test = OP_NEVER, .failOp = OP_REPLACE, .reference = 9 }), 5, 9, "failOp, where the stencil test fails" },
+            { both({ .depthFailOp = OP_REPLACE, .reference = 9 }, { .depthMode = DEPTH_READ, .depthTest = OP_LESS }), 5, 9, "depthFailOp, where the depth test fails" },
+            { both({ .passOp = OP_REPLACE, .reference = 0xff }, { .stencilWriteMask = 0x0f }), 0x30, 0x3f, "stencilWriteMask" },
+            { both({ .test = OP_EQUAL, .passOp = OP_ZERO, .reference = 0x05 }, { .stencilReadMask = 0x0f }), 0x35, 0, "stencilReadMask" },
+            { gpuCreateDepthStencilState({ .stencilFront = { .passOp = OP_ZERO }, .stencilBack = { .passOp = OP_ZERO } }), 5, 5, "without stencilTest, nothing is written" },
+        };
+        for (const auto& [state, from, to, what] : states)
+        {
+            checkValid(becomes(from, state, to), what);
+            gpuFreeDepthStencilState(state);
+        }
+        auto sides = gpuCreateDepthStencilState({ .stencilTest = true, .stencilFront = { .passOp = OP_REPLACE, .reference = 1 }, .stencilBack = { .passOp = OP_REPLACE, .reference = 2 } });
+        checkValid(becomes(0, sides, 1, false) && becomes(0, sides, 2, true), "the front is counter-clockwise, and the back clockwise");
+        gpuFreeDepthStencilState(sides);
+        gpuFreeDepthStencilState(writeMask);
+        gpuFreeDepthStencilState(insideMask);
+    }
+
+    void testBlending(Context& ctx)
+    {
+        ColorTarget targets[] = { { .format = FORMAT_RGBA8_UNORM, .writeMask = 0x1 | 0x2 | 0x8 }, { .format = FORMAT_R32_UINT } };
+        GpuBlendDesc additiveDesc = { .dstColorFactor = FACTOR_ONE, .dstAlphaFactor = FACTOR_ONE };
+        auto pipeline = ctx.graphics("RectVertex", "RectIdPixel", { .colorTargets = targets });
+        auto alwaysAdditive = ctx.graphics("RectVertex", "RectIdPixel", { .colorTargets = targets, .blendState = &additiveDesc });
+        auto additive = gpuCreateBlendState(additiveDesc);
+        auto transparent = gpuCreateBlendState({ .srcColorFactor = FACTOR_SRC_ALPHA, .dstColorFactor = FACTOR_ONE_MINUS_SRC_ALPHA, .dstAlphaFactor = FACTOR_ONE_MINUS_SRC_ALPHA });
+        auto redOnly = gpuCreateBlendState({ .colorWriteMask = 0x1 });
+        GpuTexture color = ctx.target(FORMAT_RGBA8_UNORM), ids = ctx.target(FORMAT_R32_UINT);
+
+        // Draws a colour twice over all of a target cleared to the first one.
+        const float4 under = { 0.2f, 0.2f, 0.2f, 0.0f }, over = { 0.4f, 0.2f, 0.4f, 0.5f };
+        const auto drawn = [&](const std::function<void(GpuCommandBuffer)>& record)
+        {
+            ctx.pass({ .color = { { .texture = color, .clearColor = under }, { ids } } }, record);
+            return ctx.read(color);
+        };
+        const auto draw = [&](GpuCommandBuffer cb)
+        {
+            ctx.draw(cb, ctx.rect(0, 0, SIZE, SIZE), ctx.color(over));
+        };
+        // Blue is never written: the target's own mask.
+        const float4 opaque = { 0.4f, 0.2f, 0.2f, 0.5f }, added = { 0.6f, 0.4f, 0.2f, 0.5f }, mixed = { 0.3f, 0.2f, 0.2f, 0.5f };
+        const auto all = [](const test::Image& image, float4 expected)
+        {
+            return filled(image, 0, 0, SIZE, SIZE, expected);
+        };
+        checkValid(all(drawn([&](GpuCommandBuffer cb)
+                             {
+                                 gpuSetPipeline(cb, pipeline);
+                                 draw(cb); }),
+                       opaque),
+                   "without a blend state, a pipeline draws opaque");
+        checkValid(all(drawn([&](GpuCommandBuffer cb)
+                             {
+                                 gpuSetPipeline(cb, pipeline);
+                                 gpuSetBlendState(cb, additive);
+                                 draw(cb); }),
+                       added),
+                   "gpuSetBlendState after the pipeline");
+        checkValid(ctx.readTexels<uint32_t>(ids, SIZE * SIZE).back() == 7, "an integer target next to it is written, not blended");
+        checkValid(all(drawn([&](GpuCommandBuffer cb)
+                             {
+                                 gpuSetBlendState(cb, transparent);
+                                 gpuSetPipeline(cb, pipeline);
+                                 draw(cb); }),
+                       mixed),
+                   "and before it");
+        checkValid(all(drawn([&](GpuCommandBuffer cb)
+                             {
+                                 gpuSetBlendState(cb, additive);
+                                 gpuSetPipeline(cb, pipeline);
+                                 gpuSetBlendState(cb, nullptr);
+                                 draw(cb); }),
+                       opaque),
+                   "no blend state is opaque again");
+        checkValid(all(drawn([&](GpuCommandBuffer cb)
+                             {
+                                 gpuSetPipeline(cb, pipeline);
+                                 gpuSetBlendState(cb, redOnly);
+                                 draw(cb); }),
+                       { 0.4f, 0.2f, 0.2f, 0.0f }),
+                   "its colorWriteMask, on top of the target's");
+        checkValid(all(drawn([&](GpuCommandBuffer cb)
+                             {
+                                 gpuSetBlendState(cb, transparent);
+                                 gpuSetPipeline(cb, alwaysAdditive);
+                                 draw(cb); }),
+                       added),
+                   "a pipeline's own blendState wins");
+        checkValid(all(drawn([&](GpuCommandBuffer cb)
+                             {
+                                 gpuSetPipeline(cb, pipeline);
+                                 gpuSetBlendState(cb, transparent);
+                                 gpuSetPipeline(cb, alwaysAdditive);
+                                 ctx.draw(cb, ctx.rect(0, 0, 0, 0), ctx.color(over));
+                                 gpuSetPipeline(cb, pipeline);
+                                 draw(cb); }),
+                       mixed),
+                   "and leaves gpuSetBlendState's for the next");
+        gpuFreeBlendState(additive);
+        gpuFreeBlendState(transparent);
+        gpuFreeBlendState(redOnly);
+    }
+
+    // What a command buffer starts with, and null goes back to.
+    void testDefaultState(Context& ctx)
+    {
+        ColorTarget colorTarget = { .format = FORMAT_RGBA8_UNORM };
+        auto pipeline = ctx.graphics("RectVertex", "RectPixel", { .depthFormat = FORMAT_D32_FLOAT_S8_UINT, .colorTargets = Span<ColorTarget>(&colorTarget, 1) });
+        GpuTexture color = ctx.target(FORMAT_RGBA8_UNORM), depth = ctx.target(FORMAT_D32_FLOAT_S8_UINT);
+        auto never = gpuCreateDepthStencilState({ .depthMode = DEPTH_READ, .depthTest = OP_NEVER });
+        for (bool set : { false, true })
+        {
+            ctx.pass({ .color = { { color } }, .depth = { .texture = depth, .clearDepth = 0.0f } }, [&](GpuCommandBuffer cb)
+                     {
+                         gpuSetPipeline(cb, pipeline);
+                         if (set)
+                         {
+                             gpuSetDepthStencilState(cb, never);
+                             ctx.draw(cb, ctx.rect(0, 0, SIZE, SIZE, 0.5f), ctx.color(RED));
+                             gpuSetDepthStencilState(cb, nullptr);
+                         }
+                         ctx.draw(cb, ctx.rect(0, 0, SIZE / 2, SIZE, 0.5f), ctx.color(GREEN)); });
+            checkValid(filledOnly(ctx.read(color), 0, 0, SIZE / 2, SIZE, GREEN),
+                       set ? "gpuSetDepthStencilState(nullptr) goes back to no depth test" : "drawing without setting any state");
+        }
+        gpuFreeDepthStencilState(never);
+    }
+
+    // Threads recording passes to the same layers, none of them drawn to before.
+    void testThreads(Context& ctx)
+    {
+        constexpr uint32_t THREADS = 8, LAYERS = 64;
+        GpuTexture array = ctx.create({ .type = TEXTURE_2D_ARRAY, .dimensions = { 1, 1 }, .layerCount = LAYERS, .format = FORMAT_R32_UINT, .usage = USAGE_COLOR_ATTACHMENT | USAGE_TRANSFER_SRC });
+        std::vector<GpuCommandBuffer> commandBuffers(THREADS);
+        std::vector<std::thread> threads;
+        std::atomic<uint32_t> ready = 0;
+        for (uint32_t t = 0; t < THREADS; t++)
+        {
+            threads.emplace_back([&, t]
+                                 {
+                                     auto cb = gpuStartCommandRecording(ctx.queue);
+                                     gpuBarrier(cb, STAGE_RASTER_COLOR_OUT, STAGE_RASTER_COLOR_OUT);
+                                     for (ready++; ready < THREADS;)
+                                     {
+                                     }
+                                     for (uint16_t layer = 0; layer < LAYERS; layer++)
+                                     {
+                                         gpuBeginRenderPass(cb, { .color = { { .texture = array, .layer = layer, .clearColor = { layer + 100.0f * t } } } });
+                                         gpuEndRenderPass(cb);
+                                     }
+                                     gpuBarrier(cb, STAGE_RASTER_COLOR_OUT, STAGE_TRANSFER);
+                                     commandBuffers[t] = cb; });
+        }
+        for (auto& thread : threads)
+        {
+            thread.join();
+        }
+        auto semaphore = gpuCreateSemaphore(ctx.device, 0);
+        gpuSubmit(ctx.queue, commandBuffers, semaphore, 1);
+        gpuWaitSemaphore(semaphore, 1);
+        gpuDestroySemaphore(semaphore);
+        const auto texels = ctx.readTexels<uint32_t>(array, LAYERS);
+        bool right = true;
+        for (uint32_t layer = 0; layer < LAYERS; layer++)
+        {
+            right = right && texels[layer] == layer + 100 * (THREADS - 1);
+        }
+        checkValid(right, "threads recording passes to the same new layers");
     }
 
     // A clockwise rectangle in the left half and a counter-clockwise one, its
@@ -344,7 +778,7 @@ namespace
                     {
                         gpuSetPipeline(cb, pipeline);
                         gpuSetDepthStencilState(cb, noDepth);
-                        gpuBeginRenderPass(cb, { .colorTargets = Span<GpuTexture>(&color, 1) });
+                        gpuBeginRenderPass(cb, { .color = { { color } } });
                         ctx.draw(cb, ctx.rect(0, 0, SIZE / 2, SIZE), ctx.color(RED));
                         ctx.draw(cb, ctx.rect(SIZE, 0, SIZE / 2, SIZE), ctx.color(GREEN));
                         gpuEndRenderPass(cb);
@@ -377,7 +811,7 @@ namespace
                     gpuBarrier(cb, STAGE_TRANSFER, STAGE_VERTEX_SHADER, HAZARD_DRAW_ARGUMENTS);
                     gpuSetPipeline(cb, pipeline);
                     gpuSetDepthStencilState(cb, noDepth);
-                    gpuBeginRenderPass(cb, { .colorTargets = Span<GpuTexture>(&color, 1) });
+                    gpuBeginRenderPass(cb, { .color = { { color } } });
                     gpuDrawIndexedInstancedIndirect(cb, ctx.rect(0, 0, SIZE / 2, SIZE), ctx.color(GREEN), ctx.indices, args);
                     gpuEndRenderPass(cb);
                     gpuBarrier(cb, STAGE_RASTER_COLOR_OUT, STAGE_TRANSFER); });
@@ -407,14 +841,33 @@ namespace
                 {
                     gpuSetPipeline(cb, multiPipeline);
                     gpuSetDepthStencilState(cb, noDepth);
-                    gpuBeginRenderPass(cb, { .colorTargets = Span<GpuTexture>(&color, 1) });
-                    gpuDrawIndexedInstancedIndirectMulti(cb, rects.gpu, sizeof(RectData), colors.gpu, sizeof(RectColor), ctx.indices, multiArgs.gpu, count.gpu);
+                    gpuBeginRenderPass(cb, { .color = { { color } } });
+                    gpuDrawIndexedInstancedIndirectMulti(cb, rects.gpu, sizeof(RectData), colors.gpu, sizeof(RectColor), ctx.indices, multiArgs.gpu, count.gpu, 3);
                     gpuEndRenderPass(cb);
                     gpuBarrier(cb, STAGE_RASTER_COLOR_OUT, STAGE_TRANSFER); });
         image = ctx.read(color);
         checkValid(filled(image, 0, 0, SIZE / 2, SIZE, GREEN) && filled(image, SIZE / 2, 0, SIZE, SIZE / 2, RED) &&
                        filled(image, SIZE / 2, SIZE / 2, SIZE, SIZE, CLEARED),
                    "gpuDrawIndexedInstancedIndirectMulti draws `count` draws, each with its own data");
+
+        // Never more than the maximum: a count that is too high, and none.
+        *count.cpu = 3;
+        for (uint32_t* counted : { count.gpu, static_cast<uint32_t*>(nullptr) })
+        {
+            ctx.pass({ .color = { { color } } }, [&](GpuCommandBuffer cb)
+                     {
+                         gpuSetPipeline(cb, multiPipeline);
+                         gpuDrawIndexedInstancedIndirectMulti(cb, rects.gpu, sizeof(RectData), colors.gpu, sizeof(RectColor), ctx.indices, multiArgs.gpu, counted, 2); });
+            image = ctx.read(color);
+            checkValid(filled(image, 0, 0, SIZE / 2, SIZE, GREEN) && filled(image, SIZE / 2, 0, SIZE, SIZE / 2, RED) &&
+                           filled(image, SIZE / 2, SIZE / 2, SIZE, SIZE, CLEARED),
+                       counted != nullptr ? "it stops at maxDrawCount when the count is higher" : "and draws maxDrawCount without a count");
+        }
+        ctx.pass({ .color = { { color } } }, [&](GpuCommandBuffer cb)
+                 {
+                     gpuSetPipeline(cb, multiPipeline);
+                     gpuDrawIndexedInstancedIndirectMulti(cb, rects.gpu, sizeof(RectData), colors.gpu, sizeof(RectColor), ctx.indices, multiArgs.gpu, count.gpu, UINT32_MAX); });
+        checkValid(filled(ctx.read(color), SIZE / 2, SIZE / 2, SIZE, SIZE, WHITE), "a maximum beyond the end of the arguments' memory");
 
         // 3 x 2 groups of 4 threads.
         auto countThreads = ctx.compute("countThreads");
@@ -464,7 +917,7 @@ namespace
                     {
                         gpuSetPipeline(cb, pipeline);
                         gpuSetDepthStencilState(cb, noDepth);
-                        gpuBeginRenderPass(cb, { .colorTargets = Span<GpuTexture>(&color, 1) });
+                        gpuBeginRenderPass(cb, { .color = { { color } } });
                         if (indirect)
                         {
                             gpuDrawMeshletsIndirect(cb, rects.gpu, ctx.color(GREEN), grid.gpu);
@@ -489,7 +942,7 @@ namespace
                     gpuBarrier(cb, STAGE_COMPUTE, STAGE_MESH_SHADER);
                     gpuSetPipeline(cb, pipeline);
                     gpuSetDepthStencilState(cb, noDepth);
-                    gpuBeginRenderPass(cb, { .colorTargets = Span<GpuTexture>(&color, 1) });
+                    gpuBeginRenderPass(cb, { .color = { { color } } });
                     gpuDrawMeshlets(cb, written, ctx.color(GREEN), { 1, 1, 1 });
                     gpuEndRenderPass(cb);
                     gpuBarrier(cb, STAGE_RASTER_COLOR_OUT, STAGE_TRANSFER); });
@@ -646,6 +1099,12 @@ int main(int argc, char** argv)
     {
         Context ctx(device, queue);
         testColor(ctx);
+        testPasses(ctx);
+        testScissor(ctx);
+        testStencil(ctx);
+        testBlending(ctx);
+        testDefaultState(ctx);
+        testThreads(ctx);
         testCulling(ctx);
         testIndirect(ctx);
         testMeshlets(ctx);

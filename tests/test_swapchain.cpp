@@ -90,7 +90,7 @@ int main(int argc, char** argv)
                 auto cb = gpuStartCommandRecording(queue);
                 gpuSetPipeline(cb, pipeline);
                 gpuSetDepthStencilState(cb, noDepth);
-                gpuBeginRenderPass(cb, { .colorTargets = Span<GpuTexture>(&image, 1) });
+                gpuBeginRenderPass(cb, { .color = { { image } } });
                 gpuDrawIndexedInstanced(cb, rect.gpu, color.gpu, indices.gpu, 6, 1);
                 gpuEndRenderPass(cb);
                 gpuSubmit(queue, Span<GpuCommandBuffer>(&cb, 1), semaphore, frame);

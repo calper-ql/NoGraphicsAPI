@@ -15,10 +15,12 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <thread>
@@ -53,6 +55,8 @@ struct GpuPipeline_T
     VkPipeline pipeline;
     VkPipelineBindPoint bindPoint;
     GpuDevice device;
+    // What gpuSetBlendState blends to. None if the pipeline's blending is its own.
+    std::vector<ColorTarget> blendTargets;
 };
 // What a view of a texture shows: a GpuViewDesc with its defaults filled in.
 struct TextureViewKey
@@ -78,9 +82,10 @@ struct GpuTexture_T
 {
     GpuTextureDesc desc = {};
     VkImage image = VK_NULL_HANDLE;
-    // For render passes: mip 0 of the first layer. Null without the usage.
-    VkImageView attachmentView = VK_NULL_HANDLE;
     GpuDevice device;
+    // For render passes: a view of each layer (or slice) of each mip, mip after
+    // mip, made when it is first drawn to. Atomic, as recording takes no locks.
+    std::unique_ptr<std::atomic<VkImageView>[]> attachmentViews;
     // Tracks the image's current Vulkan layout so transitions can be issued
     // automatically. Images rest in VK_IMAGE_LAYOUT_GENERAL; only swapchain
     // images move to PRESENT_SRC for presentation.
@@ -123,6 +128,8 @@ struct GpuCommandBuffer_T
     // (which binds its own compute pipeline) even when currentPipeline is a
     // graphics pipeline.
     GpuPipeline computePipeline = nullptr;
+    std::optional<GpuBlendDesc> blend; // gpuSetBlendState's
+    uint2 targetSize = { 0, 0 };       // the render pass's; zero outside one
 };
 struct GpuSemaphore_T
 {
@@ -267,6 +274,7 @@ static constexpr FormatInfo formatInfos[] = {
     { FORMAT_BC6H_UFLOAT, "BC6H_UFLOAT", VK_FORMAT_BC6H_UFLOAT_BLOCK, 16, 4 },
     { FORMAT_BC7_UNORM, "BC7_UNORM", VK_FORMAT_BC7_UNORM_BLOCK, 16, 4, FORMAT_BC7_SRGB },
     { FORMAT_BC7_SRGB, "BC7_SRGB", VK_FORMAT_BC7_SRGB_BLOCK, 16, 4, FORMAT_BC7_UNORM },
+    { FORMAT_D32_FLOAT_S8_UINT, "D32_FLOAT_S8_UINT", VK_FORMAT_D32_SFLOAT_S8_UINT, 4 }, // the depth's bytes: copies take only that
 };
 static_assert(
     []
@@ -279,7 +287,7 @@ static_assert(
                 return false;
             }
         }
-        return std::size(formatInfos) == FORMAT_BC7_SRGB + 1;
+        return std::size(formatInfos) == FORMAT_D32_FLOAT_S8_UINT + 1;
     }(),
     "formatInfos has one row for each FORMAT, in its order, and twins name each other");
 
@@ -288,9 +296,44 @@ static const FormatInfo& formatInfo(FORMAT format)
     return formatInfos[static_cast<size_t>(format) < std::size(formatInfos) ? format : FORMAT_NONE];
 }
 
+static bool hasStencil(FORMAT format)
+{
+    return format == FORMAT_D32_FLOAT_S8_UINT;
+}
+
+// What shaders, copies and blits see of it: not the stencil.
 static VkImageAspectFlags formatAspect(FORMAT format)
 {
-    return format == FORMAT_D32_FLOAT || format == FORMAT_D16_UNORM ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+    return format == FORMAT_D32_FLOAT || format == FORMAT_D16_UNORM || format == FORMAT_D32_FLOAT_S8_UINT ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+}
+
+// All there is of it.
+static VkImageAspectFlags imageAspects(FORMAT format)
+{
+    return formatAspect(format) | (hasStencil(format) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+}
+
+static bool isSignedInteger(FORMAT format)
+{
+    return format == FORMAT_R32_SINT;
+}
+
+static bool isUnsignedInteger(FORMAT format)
+{
+    switch (format)
+    {
+    case FORMAT_R8_UINT:
+    case FORMAT_RGBA8_UINT:
+    case FORMAT_R16_UINT:
+    case FORMAT_RG16_UINT:
+    case FORMAT_RGBA16_UINT:
+    case FORMAT_R32_UINT:
+    case FORMAT_RG32_UINT:
+    case FORMAT_RGBA32_UINT:
+        return true;
+    default:
+        return false;
+    }
 }
 
 FORMAT gpuVkFormatToGpuFormat(VkFormat format)
@@ -565,6 +608,18 @@ VkStencilOp gpuOpToVkStencilOp(OP op)
         return VK_STENCIL_OP_KEEP;
     case OP_ZERO:
         return VK_STENCIL_OP_ZERO;
+    case OP_REPLACE:
+        return VK_STENCIL_OP_REPLACE;
+    case OP_INCREMENT:
+        return VK_STENCIL_OP_INCREMENT_AND_WRAP;
+    case OP_DECREMENT:
+        return VK_STENCIL_OP_DECREMENT_AND_WRAP;
+    case OP_INCREMENT_CLAMP:
+        return VK_STENCIL_OP_INCREMENT_AND_CLAMP;
+    case OP_DECREMENT_CLAMP:
+        return VK_STENCIL_OP_DECREMENT_AND_CLAMP;
+    case OP_INVERT:
+        return VK_STENCIL_OP_INVERT;
     default:
         return VK_STENCIL_OP_KEEP;
     }
@@ -859,6 +914,9 @@ struct VulkanDevice
     // What each FORMAT can be used for, by FORMAT.
     VkFormatFeatureFlags2 formatFeatures[std::size(formatInfos)] = {};
     bool cubeArrays = false; // the device has the imageCubeArray feature
+    // gpuSetBlendState works: the device has VK_EXT_extended_dynamic_state3.
+    bool dynamicBlend = false;
+    std::atomic<bool> reportedNoDynamicBlend = false;
 
     // Descriptors
     uint32_t descriptorCount = 0; // of each texture heap: GpuDeviceOptions::textureHeapSize
@@ -951,6 +1009,10 @@ struct VulkanDevice
         // desktop device can, but not having it is no reason to refuse one.
         VkPhysicalDeviceVulkan12Features supported = {};
         supported.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        // For gpuSetBlendState. Optional too.
+        VkPhysicalDeviceExtendedDynamicState3FeaturesEXT supportedState3 = {};
+        supportedState3.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT;
+        supported.pNext = &supportedState3;
         VkPhysicalDeviceFeatures2 supported2 = {};
         supported2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         supported2.pNext = &supported;
@@ -958,15 +1020,35 @@ struct VulkanDevice
         physicalDeviceVulkan12Features.shaderSampledImageArrayNonUniformIndexing = supported.shaderSampledImageArrayNonUniformIndexing;
         physicalDeviceVulkan12Features.shaderStorageImageArrayNonUniformIndexing = supported.shaderStorageImageArrayNonUniformIndexing;
 
+        VkPhysicalDeviceExtendedDynamicState3FeaturesEXT dynamicState3Features = {};
+        dynamicState3Features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT;
+        dynamicState3Features.extendedDynamicState3ColorBlendEnable = VK_TRUE;
+        dynamicState3Features.extendedDynamicState3ColorBlendEquation = VK_TRUE;
+        dynamicState3Features.extendedDynamicState3ColorWriteMask = VK_TRUE;
+        vulkanDevice->dynamicBlend = supportedState3.extendedDynamicState3ColorBlendEnable &&
+                                     supportedState3.extendedDynamicState3ColorBlendEquation &&
+                                     supportedState3.extendedDynamicState3ColorWriteMask &&
+                                     vulkanDevice->physicalDevice.enable_extension_if_present(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
+
         vulkanDevice->physicalDevice.features.shaderInt64 = VK_TRUE;
         vulkanDevice->physicalDevice.features.samplerAnisotropy = VK_TRUE; // static samplers can request anisotropy
+        // Each on its own, as a device may have only some of them.
+        const auto enableIfPresent = [&](VkBool32 VkPhysicalDeviceFeatures::* feature)
+        {
+            VkPhysicalDeviceFeatures features = {};
+            features.*feature = VK_TRUE;
+            return vulkanDevice->physicalDevice.enable_features_if_present(features);
+        };
         // What some textures need; without it gpuTextureSupported turns them down.
-        VkPhysicalDeviceFeatures compression = {};
-        compression.textureCompressionBC = VK_TRUE;
-        vulkanDevice->physicalDevice.enable_features_if_present(compression);
-        VkPhysicalDeviceFeatures cubeArrays = {};
-        cubeArrays.imageCubeArray = VK_TRUE;
-        vulkanDevice->cubeArrays = vulkanDevice->physicalDevice.enable_features_if_present(cubeArrays);
+        enableIfPresent(&VkPhysicalDeviceFeatures::textureCompressionBC);
+        vulkanDevice->cubeArrays = enableIfPresent(&VkPhysicalDeviceFeatures::imageCubeArray);
+        // Colour targets with write masks of their own, or of formats that can't
+        // all be blended.
+        enableIfPresent(&VkPhysicalDeviceFeatures::independentBlend);
+        // gpuDrawIndexedInstancedIndirectMulti without a count, and what
+        // GpuIndirectDrawArgs::firstInstance needs.
+        enableIfPresent(&VkPhysicalDeviceFeatures::multiDrawIndirect);
+        enableIfPresent(&VkPhysicalDeviceFeatures::drawIndirectFirstInstance);
 
 #ifdef GPU_RAY_TRACING_EXTENSION
 #endif // GPU_RAY_TRACING_EXTENSION
@@ -999,6 +1081,10 @@ struct VulkanDevice
         if (cooperativeMatrix)
         {
             deviceBuilder.add_pNext(&cooperativeMatrixFeatures);
+        }
+        if (vulkanDevice->dynamicBlend)
+        {
+            deviceBuilder.add_pNext(&dynamicState3Features);
         }
 #ifdef GPU_RAY_TRACING_EXTENSION
         deviceBuilder
@@ -1566,7 +1652,7 @@ struct VulkanDevice
         viewInfo.image = image;
         viewInfo.viewType = imageViewType(key.type);
         viewInfo.format = gpuFormatToVkFormat(key.format);
-        viewInfo.subresourceRange.aspectMask = formatAspect(key.format);
+        viewInfo.subresourceRange.aspectMask = usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT ? imageAspects(key.format) : formatAspect(key.format);
         viewInfo.subresourceRange.baseMipLevel = key.baseMip;
         viewInfo.subresourceRange.levelCount = key.mipCount;
         viewInfo.subresourceRange.baseArrayLayer = key.baseLayer;
@@ -2105,7 +2191,7 @@ static void transitionImageLayout(VulkanDevice* vulkanDevice, VkCommandBuffer cb
     barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.image = texture->image;
-    barrier.subresourceRange.aspectMask = formatAspect(texture->desc.format);
+    barrier.subresourceRange.aspectMask = imageAspects(texture->desc.format);
     barrier.subresourceRange.baseMipLevel = 0;
     barrier.subresourceRange.levelCount = VK_REMAINING_MIP_LEVELS;
     barrier.subresourceRange.baseArrayLayer = 0;
@@ -2123,6 +2209,22 @@ static void transitionImageLayout(VulkanDevice* vulkanDevice, VkCommandBuffer cb
         1, &barrier);
 
     texture->currentLayout = newLayout;
+}
+
+// How many layers a render pass can choose from in mip 0: the slices of a 3D texture.
+static uint32_t attachmentLayers(const GpuTextureDesc& desc)
+{
+    return desc.type == TEXTURE_3D ? desc.dimensions.z : desc.layerCount;
+}
+
+static GpuTexture newTexture(const GpuTextureDesc& desc, VkImage image, GpuDevice device)
+{
+    GpuTexture texture = new GpuTexture_T{ desc, image, device };
+    if (desc.usage & (USAGE_COLOR_ATTACHMENT | USAGE_DEPTH_STENCIL_ATTACHMENT))
+    {
+        texture->attachmentViews = std::make_unique<std::atomic<VkImageView>[]>(size_t(desc.mipCount) * attachmentLayers(desc));
+    }
+    return texture;
 }
 
 GpuTexture gpuCreateTexture(GpuDevice device, GpuTextureDesc desc, void* ptrGpu)
@@ -2146,28 +2248,15 @@ GpuTexture gpuCreateTexture(GpuDevice device, GpuTextureDesc desc, void* ptrGpu)
     }
 
     VkImage image = vulkanDevice->createImage(desc);
-    VkImageView attachmentView = VK_NULL_HANDLE;
     const VkDeviceSize offset = reinterpret_cast<VkDeviceAddress>(ptrGpu) - alloc.address;
-    bool created = image != VK_NULL_HANDLE && vulkanDevice->dispatchTable.bindImageMemory(image, alloc.memory, offset) == VK_SUCCESS;
-
-    // Made here rather than when first drawn to: command buffers are recorded
-    // on any number of threads.
-    const VkImageUsageFlags attachmentUsage =
-        gpuGpuUsageToVkUsage(desc.usage) & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
-    if (created && attachmentUsage != 0)
-    {
-        const TEXTURE type = imageType(desc.type) == VK_IMAGE_TYPE_1D ? TEXTURE_1D : TEXTURE_2D;
-        attachmentView = vulkanDevice->createView(image, { .type = type, .format = desc.format, .mipCount = 1, .layerCount = 1 }, attachmentUsage);
-        created = attachmentView != VK_NULL_HANDLE;
-    }
-    if (!created)
+    if (image == VK_NULL_HANDLE || vulkanDevice->dispatchTable.bindImageMemory(image, alloc.memory, offset) != VK_SUCCESS)
     {
         report("can't create a texture: the driver is out of memory");
         vulkanDevice->dispatchTable.destroyImage(image, nullptr);
         return nullptr;
     }
 
-    GpuTexture texture = new GpuTexture_T{ desc, image, attachmentView, device };
+    GpuTexture texture = newTexture(desc, image, device);
 
     // Move the image out of UNDEFINED into its resting layout (GENERAL) right
     // away with a one-shot submit. Leaving it UNDEFINED until first use causes a
@@ -2253,7 +2342,13 @@ static void destroyViews(VulkanDevice* vulkanDevice, GpuTexture texture)
         vulkanDevice->dispatchTable.destroyImageView(view.view, nullptr);
     }
     texture->views.clear();
-    vulkanDevice->dispatchTable.destroyImageView(texture->attachmentView, nullptr);
+    if (texture->attachmentViews)
+    {
+        for (size_t i = 0; i < size_t(texture->desc.mipCount) * attachmentLayers(texture->desc); i++)
+        {
+            vulkanDevice->dispatchTable.destroyImageView(texture->attachmentViews[i].load(), nullptr);
+        }
+    }
 }
 
 void gpuDestroyTexture(GpuTexture texture)
@@ -2724,8 +2819,51 @@ void initDeviceResources(GpuDevice device)
     }
 }
 
+// How a target is blended to: by `blend`, or not at all when there is none or
+// its format can't be, as integers can't.
+static VkPipelineColorBlendAttachmentState blendAttachment(const VulkanDevice* vulkanDevice, const ColorTarget& target, const GpuBlendDesc* blend)
+{
+    const GpuBlendDesc opaque = {};
+    const GpuBlendDesc& desc = blend != nullptr ? *blend : opaque;
+    const uint8_t writeMask = target.writeMask & desc.colorWriteMask;
+
+    VkPipelineColorBlendAttachmentState attachment = {};
+    attachment.blendEnable = blend != nullptr && (vulkanDevice->formatFeatures[formatInfo(target.format).format] & VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT);
+    attachment.srcColorBlendFactor = gpuFactorToVkFactor(desc.srcColorFactor);
+    attachment.dstColorBlendFactor = gpuFactorToVkFactor(desc.dstColorFactor);
+    attachment.colorBlendOp = gpuBlendOpToVkBlendOp(desc.colorOp);
+    attachment.srcAlphaBlendFactor = gpuFactorToVkFactor(desc.srcAlphaFactor);
+    attachment.dstAlphaBlendFactor = gpuFactorToVkFactor(desc.dstAlphaFactor);
+    attachment.alphaBlendOp = gpuBlendOpToVkBlendOp(desc.alphaOp);
+    attachment.colorWriteMask =
+        ((writeMask & 0x1) ? VK_COLOR_COMPONENT_R_BIT : 0) |
+        ((writeMask & 0x2) ? VK_COLOR_COMPONENT_G_BIT : 0) |
+        ((writeMask & 0x4) ? VK_COLOR_COMPONENT_B_BIT : 0) |
+        ((writeMask & 0x8) ? VK_COLOR_COMPONENT_A_BIT : 0);
+    return attachment;
+}
+
+static constexpr size_t maxColorTargets = std::size(GpuRenderPassDesc{}.color);
+
+// Whether gpuSetBlendState decides how the pipeline blends.
+static bool blendsDynamically(const VulkanDevice* vulkanDevice, const GpuRasterDesc& desc)
+{
+    return vulkanDevice->dynamicBlend && desc.blendState == nullptr && !desc.colorTargets.empty();
+}
+
 VkPipeline gpuCreateGraphicsPipelineInternal(VulkanDevice* vulkanDevice, ByteSpan vertexIR, ByteSpan meshletIR, ByteSpan pixelIR, GpuRasterDesc desc)
 {
+    if (desc.colorTargets.size() > maxColorTargets)
+    {
+        report("can't create a pipeline with %zu colour targets: a render pass has at most %zu", desc.colorTargets.size(), maxColorTargets);
+        return VK_NULL_HANDLE;
+    }
+    if (pixelIR.empty() && !desc.colorTargets.empty())
+    {
+        report("can't create a pipeline with colour targets but no pixel shader");
+        return VK_NULL_HANDLE;
+    }
+
     bool vertex = vertexIR.size() > 0;
     ByteSpan actualIR = vertex ? vertexIR : meshletIR;
 
@@ -2735,7 +2873,7 @@ VkPipeline gpuCreateGraphicsPipelineInternal(VulkanDevice* vulkanDevice, ByteSpa
 
     StaticSamplerStage pixelSamplerStage;
     const VkSpecializationInfo* pixelSamplerSpecInfo = nullptr;
-    ByteSpan pixelModuleIR = pixelSamplerStage.prepare(vulkanDevice, pixelIR, &pixelSamplerSpecInfo);
+    ByteSpan pixelModuleIR = pixelIR.empty() ? pixelIR : pixelSamplerStage.prepare(vulkanDevice, pixelIR, &pixelSamplerSpecInfo);
 
     VkShaderModuleCreateInfo vertexShaderModuleCreateInfo = {};
     vertexShaderModuleCreateInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
@@ -2752,7 +2890,7 @@ VkPipeline gpuCreateGraphicsPipelineInternal(VulkanDevice* vulkanDevice, ByteSpa
     pixelShaderModuleCreateInfo.codeSize = pixelModuleIR.size();
     pixelShaderModuleCreateInfo.pCode = reinterpret_cast<const uint32_t*>(pixelModuleIR.data());
     VkShaderModule pixelShaderModule = VK_NULL_HANDLE;
-    if (vulkanDevice->dispatchTable.createShaderModule(&pixelShaderModuleCreateInfo, nullptr, &pixelShaderModule) != VK_SUCCESS)
+    if (!pixelIR.empty() && vulkanDevice->dispatchTable.createShaderModule(&pixelShaderModuleCreateInfo, nullptr, &pixelShaderModule) != VK_SUCCESS)
     {
         vulkanDevice->dispatchTable.destroyShaderModule(vertexShaderModule, nullptr);
         return VK_NULL_HANDLE;
@@ -2777,39 +2915,7 @@ VkPipeline gpuCreateGraphicsPipelineInternal(VulkanDevice* vulkanDevice, ByteSpa
     for (auto& target : desc.colorTargets)
     {
         colorFormats.push_back(gpuFormatToVkFormat(target.format));
-
-        VkPipelineColorBlendAttachmentState blendAttachment = {};
-        uint8_t writeMask = target.writeMask;
-
-        if (desc.blendState)
-        {
-            GpuBlendDesc blendDesc = *desc.blendState;
-            blendAttachment.blendEnable = VK_TRUE;
-            blendAttachment.srcColorBlendFactor = gpuFactorToVkFactor(blendDesc.srcColorFactor);
-            blendAttachment.dstColorBlendFactor = gpuFactorToVkFactor(blendDesc.dstColorFactor);
-            blendAttachment.colorBlendOp = gpuBlendOpToVkBlendOp(blendDesc.colorOp);
-            blendAttachment.srcAlphaBlendFactor = gpuFactorToVkFactor(blendDesc.srcAlphaFactor);
-            blendAttachment.dstAlphaBlendFactor = gpuFactorToVkFactor(blendDesc.dstAlphaFactor);
-            blendAttachment.alphaBlendOp = gpuBlendOpToVkBlendOp(blendDesc.alphaOp);
-            writeMask &= blendDesc.colorWriteMask;
-        }
-        else
-        {
-            blendAttachment.blendEnable = VK_FALSE;
-            blendAttachment.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
-            blendAttachment.dstColorBlendFactor = VK_BLEND_FACTOR_ZERO;
-            blendAttachment.colorBlendOp = VK_BLEND_OP_ADD;
-            blendAttachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-            blendAttachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
-            blendAttachment.alphaBlendOp = VK_BLEND_OP_ADD;
-        }
-        blendAttachment.colorWriteMask =
-            ((writeMask & 0x1) ? VK_COLOR_COMPONENT_R_BIT : 0) |
-            ((writeMask & 0x2) ? VK_COLOR_COMPONENT_G_BIT : 0) |
-            ((writeMask & 0x4) ? VK_COLOR_COMPONENT_B_BIT : 0) |
-            ((writeMask & 0x8) ? VK_COLOR_COMPONENT_A_BIT : 0);
-
-        blendAttachments.push_back(blendAttachment);
+        blendAttachments.push_back(blendAttachment(vulkanDevice, target, desc.blendState));
     }
 
     VkPipelineRenderingCreateInfo pipelineRenderingInfo = {};
@@ -2817,7 +2923,7 @@ VkPipeline gpuCreateGraphicsPipelineInternal(VulkanDevice* vulkanDevice, ByteSpa
     pipelineRenderingInfo.colorAttachmentCount = desc.colorTargets.size();
     pipelineRenderingInfo.pColorAttachmentFormats = colorFormats.data();
     pipelineRenderingInfo.depthAttachmentFormat = gpuFormatToVkFormat(desc.depthFormat);
-    pipelineRenderingInfo.stencilAttachmentFormat = gpuFormatToVkFormat(desc.stencilFormat);
+    pipelineRenderingInfo.stencilAttachmentFormat = hasStencil(desc.depthFormat) ? pipelineRenderingInfo.depthAttachmentFormat : VK_FORMAT_UNDEFINED;
 
     VkPipelineColorBlendStateCreateInfo blendState = {};
     blendState.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
@@ -2864,7 +2970,7 @@ VkPipeline gpuCreateGraphicsPipelineInternal(VulkanDevice* vulkanDevice, ByteSpa
     depthStencilState.depthWriteEnable = (desc.depthFormat != FORMAT_NONE) ? VK_TRUE : VK_FALSE;
     depthStencilState.depthCompareOp = VK_COMPARE_OP_LESS;
     depthStencilState.depthBoundsTestEnable = VK_FALSE;
-    depthStencilState.stencilTestEnable = (desc.stencilFormat != FORMAT_NONE) ? VK_TRUE : VK_FALSE;
+    depthStencilState.stencilTestEnable = VK_FALSE; // dynamic, like the rest
     depthStencilState.minDepthBounds = 0.0f;
     depthStencilState.maxDepthBounds = 1.0f;
 
@@ -2885,6 +2991,12 @@ VkPipeline gpuCreateGraphicsPipelineInternal(VulkanDevice* vulkanDevice, ByteSpa
         VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE,
         VK_DYNAMIC_STATE_DEPTH_BIAS
     };
+    if (blendsDynamically(vulkanDevice, desc))
+    {
+        dynamicStates.push_back(VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT);
+        dynamicStates.push_back(VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT);
+        dynamicStates.push_back(VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT);
+    }
     dynamicState.dynamicStateCount = static_cast<uint32_t>(dynamicStates.size());
     dynamicState.pDynamicStates = dynamicStates.data();
 
@@ -2902,7 +3014,7 @@ VkPipeline gpuCreateGraphicsPipelineInternal(VulkanDevice* vulkanDevice, ByteSpa
     pipelineCreateInfo.pDepthStencilState = &depthStencilState;
     pipelineCreateInfo.pMultisampleState = &multisampleState;
     pipelineCreateInfo.pDynamicState = &dynamicState;
-    pipelineCreateInfo.stageCount = 2;
+    pipelineCreateInfo.stageCount = pixelIR.empty() ? 1 : 2;
 
     VkPipeline pipeline = VK_NULL_HANDLE;
     VkResult result = vulkanDevice->dispatchTable.createGraphicsPipelines(VK_NULL_HANDLE, 1, &pipelineCreateInfo, nullptr, &pipeline);
@@ -2912,28 +3024,32 @@ VkPipeline gpuCreateGraphicsPipelineInternal(VulkanDevice* vulkanDevice, ByteSpa
     return result == VK_SUCCESS ? pipeline : VK_NULL_HANDLE;
 }
 
-GpuPipeline gpuCreateGraphicsPipeline(GpuDevice device, ByteSpan vertexIR, ByteSpan pixelIR, GpuRasterDesc desc)
+static GpuPipeline newGraphicsPipeline(GpuDevice device, VkPipeline pipeline, const GpuRasterDesc& desc)
 {
-    NGAPI_PROFILE("gpu.create_graphics_pipeline");
-    VulkanDevice* vulkanDevice = device->vulkanDevice;
-    VkPipeline pipeline = gpuCreateGraphicsPipelineInternal(vulkanDevice, vertexIR, ByteSpan{}, pixelIR, desc);
     if (pipeline == VK_NULL_HANDLE)
     {
         return nullptr;
     }
-    return new GpuPipeline_T{ pipeline, VK_PIPELINE_BIND_POINT_GRAPHICS, device };
+    std::vector<ColorTarget> blendTargets;
+    if (blendsDynamically(device->vulkanDevice, desc))
+    {
+        blendTargets.assign(desc.colorTargets.begin(), desc.colorTargets.end());
+    }
+    return new GpuPipeline_T{ pipeline, VK_PIPELINE_BIND_POINT_GRAPHICS, device, std::move(blendTargets) };
+}
+
+GpuPipeline gpuCreateGraphicsPipeline(GpuDevice device, ByteSpan vertexIR, ByteSpan pixelIR, GpuRasterDesc desc)
+{
+    NGAPI_PROFILE("gpu.create_graphics_pipeline");
+    VulkanDevice* vulkanDevice = device->vulkanDevice;
+    return newGraphicsPipeline(device, gpuCreateGraphicsPipelineInternal(vulkanDevice, vertexIR, ByteSpan{}, pixelIR, desc), desc);
 }
 
 GpuPipeline gpuCreateGraphicsMeshletPipeline(GpuDevice device, ByteSpan meshletIR, ByteSpan pixelIR, GpuRasterDesc desc)
 {
     NGAPI_PROFILE("gpu.create_meshlet_pipeline");
     VulkanDevice* vulkanDevice = device->vulkanDevice;
-    VkPipeline pipeline = gpuCreateGraphicsPipelineInternal(vulkanDevice, ByteSpan{}, meshletIR, pixelIR, desc);
-    if (pipeline == VK_NULL_HANDLE)
-    {
-        return nullptr;
-    }
-    return new GpuPipeline_T{ pipeline, VK_PIPELINE_BIND_POINT_GRAPHICS, device };
+    return newGraphicsPipeline(device, gpuCreateGraphicsPipelineInternal(vulkanDevice, ByteSpan{}, meshletIR, pixelIR, desc), desc);
 }
 
 void gpuFreePipeline(GpuPipeline pipeline)
@@ -2987,6 +3103,49 @@ void gpuDestroyQueue(GpuQueue queue)
     delete queue;
 }
 
+static void setDepthStencil(GpuCommandBuffer cb, const GpuDepthStencilDesc& desc)
+{
+    VulkanDevice* vulkanDevice = cb->device->vulkanDevice;
+    VkCommandBuffer cmd = cb->commandBuffer;
+
+    // Depth state
+    vulkanDevice->dispatchTable.cmdSetDepthTestEnable(cmd, (desc.depthMode & DEPTH_READ) ? VK_TRUE : VK_FALSE);
+    vulkanDevice->dispatchTable.cmdSetDepthWriteEnable(cmd, (desc.depthMode & DEPTH_WRITE) ? VK_TRUE : VK_FALSE);
+    vulkanDevice->dispatchTable.cmdSetDepthCompareOp(cmd, gpuOpToVkCompareOp(desc.depthTest));
+    vulkanDevice->dispatchTable.cmdSetDepthBoundsTestEnable(cmd, VK_FALSE);
+
+    // Depth bias
+    bool depthBiasEnabled = desc.depthBias != 0.0f || desc.depthBiasSlopeFactor != 0.0f;
+    vulkanDevice->dispatchTable.cmdSetDepthBiasEnable(cmd, depthBiasEnabled ? VK_TRUE : VK_FALSE);
+    if (depthBiasEnabled)
+    {
+        vulkanDevice->dispatchTable.cmdSetDepthBias(cmd, desc.depthBias, desc.depthBiasClamp, desc.depthBiasSlopeFactor);
+    }
+
+    // Stencil state
+    vulkanDevice->dispatchTable.cmdSetStencilTestEnable(cmd, desc.stencilTest ? VK_TRUE : VK_FALSE);
+
+    if (desc.stencilTest)
+    {
+        vulkanDevice->dispatchTable.cmdSetStencilOp(
+            cmd, VK_STENCIL_FACE_FRONT_BIT,
+            gpuOpToVkStencilOp(desc.stencilFront.failOp),
+            gpuOpToVkStencilOp(desc.stencilFront.passOp),
+            gpuOpToVkStencilOp(desc.stencilFront.depthFailOp),
+            gpuOpToVkCompareOp(desc.stencilFront.test));
+        vulkanDevice->dispatchTable.cmdSetStencilOp(
+            cmd, VK_STENCIL_FACE_BACK_BIT,
+            gpuOpToVkStencilOp(desc.stencilBack.failOp),
+            gpuOpToVkStencilOp(desc.stencilBack.passOp),
+            gpuOpToVkStencilOp(desc.stencilBack.depthFailOp),
+            gpuOpToVkCompareOp(desc.stencilBack.test));
+        vulkanDevice->dispatchTable.cmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, desc.stencilReadMask);
+        vulkanDevice->dispatchTable.cmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, desc.stencilWriteMask);
+        vulkanDevice->dispatchTable.cmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_BIT, desc.stencilFront.reference);
+        vulkanDevice->dispatchTable.cmdSetStencilReference(cmd, VK_STENCIL_FACE_BACK_BIT, desc.stencilBack.reference);
+    }
+}
+
 GpuCommandBuffer gpuStartCommandRecording(GpuQueue queue)
 {
     VulkanDevice* vulkanDevice = queue->device->vulkanDevice;
@@ -3028,7 +3187,9 @@ GpuCommandBuffer gpuStartCommandRecording(GpuQueue queue)
 
     vulkanDevice->dispatchTable.beginCommandBuffer(recycled.commandBuffer, &beginInfo);
 
-    return new GpuCommandBuffer_T{ recycled.commandBuffer, queue->device, recycled.pool };
+    auto cb = new GpuCommandBuffer_T{ recycled.commandBuffer, queue->device, recycled.pool };
+    setDepthStencil(cb, {}); // dynamic in every pipeline, so it must be set to draw
+    return cb;
 }
 
 void gpuSubmit(GpuQueue queue, Span<GpuCommandBuffer> commandBuffers, GpuSemaphore semaphore, uint64_t value)
@@ -3230,6 +3391,13 @@ void gpuBlitTexture(GpuCommandBuffer cb, GpuTexture destTexture, GpuTexture srcT
     if (!(srcFeatures & VK_FORMAT_FEATURE_2_BLIT_SRC_BIT) || !(destFeatures & VK_FORMAT_FEATURE_2_BLIT_DST_BIT))
     {
         report("texture not blitted: the device can't blit from %s to %s", formatInfo(srcTexture->desc.format).name, formatInfo(destTexture->desc.format).name);
+        return;
+    }
+
+    if (srcTexture->desc.format != destTexture->desc.format &&
+        (imageAspects(srcTexture->desc.format) | imageAspects(destTexture->desc.format)) != VK_IMAGE_ASPECT_COLOR_BIT)
+    {
+        report("texture not blitted: depth can only be blitted to the same format, not from %s to %s", formatInfo(srcTexture->desc.format).name, formatInfo(destTexture->desc.format).name);
         return;
     }
 
@@ -3563,8 +3731,8 @@ void gpuInsertMarker(GpuCommandBuffer cb, const char* name, float3 color)
 }
 
 // Declared but not implemented yet. Failing loudly beats a silent no-op: code
-// that relies on these for synchronization or blending would otherwise run
-// and race or render wrong with no indication why.
+// that relies on these for synchronization would otherwise run and race with
+// no indication why.
 [[noreturn]] static void gpuNotImplemented(const char* function)
 {
     fprintf(stderr, "NoGraphicsAPI: %s is not implemented yet\n", function);
@@ -3581,6 +3749,32 @@ void gpuWaitBefore(GpuCommandBuffer cb, STAGE after, void* ptrGpu, uint64_t valu
     gpuNotImplemented("gpuWaitBefore");
 }
 
+// Gives the bound pipeline gpuSetBlendState's blending, if it has none of its own.
+static void setBlend(GpuCommandBuffer cb)
+{
+    if (cb->currentPipeline == nullptr || cb->currentPipeline->blendTargets.empty())
+    {
+        return;
+    }
+    VulkanDevice* vulkanDevice = cb->device->vulkanDevice;
+    const std::vector<ColorTarget>& targets = cb->currentPipeline->blendTargets;
+    VkBool32 enable[maxColorTargets];
+    VkColorBlendEquationEXT equation[maxColorTargets];
+    VkColorComponentFlags writeMask[maxColorTargets];
+    for (size_t i = 0; i < targets.size(); i++)
+    {
+        const VkPipelineColorBlendAttachmentState blend = blendAttachment(vulkanDevice, targets[i], cb->blend ? &*cb->blend : nullptr);
+        enable[i] = blend.blendEnable;
+        equation[i] = { blend.srcColorBlendFactor, blend.dstColorBlendFactor, blend.colorBlendOp,
+                        blend.srcAlphaBlendFactor, blend.dstAlphaBlendFactor, blend.alphaBlendOp };
+        writeMask[i] = blend.colorWriteMask;
+    }
+    const uint32_t count = static_cast<uint32_t>(targets.size());
+    vulkanDevice->dispatchTable.cmdSetColorBlendEnableEXT(cb->commandBuffer, 0, count, enable);
+    vulkanDevice->dispatchTable.cmdSetColorBlendEquationEXT(cb->commandBuffer, 0, count, equation);
+    vulkanDevice->dispatchTable.cmdSetColorWriteMaskEXT(cb->commandBuffer, 0, count, writeMask);
+}
+
 void gpuSetPipeline(GpuCommandBuffer cb, GpuPipeline pipeline)
 {
     VulkanDevice* vulkanDevice = cb->device->vulkanDevice;
@@ -3594,57 +3788,23 @@ void gpuSetPipeline(GpuCommandBuffer cb, GpuPipeline pipeline)
     {
         cb->computePipeline = pipeline;
     }
+    setBlend(cb); // a pipeline with blending of its own may have been bound since it was last set
 }
 
 void gpuSetDepthStencilState(GpuCommandBuffer cb, GpuDepthStencilState state)
 {
-    VulkanDevice* vulkanDevice = cb->device->vulkanDevice;
-    const auto& desc = state->desc;
-    VkCommandBuffer cmd = cb->commandBuffer;
-
-    // Depth state
-    vulkanDevice->dispatchTable.cmdSetDepthTestEnable(cmd, (desc.depthMode & DEPTH_READ) ? VK_TRUE : VK_FALSE);
-    vulkanDevice->dispatchTable.cmdSetDepthWriteEnable(cmd, (desc.depthMode & DEPTH_WRITE) ? VK_TRUE : VK_FALSE);
-    vulkanDevice->dispatchTable.cmdSetDepthCompareOp(cmd, gpuOpToVkCompareOp(desc.depthTest));
-    vulkanDevice->dispatchTable.cmdSetDepthBoundsTestEnable(cmd, VK_FALSE);
-
-    // Depth bias
-    bool depthBiasEnabled = desc.depthBias != 0.0f || desc.depthBiasSlopeFactor != 0.0f;
-    vulkanDevice->dispatchTable.cmdSetDepthBiasEnable(cmd, depthBiasEnabled ? VK_TRUE : VK_FALSE);
-    if (depthBiasEnabled)
-    {
-        vulkanDevice->dispatchTable.cmdSetDepthBias(cmd, desc.depthBias, desc.depthBiasClamp, desc.depthBiasSlopeFactor);
-    }
-
-    // Stencil state
-    bool stencilEnabled = desc.stencilFront.test != OP_ALWAYS || desc.stencilBack.test != OP_ALWAYS;
-    vulkanDevice->dispatchTable.cmdSetStencilTestEnable(cmd, stencilEnabled ? VK_TRUE : VK_FALSE);
-
-    if (stencilEnabled)
-    {
-        vulkanDevice->dispatchTable.cmdSetStencilOp(
-            cmd, VK_STENCIL_FACE_FRONT_BIT,
-            gpuOpToVkStencilOp(desc.stencilFront.failOp),
-            gpuOpToVkStencilOp(desc.stencilFront.passOp),
-            gpuOpToVkStencilOp(desc.stencilFront.depthFailOp),
-            gpuOpToVkCompareOp(desc.stencilFront.test));
-        vulkanDevice->dispatchTable.cmdSetStencilOp(
-            cmd, VK_STENCIL_FACE_BACK_BIT,
-            gpuOpToVkStencilOp(desc.stencilBack.failOp),
-            gpuOpToVkStencilOp(desc.stencilBack.passOp),
-            gpuOpToVkStencilOp(desc.stencilBack.depthFailOp),
-            gpuOpToVkCompareOp(desc.stencilBack.test));
-        vulkanDevice->dispatchTable.cmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, desc.stencilReadMask);
-        vulkanDevice->dispatchTable.cmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, desc.stencilWriteMask);
-        vulkanDevice->dispatchTable.cmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_BIT, desc.stencilFront.reference);
-        vulkanDevice->dispatchTable.cmdSetStencilReference(cmd, VK_STENCIL_FACE_BACK_BIT, desc.stencilBack.reference);
-    }
+    setDepthStencil(cb, state != nullptr ? state->desc : GpuDepthStencilDesc{});
 }
 
 void gpuSetBlendState(GpuCommandBuffer cb, GpuBlendState state)
 {
-    // Blending is currently baked into the pipeline (GpuRasterDesc::blendState).
-    gpuNotImplemented("gpuSetBlendState");
+    VulkanDevice* vulkanDevice = cb->device->vulkanDevice;
+    if (state != nullptr && !vulkanDevice->dynamicBlend && !vulkanDevice->reportedNoDynamicBlend.exchange(true))
+    {
+        report("gpuSetBlendState does nothing: the device has no VK_EXT_extended_dynamic_state3. Use GpuRasterDesc::blendState");
+    }
+    cb->blend = state != nullptr ? std::optional(state->desc) : std::nullopt;
+    setBlend(cb);
 }
 
 void gpuDispatch(GpuCommandBuffer cb, void* dataGpu, uint3 gridDimensions)
@@ -3686,105 +3846,238 @@ void gpuDispatchIndirect(GpuCommandBuffer cb, void* dataGpu, void* gridDimension
         reinterpret_cast<VkDeviceAddress>(gridDimensionsGpu) - grid.address);
 }
 
-// What a render pass draws to in the texture.
-static VkImageView attachmentView(GpuTexture target)
+// The view a render pass draws to; null, having said why, if it can't.
+static VkImageView attachmentView(const GpuTextureSlice& slice, USAGE_FLAGS usage)
 {
-    if (target->attachmentView == VK_NULL_HANDLE)
+    GpuTexture texture = slice.texture;
+    VulkanDevice* vulkanDevice = texture->device->vulkanDevice;
+    const GpuTextureDesc& desc = texture->desc;
+    if (!(desc.usage & usage))
     {
-        report("a render pass can't draw to the %s texture (%s): it needs USAGE_COLOR_ATTACHMENT or USAGE_DEPTH_STENCIL_ATTACHMENT",
-               textureTypeNames[target->desc.type], formatInfo(target->desc.format).name);
+        report("a render pass can't draw to the %s texture (%s) as %s", textureTypeNames[desc.type], formatInfo(desc.format).name,
+               usage == USAGE_COLOR_ATTACHMENT ? "a colour target: it needs USAGE_COLOR_ATTACHMENT" : "its depth target: it needs USAGE_DEPTH_STENCIL_ATTACHMENT");
+        return VK_NULL_HANDLE;
     }
-    return target->attachmentView;
+    // A 3D texture has fewer slices in each mip.
+    const uint32_t layers = desc.type == TEXTURE_3D ? gpuMipDimensions(desc.dimensions, slice.mip).z : desc.layerCount;
+    if (slice.mip >= desc.mipCount || slice.layer >= layers)
+    {
+        report("a render pass can't draw to layer %u of mip %u of the %s texture: it has %u mips, and %u layers there",
+               slice.layer, slice.mip, textureTypeNames[desc.type], desc.mipCount, layers);
+        return VK_NULL_HANDLE;
+    }
+
+    std::atomic<VkImageView>& made = texture->attachmentViews[size_t(slice.mip) * attachmentLayers(desc) + slice.layer];
+    VkImageView view = made.load(std::memory_order_acquire);
+    if (view != VK_NULL_HANDLE)
+    {
+        return view;
+    }
+    const TextureViewKey key = { .type = imageType(desc.type) == VK_IMAGE_TYPE_1D ? TEXTURE_1D : TEXTURE_2D,
+                                 .format = desc.format,
+                                 .baseMip = slice.mip,
+                                 .mipCount = 1,
+                                 .baseLayer = slice.layer,
+                                 .layerCount = 1 };
+    view = vulkanDevice->createView(texture->image, key, gpuGpuUsageToVkUsage(usage));
+    if (view == VK_NULL_HANDLE)
+    {
+        report("a render pass can't draw to a texture: the driver is out of memory");
+        return VK_NULL_HANDLE;
+    }
+    VkImageView other = VK_NULL_HANDLE;
+    if (!made.compare_exchange_strong(other, view, std::memory_order_acq_rel))
+    {
+        // Another thread, recording a pass to the same place, made it first.
+        vulkanDevice->dispatchTable.destroyImageView(view, nullptr);
+        view = other;
+    }
+    return view;
+}
+
+static VkAttachmentLoadOp gpuLoadOpToVkLoadOp(LOAD_OP op)
+{
+    return op == LOAD_OP_LOAD    ? VK_ATTACHMENT_LOAD_OP_LOAD
+           : op == LOAD_OP_CLEAR ? VK_ATTACHMENT_LOAD_OP_CLEAR
+                                 : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+}
+
+static VkAttachmentStoreOp gpuStoreOpToVkStoreOp(STORE_OP op)
+{
+    return op == STORE_OP_STORE ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+}
+
+static VkClearColorValue clearColorValue(FORMAT format, const float4& color)
+{
+    const float channels[4] = { color.x, color.y, color.z, color.w };
+    VkClearColorValue value = {};
+    for (int i = 0; i < 4; i++)
+    {
+        // Compared so that a NaN ends up as 0.
+        const double rounded = std::round(static_cast<double>(channels[i]));
+        if (isUnsignedInteger(format))
+        {
+            value.uint32[i] = rounded > 0 ? static_cast<uint32_t>(std::min<double>(rounded, UINT32_MAX)) : 0;
+        }
+        else if (isSignedInteger(format))
+        {
+            value.int32[i] = rounded == rounded ? static_cast<int32_t>(std::clamp<double>(rounded, INT32_MIN, INT32_MAX)) : 0;
+        }
+        else
+        {
+            value.float32[i] = channels[i];
+        }
+    }
+    return value;
 }
 
 void gpuBeginRenderPass(GpuCommandBuffer cb, GpuRenderPassDesc desc)
 {
     VulkanDevice* vulkanDevice = cb->device->vulkanDevice;
-    VkRenderingInfo renderingInfo = {};
-    renderingInfo.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
-    renderingInfo.renderArea.offset = { 0, 0 };
 
-    for (const auto& colorTarget : desc.colorTargets)
+    // The pass covers what all of its targets have.
+    uint2 size = { UINT32_MAX, UINT32_MAX };
+    bool sameSize = true;
+    const auto attach = [&](const GpuTextureSlice& slice, USAGE_FLAGS usage)
     {
-        transitionImageLayout(vulkanDevice, cb->commandBuffer, colorTarget, VK_IMAGE_LAYOUT_GENERAL);
-    }
-    for (const auto& resolveTarget : desc.resolveTargets)
-    {
-        if (resolveTarget != nullptr)
-            transitionImageLayout(vulkanDevice, cb->commandBuffer, resolveTarget, VK_IMAGE_LAYOUT_GENERAL);
-    }
-    if (desc.depthStencilTarget != nullptr)
-    {
-        transitionImageLayout(vulkanDevice, cb->commandBuffer, desc.depthStencilTarget, VK_IMAGE_LAYOUT_GENERAL);
-    }
-
-    const VkAttachmentLoadOp loadOp = desc.loadOp == LOAD_OP_LOAD ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
-
-    std::vector<VkRenderingAttachmentInfo> colorAttachments;
-    for (const auto& colorTarget : desc.colorTargets)
-    {
-        VkRenderingAttachmentInfo colorAttachment = {};
-        colorAttachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-        colorAttachment.imageView = attachmentView(colorTarget);
-        colorAttachment.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-        colorAttachment.loadOp = loadOp;
-        colorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-        colorAttachment.clearValue.color = { 0.0f, 0.0f, 0.0f, 1.0f };
-        // (Vega) Resolved at the end into its resolve target, the samples averaged.
-        const size_t at = colorAttachments.size();
-        if (at < desc.resolveTargets.size() && desc.resolveTargets[at] != nullptr)
+        const VkImageView view = attachmentView(slice, usage);
+        if (view != VK_NULL_HANDLE)
         {
-            colorAttachment.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
-            colorAttachment.resolveImageView = attachmentView(desc.resolveTargets[at]);
-            colorAttachment.resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL;
-            colorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            const uint3 own = gpuMipDimensions(slice.texture->desc.dimensions, slice.mip);
+            sameSize = sameSize && (size.x == UINT32_MAX || (size.x == own.x && size.y == own.y));
+            size = { std::min(size.x, own.x), std::min(size.y, own.y) };
+            transitionImageLayout(vulkanDevice, cb->commandBuffer, slice.texture, VK_IMAGE_LAYOUT_GENERAL);
         }
-        colorAttachments.push_back(colorAttachment);
+        return view;
+    };
+
+    VkRenderingAttachmentInfo colorAttachments[maxColorTargets] = {};
+    uint32_t colorCount = 0;
+    for (uint32_t i = 0; i < maxColorTargets; i++)
+    {
+        const GpuColorAttachment& target = desc.color[i];
+        VkRenderingAttachmentInfo& attachment = colorAttachments[i];
+        attachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        if (target.texture == nullptr)
+        {
+            continue;
+        }
+        colorCount = i + 1;
+        const GpuTextureDesc& texture = target.texture->desc;
+        attachment.imageView = attach({ target.texture, target.mip, target.layer }, USAGE_COLOR_ATTACHMENT);
+        attachment.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        attachment.loadOp = gpuLoadOpToVkLoadOp(target.loadOp);
+        attachment.storeOp = gpuStoreOpToVkStoreOp(target.storeOp);
+        attachment.clearValue.color = clearColorValue(texture.format, target.clearColor);
+
+        if (target.resolve.texture == nullptr || attachment.imageView == VK_NULL_HANDLE)
+        {
+            continue;
+        }
+        const GpuTextureDesc& resolve = target.resolve.texture->desc;
+        if (texture.sampleCount == 1 || resolve.sampleCount != 1 || texture.format != resolve.format)
+        {
+            report("a render pass can't resolve %s with %u samples to %s with %u: it takes several to one, in the same format",
+                   formatInfo(texture.format).name, texture.sampleCount, formatInfo(resolve.format).name, resolve.sampleCount);
+            continue;
+        }
+        attachment.resolveImageView = attach(target.resolve, USAGE_COLOR_ATTACHMENT);
+        if (attachment.resolveImageView != VK_NULL_HANDLE)
+        {
+            attachment.resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+            attachment.resolveMode = isUnsignedInteger(texture.format) || isSignedInteger(texture.format) ? VK_RESOLVE_MODE_SAMPLE_ZERO_BIT : VK_RESOLVE_MODE_AVERAGE_BIT;
+        }
     }
 
     VkRenderingAttachmentInfo depthAttachment = {};
-    if (desc.depthStencilTarget != nullptr)
+    depthAttachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+    if (desc.depth.texture != nullptr)
     {
-        depthAttachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-        depthAttachment.imageView = attachmentView(desc.depthStencilTarget);
+        depthAttachment.imageView = attach({ desc.depth.texture, desc.depth.mip, desc.depth.layer }, USAGE_DEPTH_STENCIL_ATTACHMENT);
         depthAttachment.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-        depthAttachment.loadOp = loadOp;
-        depthAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-        depthAttachment.clearValue.depthStencil = { desc.depthClear, 0 };
+        depthAttachment.loadOp = gpuLoadOpToVkLoadOp(desc.depth.loadOp);
+        depthAttachment.storeOp = gpuStoreOpToVkStoreOp(desc.depth.storeOp);
+        depthAttachment.clearValue.depthStencil = { desc.depth.clearDepth, desc.depth.clearStencil };
     }
 
-    // The pass covers its first target; a depth-only one (a shadow map) has
-    // no colour target to take the size from.
-    assert((!desc.colorTargets.empty() || desc.depthStencilTarget != nullptr) && "a render pass needs a target");
-    const uint3 size = (!desc.colorTargets.empty() ? desc.colorTargets[0] : desc.depthStencilTarget)->desc.dimensions;
+    if (!sameSize)
+    {
+        report("a render pass's targets differ in size: it only draws to the %u x %u they all have", size.x, size.y);
+    }
+    if (colorCount == 0 && desc.depth.texture == nullptr)
+    {
+        report("a render pass needs a target");
+    }
+    if (size.x == UINT32_MAX)
+    {
+        size = { 1, 1 }; // nothing to draw to, and said so
+    }
+
+    VkRenderingInfo renderingInfo = {};
+    renderingInfo.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
     renderingInfo.renderArea.extent = { size.x, size.y };
     renderingInfo.layerCount = 1;
-    renderingInfo.colorAttachmentCount = desc.colorTargets.size();
-    renderingInfo.pColorAttachments = colorAttachments.data();
-    renderingInfo.pDepthAttachment = desc.depthStencilTarget != nullptr ? &depthAttachment : nullptr;
-    renderingInfo.pStencilAttachment = nullptr; // TODO: separate stencil support if needed
-
+    renderingInfo.colorAttachmentCount = colorCount;
+    renderingInfo.pColorAttachments = colorAttachments;
+    renderingInfo.pDepthAttachment = desc.depth.texture != nullptr ? &depthAttachment : nullptr;
+    renderingInfo.pStencilAttachment = desc.depth.texture != nullptr && hasStencil(desc.depth.texture->desc.format) ? &depthAttachment : nullptr;
     vulkanDevice->dispatchTable.cmdBeginRendering(cb->commandBuffer, &renderingInfo);
 
-    VkViewport viewport = {};
-    viewport.x = 0.0f;
-    viewport.y = 0.0f;
-    viewport.width = static_cast<float>(size.x);
-    viewport.height = static_cast<float>(size.y);
-    viewport.minDepth = 0.0f;
-    viewport.maxDepth = 1.0f;
-    vulkanDevice->dispatchTable.cmdSetViewport(cb->commandBuffer, 0, 1, &viewport);
-
-    VkRect2D scissor = {};
-    scissor.offset = { 0, 0 };
-    scissor.extent = { size.x, size.y };
-    vulkanDevice->dispatchTable.cmdSetScissor(cb->commandBuffer, 0, 1, &scissor);
+    cb->targetSize = size;
+    gpuSetViewport(cb, {});
+    gpuSetScissor(cb, {});
 }
 
 void gpuEndRenderPass(GpuCommandBuffer cb)
 {
     VulkanDevice* vulkanDevice = cb->device->vulkanDevice;
     vulkanDevice->dispatchTable.cmdEndRendering(cb->commandBuffer);
+    cb->targetSize = { 0, 0 };
+}
+
+// gpuBeginRenderPass sets both, so before it they would be lost.
+static bool insideRenderPass(GpuCommandBuffer cb, const char* function)
+{
+    if (cb->targetSize.x == 0)
+    {
+        report("%s does nothing outside a render pass", function);
+    }
+    return cb->targetSize.x != 0;
+}
+
+void gpuSetViewport(GpuCommandBuffer cb, GpuViewport viewport)
+{
+    if (!insideRenderPass(cb, "gpuSetViewport"))
+    {
+        return;
+    }
+    VkViewport vkViewport = {};
+    vkViewport.x = viewport.offset.x;
+    vkViewport.y = viewport.offset.y;
+    vkViewport.width = viewport.size.x != 0.0f ? viewport.size.x : static_cast<float>(cb->targetSize.x) - viewport.offset.x;
+    vkViewport.height = viewport.size.y != 0.0f ? viewport.size.y : static_cast<float>(cb->targetSize.y) - viewport.offset.y;
+    vkViewport.minDepth = viewport.minDepth;
+    vkViewport.maxDepth = viewport.maxDepth;
+    if (!(vkViewport.width > 0.0f))
+    {
+        report("viewport not set: it starts past the target's right edge, or its width is negative");
+        return;
+    }
+    cb->device->vulkanDevice->dispatchTable.cmdSetViewport(cb->commandBuffer, 0, 1, &vkViewport);
+}
+
+void gpuSetScissor(GpuCommandBuffer cb, GpuScissor scissor)
+{
+    if (!insideRenderPass(cb, "gpuSetScissor"))
+    {
+        return;
+    }
+    const uint2 target = cb->targetSize;
+    const uint2 offset = { std::min(scissor.offset.x, target.x), std::min(scissor.offset.y, target.y) };
+    VkRect2D vkScissor = {};
+    vkScissor.offset = { static_cast<int32_t>(offset.x), static_cast<int32_t>(offset.y) };
+    vkScissor.extent = { std::min(scissor.size.x, target.x - offset.x), std::min(scissor.size.y, target.y - offset.y) };
+    cb->device->vulkanDevice->dispatchTable.cmdSetScissor(cb->commandBuffer, 0, 1, &vkScissor);
 }
 
 void gpuDrawIndexedInstanced(GpuCommandBuffer cb, void* vertexDataGpu, void* pixelDataGpu, void* indicesGpu, uint32_t indexCount, uint32_t instanceCount)
@@ -3864,7 +4157,8 @@ void gpuDrawIndexedInstancedIndirectMulti(
     uint32_t pxStride,
     void* indicesGpu,
     void* argsGpu,
-    void* drawCountGpu)
+    void* drawCountGpu,
+    uint32_t maxDrawCount)
 {
     VulkanDevice* vulkanDevice = cb->device->vulkanDevice;
     VkDeviceAddress pushConstants[3] = {
@@ -3891,15 +4185,20 @@ void gpuDrawIndexedInstancedIndirectMulti(
 
     Allocation argsAlloc = vulkanDevice->findAllocation(reinterpret_cast<VkDeviceAddress>(argsGpu));
 
-    Allocation countAlloc = vulkanDevice->findAllocation(reinterpret_cast<VkDeviceAddress>(drawCountGpu));
-
-    // The API takes no maximum: the count is trusted, but the draws Vulkan is
-    // told it may read must all lie inside the arguments' buffer.
+    // The draws Vulkan is told it may read must all lie inside the arguments'
+    // buffer.
     const VkDeviceSize argsOffset = reinterpret_cast<VkDeviceAddress>(argsGpu) - argsAlloc.address;
     const VkDeviceSize argsRoom = (argsAlloc.size - argsOffset) / sizeof(VkDrawIndexedIndirectCommand);
-    const uint32_t maxDrawCount = static_cast<uint32_t>(
-        std::min<VkDeviceSize>(argsRoom, vulkanDevice->physicalDeviceProperties2.properties.limits.maxDrawIndirectCount));
+    maxDrawCount = static_cast<uint32_t>(std::min<VkDeviceSize>(
+        { maxDrawCount, argsRoom, vulkanDevice->physicalDeviceProperties2.properties.limits.maxDrawIndirectCount }));
 
+    if (drawCountGpu == nullptr)
+    {
+        vulkanDevice->dispatchTable.cmdDrawIndexedIndirect(cb->commandBuffer, argsAlloc.buffer, argsOffset, maxDrawCount, sizeof(VkDrawIndexedIndirectCommand));
+        return;
+    }
+
+    Allocation countAlloc = vulkanDevice->findAllocation(reinterpret_cast<VkDeviceAddress>(drawCountGpu));
     vulkanDevice->dispatchTable.cmdDrawIndexedIndirectCount(
         cb->commandBuffer,
         argsAlloc.buffer,
@@ -4092,25 +4391,7 @@ static void buildSwapchainResources(GpuSwapchain swapchain)
 
     for (const auto& image : vkbSwapchain.get_images().value())
     {
-        VkImageViewCreateInfo viewInfo = {};
-        viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-        viewInfo.image = image;
-        viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
-        viewInfo.format = vkbSwapchain.image_format;
-        viewInfo.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        viewInfo.subresourceRange.baseMipLevel = 0;
-        viewInfo.subresourceRange.levelCount = 1;
-        viewInfo.subresourceRange.baseArrayLayer = 0;
-        viewInfo.subresourceRange.layerCount = 1;
-
-        VkImageView view;
-        vulkanDevice->dispatchTable.createImageView(&viewInfo, nullptr, &view);
-
-        swapchain->images.push_back(new GpuTexture_T{
-            swapchain->desc,
-            image,
-            view,
-            swapchain->device });
+        swapchain->images.push_back(newTexture(swapchain->desc, image, swapchain->device));
     }
 
     for (size_t i = 0; i < swapchain->images.size(); i++)

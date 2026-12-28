@@ -190,7 +190,7 @@ if(NGAPI_BUILD_TESTS)
         ENTRY countThreads copyRect traceRays
         EXTRA_DEPENDS ${COMMANDS_SHADER_DEPS})
     foreach(shader RectVertex:vertex RectMultiVertex:vertex RectMesh:mesh
-                   RectPixel:fragment RectMultiPixel:fragment DepthOnlyPixel:fragment)
+                   RectPixel:fragment RectMultiPixel:fragment RectIdPixel:fragment)
         string(REPLACE ":" ";" shader ${shader})
         list(GET shader 0 name)
         list(GET shader 1 stage)

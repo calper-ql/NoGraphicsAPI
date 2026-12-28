@@ -144,7 +144,7 @@ int main()
         rasterDesc);
 
     GpuDepthStencilDesc depthDescState = {
-        .depthMode = static_cast<DEPTH_FLAGS>(DEPTH_READ | DEPTH_WRITE),
+        .depthMode = DEPTH_READ | DEPTH_WRITE,
         .depthTest = OP_LESS,
     };
     GpuDepthStencilState depthState = gpuCreateDepthStencilState(depthDescState);
@@ -275,16 +275,10 @@ int main()
 
         auto image = gpuSwapchainImage(swapchain);
 
-        GpuTexture colorTargets[2] = { rasterOutputGpu, motionVectorsTextureGpu };
-        GpuRenderPassDesc renderPassDesc = {
-            .colorTargets = Span<GpuTexture>(colorTargets, 2),
-            .depthStencilTarget = depthTexture
-        };
-
         // Raster pass
         gpuSetPipeline(commandBuffer, pipeline);
         gpuSetActiveTextureHeapPtr(commandBuffer, textureHeap.gpu);
-        gpuBeginRenderPass(commandBuffer, renderPassDesc);
+        gpuBeginRenderPass(commandBuffer, { .color = { { rasterOutputGpu }, { motionVectorsTextureGpu } }, .depth = { depthTexture } });
         gpuSetDepthStencilState(commandBuffer, depthState);
         gpuDrawIndexedInstanced(commandBuffer, vertexData.gpu + slot, pixelData.gpu, indices.gpu, 36, INSTANCE_COUNT);
         gpuEndRenderPass(commandBuffer);

@@ -141,7 +141,6 @@ public:
 private:
     GpuDevice device;
     GpuPipeline pipeline = nullptr;
-    GpuDepthStencilState depthStencilState = nullptr;
 
     // Texture heap holding the atlas descriptors. Allocated with
     // MEMORY_DESCRIPTOR so it satisfies the descriptor-buffer usage and

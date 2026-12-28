@@ -117,6 +117,10 @@ enum DEPTH_FLAGS
     DEPTH_READ = 0x1,
     DEPTH_WRITE = 0x2
 };
+constexpr DEPTH_FLAGS operator|(DEPTH_FLAGS a, DEPTH_FLAGS b)
+{
+    return static_cast<DEPTH_FLAGS>(static_cast<int>(a) | static_cast<int>(b));
+}
 enum OP
 {
     OP_NEVER,
@@ -127,8 +131,15 @@ enum OP
     OP_NOT_EQUAL,
     OP_GREATER_EQUAL,
     OP_ALWAYS,
+    // What to do with the stencil:
     OP_KEEP,
-    OP_ZERO
+    OP_ZERO,
+    OP_REPLACE,   // with Stencil::reference
+    OP_INCREMENT, // 255 goes to 0
+    OP_DECREMENT, // 0 goes to 255
+    OP_INCREMENT_CLAMP,
+    OP_DECREMENT_CLAMP,
+    OP_INVERT
 };
 enum BLEND
 {
@@ -215,7 +226,9 @@ enum FORMAT
     FORMAT_BC5_UNORM,   // RG: normal maps
     FORMAT_BC6H_UFLOAT, // HDR RGB
     FORMAT_BC7_UNORM,   // RGBA, better than BC3
-    FORMAT_BC7_SRGB     /*, ...*/
+    FORMAT_BC7_SRGB,
+    // Depth with 8 bits of stencil. Shaders, copies and blits see only the depth.
+    FORMAT_D32_FLOAT_S8_UINT /*, ...*/
 };
 enum FILTER
 {
@@ -254,6 +267,10 @@ enum HAZARD_FLAGS
     HAZARD_DEPTH_STENCIL = 0x4,
     HAZARD_ACCELERATION_STRUCTURE = 0x8 /*, ...*/
 };
+constexpr HAZARD_FLAGS operator|(HAZARD_FLAGS a, HAZARD_FLAGS b)
+{
+    return static_cast<HAZARD_FLAGS>(static_cast<int>(a) | static_cast<int>(b));
+}
 enum SIGNAL
 {
     SIGNAL_ATOMIC_SET,
@@ -263,7 +280,13 @@ enum SIGNAL
 enum LOAD_OP
 {
     LOAD_OP_CLEAR,
-    LOAD_OP_LOAD
+    LOAD_OP_LOAD,
+    LOAD_OP_DONT_CARE // the pass draws over all of it anyway
+};
+enum STORE_OP
+{
+    STORE_OP_STORE,
+    STORE_OP_DONT_CARE // nothing reads it after the pass
 };
 #ifdef GPU_SURFACE_EXTENSION
 enum PRESENT_MODE
@@ -317,6 +340,7 @@ struct GpuDepthStencilDesc
     float depthBias = 0.0f;
     float depthBiasSlopeFactor = 0.0f;
     float depthBiasClamp = 0.0f;
+    bool stencilTest = false; // without it, the stencil is neither tested nor written
     uint8_t stencilReadMask = 0xff;
     uint8_t stencilWriteMask = 0xff;
     Stencil stencilFront;
@@ -347,10 +371,9 @@ struct GpuRasterDesc
     bool alphaToCoverage = false;
     bool supportDualSourceBlending = false;
     uint8_t sampleCount = 1;
-    FORMAT depthFormat = FORMAT_NONE;
-    FORMAT stencilFormat = FORMAT_NONE;
+    FORMAT depthFormat = FORMAT_NONE; // the depth target's, stencil and all
     Span<ColorTarget> colorTargets = {};
-    GpuBlendDesc* blendState = nullptr; // optional embedded blend state
+    GpuBlendDesc* blendState = nullptr; // how it always blends; without one, gpuSetBlendState decides
 };
 
 struct GpuTextureDesc
@@ -393,17 +416,62 @@ struct GpuTextureLayout
     uint32_t slicePitch = 0; // bytes from a slice or layer to the next, a multiple of the rows'; 0: packed
 };
 
+// One mip of one layer: of an array, a face of a cube, or a slice of a 3D texture.
+struct GpuTextureSlice
+{
+    GpuTexture texture = nullptr;
+    uint8_t mip = 0;
+    uint16_t layer = 0;
+};
+
+struct GpuColorAttachment
+{
+    GpuTexture texture = nullptr; // with USAGE_COLOR_ATTACHMENT
+    uint8_t mip = 0;
+    uint16_t layer = 0; // or a cube's face, or a 3D texture's slice
+    LOAD_OP loadOp = LOAD_OP_CLEAR;
+    STORE_OP storeOp = STORE_OP_STORE;
+    float4 clearColor = { 0, 0, 0, 1 }; // rounded for integer formats
+    // Where the average of a multisampled texture's samples goes at the end of the pass (for an
+    // integer format, one of them). The samples are kept too, unless storeOp says otherwise.
+    GpuTextureSlice resolve = {};
+};
+
+struct GpuDepthAttachment
+{
+    GpuTexture texture = nullptr; // with USAGE_DEPTH_STENCIL_ATTACHMENT
+    uint8_t mip = 0;
+    uint16_t layer = 0;
+    LOAD_OP loadOp = LOAD_OP_CLEAR; // the stencil's too, as is storeOp
+    STORE_OP storeOp = STORE_OP_STORE;
+    // 1 is far. For a reversed depth, tested with OP_GREATER, clear to 0: a float then keeps its
+    // precision however far off a thing is.
+    float clearDepth = 1.0f;
+    uint8_t clearStencil = 0;
+};
+
+// What to draw to: all of the same size, counting the mip.
 struct GpuRenderPassDesc
 {
-    Span<GpuTexture> colorTargets = {};
-    GpuTexture depthStencilTarget = nullptr;
-    LOAD_OP loadOp = LOAD_OP_CLEAR; // every target's, the depth target's too
-    // (Vega) Multisampled colour targets resolved into these at the pass's end, the samples
-    // averaged: one for each colour target, or none. A resolved target's own samples aren't kept.
-    Span<GpuTexture> resolveTargets = {};
-    // (Vega) What the depth target is cleared to: 1 (far), or 0 for a reversed depth (near 1, far
-    // 0, tested GREATER: a float keeps its precision however far off a thing is).
-    float depthClear = 1.0f;
+    GpuColorAttachment color[8] = {}; // the ones without a texture are unused
+    GpuDepthAttachment depth = {};
+};
+
+// Where in the target clip space goes. In pixels, from the top left.
+struct GpuViewport
+{
+    float2 offset = { 0, 0 };
+    float2 size = { 0, 0 }; // 0 along an axis: the rest of the target
+    float minDepth = 0.0f;
+    float maxDepth = 1.0f;
+};
+
+// The part of the target that can be drawn to. In pixels, from the top left; what lies outside the
+// target doesn't matter. An empty one draws nothing.
+struct GpuScissor
+{
+    uint2 offset = { 0, 0 };
+    uint2 size = { UINT32_MAX, UINT32_MAX };
 };
 
 struct GpuIndirectDrawArgs
@@ -580,6 +648,7 @@ size_t gpuTextureDataSize(GpuTextureDesc desc, GpuTextureRegion region = {});
 
 // Pipelines
 GpuPipeline gpuCreateComputePipeline(GpuDevice device, ByteSpan computeIR, const char* entry = "main", uint32_t requiredSubgroupSize = 0);
+// One that only draws depth or stencil needs no pixel shader: give {}.
 GpuPipeline gpuCreateGraphicsPipeline(GpuDevice device, ByteSpan vertexIR, ByteSpan pixelIR, GpuRasterDesc desc);
 GpuPipeline gpuCreateGraphicsMeshletPipeline(GpuDevice device, ByteSpan meshletIR, ByteSpan pixelIR, GpuRasterDesc desc);
 void gpuFreePipeline(GpuPipeline pipeline);
@@ -637,7 +706,10 @@ void gpuEndMarker(GpuCommandBuffer cb);
 void gpuInsertMarker(GpuCommandBuffer cb, const char* name, float3 color = { 1.f, 1.f, 1.f });
 
 void gpuSetPipeline(GpuCommandBuffer cb, GpuPipeline pipeline);
+// A command buffer starts without depth test, stencil or blending. Null goes back to that.
 void gpuSetDepthStencilState(GpuCommandBuffer cb, GpuDepthStencilState state);
+// For every colour target of pipelines created without a blendState, but those of an integer format,
+// which can't blend. Needs VK_EXT_extended_dynamic_state3; without it they always draw opaque.
 void gpuSetBlendState(GpuCommandBuffer cb, GpuBlendState state);
 
 void gpuDispatch(GpuCommandBuffer cb, void* dataGpu, uint3 gridDimensions);
@@ -645,10 +717,14 @@ void gpuDispatchIndirect(GpuCommandBuffer cb, void* dataGpu, void* gridDimension
 
 void gpuBeginRenderPass(GpuCommandBuffer cb, GpuRenderPassDesc desc);
 void gpuEndRenderPass(GpuCommandBuffer cb);
+// Inside a render pass, which starts with both as the whole target: {}.
+void gpuSetViewport(GpuCommandBuffer cb, GpuViewport viewport);
+void gpuSetScissor(GpuCommandBuffer cb, GpuScissor scissor);
 
 void gpuDrawIndexedInstanced(GpuCommandBuffer cb, void* vertexDataGpu, void* pixelDataGpu, void* indicesGpu, uint32_t indexCount, uint32_t instanceCount);
 void gpuDrawIndexedInstancedIndirect(GpuCommandBuffer cb, void* vertexDataGpu, void* pixelDataGpu, void* indicesGpu, void* argsGpu);
-void gpuDrawIndexedInstancedIndirectMulti(GpuCommandBuffer cb, void* dataVxGpu, uint32_t vxStride, void* dataPxGpu, uint32_t pxStride, void* indicesGpu, void* argsGpu, void* drawCountGpu);
+// As many draws as *drawCountGpu says (null: maxDrawCount), but never more than maxDrawCount.
+void gpuDrawIndexedInstancedIndirectMulti(GpuCommandBuffer cb, void* dataVxGpu, uint32_t vxStride, void* dataPxGpu, uint32_t pxStride, void* indicesGpu, void* argsGpu, void* drawCountGpu, uint32_t maxDrawCount);
 
 void gpuDrawMeshlets(GpuCommandBuffer cb, void* meshletDataGpu, void* pixelDataGpu, uint3 dim);
 void gpuDrawMeshletsIndirect(GpuCommandBuffer cb, void* meshletDataGpu, void* pixelDataGpu, void* dimGpu);
