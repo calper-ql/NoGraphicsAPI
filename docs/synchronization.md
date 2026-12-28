@@ -24,6 +24,9 @@ the work is done, and `gpuWaitSemaphore` waits until it is that high.
 - Count up by one with each submit. The library takes command buffers back for
   reuse when a wait shows they are done, and stops at the first number that was
   skipped.
+- `gpuSubmit` returns `RESULT_FAILURE` if the driver is out of memory or the
+  device is lost. The command buffers are gone then too, and the semaphore won't
+  get to that value, so don't wait for it.
 - `gpuWaitSemaphore` takes a timeout in nanoseconds, and returns
   `RESULT_FAILURE` when it runs out.
 - All queues are the same one for now: more of them don't run more at once.

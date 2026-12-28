@@ -7,10 +7,12 @@
 #include "window.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <iostream>
 #include <set>
 #include <string>
+#include <thread>
 
 namespace
 {
@@ -113,6 +115,102 @@ int main(int argc, char** argv)
             gpuDestroySemaphore(semaphore);
             gpuFreePipeline(pipeline);
         }
+
+        // A CPU that runs ahead of the GPU, in the ways an app can use an image
+        // that may still be on screen when it is told to draw to it. The copies
+        // keep the GPU a few frames behind.
+        constexpr size_t COPIED = 32u << 20;
+        void* from = gpuMalloc(device, COPIED, MEMORY_GPU);
+        void* to = gpuMalloc(device, COPIED, MEMORY_GPU);
+        for (PRESENT_MODE mode : { PRESENT_MODE_FIFO, PRESENT_MODE_MAILBOX })
+        {
+            const std::string name = mode == PRESENT_MODE_FIFO ? "FIFO" : "MAILBOX";
+            auto swapchain = gpuCreateSwapchain(device, surface, 3, mode);
+            auto semaphore = gpuCreateSemaphore(device, 0);
+            ColorTarget colorTarget = { .format = gpuSwapchainDesc(swapchain).format };
+            auto pipeline = gpuCreateGraphicsPipeline(device, ByteSpan(vertexIR), ByteSpan(pixelIR), { .colorTargets = Span<ColorTarget>(&colorTarget, 1) });
+            uint64_t submitted = 0;
+            const auto submit = [&](GpuTexture image)
+            {
+                auto cb = gpuStartCommandRecording(queue);
+                if (image != nullptr)
+                {
+                    gpuSetPipeline(cb, pipeline);
+                    gpuBeginRenderPass(cb, { .color = { { image } } });
+                    gpuDrawIndexedInstanced(cb, rect.gpu, color.gpu, indices.gpu, 6, 1);
+                    gpuEndRenderPass(cb);
+                }
+                else
+                {
+                    gpuBarrier(cb, STAGE_TRANSFER, STAGE_TRANSFER);
+                    gpuMemCpy(cb, to, from, COPIED);
+                }
+                gpuSubmit(queue, Span<GpuCommandBuffer>(&cb, 1), semaphore, ++submitted);
+            };
+            const auto waitForOlder = [&]
+            {
+                ngapi::pollEvents(window);
+                if (submitted > 4)
+                {
+                    gpuWaitSemaphore(semaphore, submitted - 4);
+                }
+            };
+
+            // Submissions from another thread may take the wait for the image along.
+            std::atomic<bool> done = false;
+            std::thread other([&]
+                              {
+                                  auto ownSemaphore = gpuCreateSemaphore(device, 0);
+                                  for (uint64_t value = 1; !done; value++)
+                                  {
+                                      auto cb = gpuStartCommandRecording(queue);
+                                      gpuSubmit(queue, Span<GpuCommandBuffer>(&cb, 1), ownSemaphore, value);
+                                      gpuWaitSemaphore(ownSemaphore, value);
+                                  }
+                                  gpuDestroySemaphore(ownSemaphore); });
+            for (int frame = 0; frame < 60; frame++)
+            {
+                waitForOlder();
+                GpuTexture image = gpuSwapchainImage(swapchain);
+                submit(nullptr);
+                submit(image);
+                gpuPresent(swapchain, semaphore, submitted);
+            }
+            check(!test::validationFailed(), name + ": frames in flight, while another thread submits");
+
+            for (int frame = 0; frame < 10; frame++)
+            {
+                waitForOlder();
+                gpuSwapchainImage(swapchain);
+                gpuPresent(swapchain, semaphore, submitted);
+            }
+            check(!test::validationFailed(), name + ": presenting without submitting anything");
+
+            bool resized = true;
+            for (int size : { 100, 40, 64 })
+            {
+                ngapi::resizeWindow(window, size, size);
+                for (int frame = 0; frame < 20; frame++)
+                {
+                    waitForOlder();
+                    submit(gpuSwapchainImage(swapchain));
+                    gpuPresent(swapchain, semaphore, submitted);
+                }
+                resized = resized && gpuSwapchainDesc(swapchain).dimensions.x == static_cast<uint32_t>(size);
+            }
+            check(resized && !test::validationFailed(), name + ": the images follow the window's size");
+
+            gpuSwapchainImage(swapchain);
+            gpuDestroySwapchain(swapchain);
+            done = true;
+            other.join();
+            check(!test::validationFailed(), name + ": destroying a swapchain with an image that was never presented");
+            gpuWaitSemaphore(semaphore, submitted);
+            gpuDestroySemaphore(semaphore);
+            gpuFreePipeline(pipeline);
+        }
+        gpuFree(device, from);
+        gpuFree(device, to);
         gpuFreeDepthStencilState(noDepth);
     }
     gpuDestroyQueue(queue);

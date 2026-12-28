@@ -27,6 +27,7 @@ namespace ngapi
     // Initializes the windowing backend (idempotent) and opens a window.
     Window* createWindow(const char* title, int width, int height);
     void destroyWindow(Window* window);
+    void resizeWindow(Window* window, int width, int height);
 
     // Creates / destroys a Vulkan surface for the window using the instance from
     // gpuCreateInstance(), which must have been called first.

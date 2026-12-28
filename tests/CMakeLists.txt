@@ -40,6 +40,14 @@ add_render_test(test_msdf       test_msdf.cpp       samples/common)
 add_executable(test_api test_api.cpp)
 target_link_libraries(test_api PRIVATE test-common)
 
+# Submissions, and what the library adds to them.
+add_executable(test_submit test_submit.cpp)
+target_link_libraries(test_submit PRIVATE test-common Vulkan::Vulkan ${CMAKE_DL_LIBS})
+if(UNIX AND NOT APPLE)
+    target_link_options(test_submit PRIVATE "LINKER:--wrap=dlsym") # to make submissions fail
+    target_compile_definitions(test_submit PRIVATE NGAPI_TEST_WRAP_DLSYM)
+endif()
+
 # gpuMalloc's pools. RangeAllocator is internal to the library.
 add_executable(test_memory test_memory.cpp)
 target_link_libraries(test_memory PRIVATE test-common)

@@ -165,6 +165,8 @@ GpuDepthStencilState depthState = gpuCreateDepthStencilState({
 `gpuSetDepthStencilState` can be called any time, and lasts until the next one. A
 command buffer starts without a depth test, and `nullptr` goes back to that.
 
+`DEPTH_WRITE` alone writes the depth of everything drawn, and ignores `depthTest`.
+
 For a reversed depth, where 1 is near, test with `OP_GREATER` and clear with
 `.clearDepth = 0`.
 
@@ -317,6 +319,9 @@ for (uint64_t frame = 1; running(); frame++)
 ```
 
 - The image is a texture like any other, to blit or draw to, until `gpuPresent`.
+- The image may still be on screen when `gpuSwapchainImage` returns it. The next
+  `gpuSubmit` makes the GPU wait until it isn't, so work that doesn't need the
+  image can start sooner if it is submitted before asking for one.
 - Its format is a `_UNORM` one, so what goes in it must be sRGB-encoded already.
 - When the window's size changes, so does the image's: `gpuSwapchainDesc` tells
   what it is now.

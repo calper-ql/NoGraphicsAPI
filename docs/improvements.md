@@ -11,10 +11,9 @@ is `ngapi/include/NoGraphicsAPI_Impl.h`.
 
 | Step | What | Why then |
 | --- | --- | --- |
-| 1 | [Texture creation and swapchain stalls](#2-performance-and-error-handling) | Internal, no API change |
-| 2 | [Signal/wait and async queues](#1-synchronization-and-queues) | They need each other, so design them together |
+| 1 | [Signal/wait and async queues](#1-synchronization-and-queues) | They need each other, so design them together |
 
-Error handling (section 2) can go in alongside any step.
+[Error handling](#2-error-handling) can go in alongside.
 
 ## 1. Synchronization and queues
 
@@ -23,25 +22,10 @@ Error handling (section 2) can go in alongside any step.
   no way to ask for async compute or transfer.
 - **GPU timestamps:** there is no way to time GPU work.
 
-## 2. Performance and error handling
-
-### Performance
-
-- **Texture creation stalls the GPU.** `gpuCreateTexture` submits a layout
-  transition and waits for the graphics queue to go idle, for every texture.
-  Fix: record the pending transitions at the start of the next submission.
-- **Swapchain acquire blocks the CPU.** `gpuSwapchainImage` waits on a fence
-  straight after acquiring. Fix: make the next submission wait on a semaphore.
-  `gpuPresent` resets the image's command buffer on the assumption that its last
-  present has finished, which this fence backs up, so it then needs a check of
-  its own.
-
-### Error handling
+## 2. Error handling
 
 - **Aborts:** the library ends the host process when creating, acquiring or
   presenting a swapchain fails. These should be reported to the caller.
-- **Unchecked results:** `gpuSubmit` ignores the result of `vkQueueSubmit`, so a
-  lost device goes unnoticed there.
 - **No detail:** pipeline creation returns `nullptr` with no reason. A message
   callback set by the app would cover this and the `stderr` output.
 
@@ -51,7 +35,7 @@ Error handling (section 2) can go in alongside any step.
 - **Real GPUs:** CI only runs lavapipe, which patches descriptors. The path that
   binds them directly is only covered by running the tests on real hardware. A
   missing barrier may not show on lavapipe either.
-- **File size:** the implementation is one file of about 4,800 lines. Swapchain,
+- **File size:** the implementation is one file of about 5,000 lines. Swapchain,
   ray tracing, memory and pipelines would split out cleanly.
 - **Comments:** some are written for one application and point to a
   `docs/profiling.md` that isn't in this repository.

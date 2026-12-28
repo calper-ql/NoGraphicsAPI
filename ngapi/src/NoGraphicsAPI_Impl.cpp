@@ -10,6 +10,7 @@
 #include <map>
 #include <memory>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <algorithm>
 #include <atomic>
@@ -19,6 +20,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
@@ -90,6 +92,9 @@ struct GpuTexture_T
     // automatically. Images rest in VK_IMAGE_LAYOUT_GENERAL; only swapchain
     // images move to PRESENT_SRC for presentation.
     VkImageLayout currentLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    // Where VulkanDevice::progress is once the GPU is done setting the texture
+    // up; 0 until that has been submitted.
+    std::atomic<uint64_t> setUpAt = 0;
     // The views shaders were given descriptors of. They live as long as the
     // texture, as a heap may refer to them; asking again finds the same one.
     std::mutex viewsMutex;
@@ -158,10 +163,6 @@ struct GpuSwapchain_T
     GpuTextureDesc desc = {};
     std::vector<GpuTexture> images;
     std::vector<VkSemaphore> presentSemaphores;
-    std::vector<VkCommandBuffer> presentCommandBuffers;
-    // Per-swapchain so two swapchains (or threads) can acquire independently;
-    // each swapchain itself is externally synchronized.
-    VkFence acquireFence = VK_NULL_HANDLE;
     // Desired extent when the surface does not report its own size (Wayland).
     uint32_t fallbackWidth = 0;
     uint32_t fallbackHeight = 0;
@@ -846,12 +847,10 @@ struct VulkanDevice
     PFN_vkSetDebugUtilsObjectNameEXT setDebugUtilsObjectName = nullptr;
 
     // Vulkan objects
-    // The device-level pool only backs the swapchains' present-transition
-    // command buffers (serialized by submitMutex + per-swapchain external
-    // synchronization); every GpuCommandBuffer owns its own pool so command
-    // recording is lock-free across threads.
-    VkCommandPool commandPool = VK_NULL_HANDLE;
+    VkQueue graphicsQueue = VK_NULL_HANDLE;
     uint32_t graphicsQueueFamily = 0;
+    // Every command buffer has a pool of its own, so that recording is
+    // lock-free across threads.
     // A retired pool is reset (keeping its driver-side memory warm) and
     // recycled together with its command buffer instead of being destroyed;
     // pool churn hammers lock-guarded allocation caches inside drivers.
@@ -862,6 +861,25 @@ struct VulkanDevice
     };
     std::map<std::pair<VkSemaphore, uint64_t>, std::vector<RecycledCommandPool>> submittedCommandPools;
     std::vector<RecycledCommandPool> commandPoolFreeList;
+
+    // What the library has to do on the GPU itself, which goes along with the
+    // next submission (submitToQueue) so that nothing has to wait for it. All
+    // guarded by submitMutex, but newTextures.
+    std::unordered_set<GpuTexture> newTextures; // still in VK_IMAGE_LAYOUT_UNDEFINED
+    std::vector<VkSemaphore> acquires;          // of swapchain images; signaled when they can be drawn to
+    // A timeline of the submissions that had any, to know when what they used
+    // is free again: the app only knows about its own work.
+    VkSemaphore progress = VK_NULL_HANDLE;
+    uint64_t submittedProgress = 0;
+    struct InUse
+    {
+        uint64_t until; // progress
+        RecycledCommandPool pool;
+        VkSemaphore acquire;
+    };
+    std::deque<InUse> inUse;
+    std::vector<VkSemaphore> acquireFreeList;
+    std::atomic<bool> reportedLost = false;
     VkSampler defaultSampler = VK_NULL_HANDLE;
     std::map<VkPipelineBindPoint, VkPipelineLayout> layout;
     VkDescriptorSetLayout textureSetLayout;
@@ -870,9 +888,12 @@ struct VulkanDevice
 
     // Thread safety. submitMutex serializes the externally-synchronized
     // VkQueue (submits, the present transition and the retirement map);
+    // newTexturesMutex is apart from it, as creating a texture shouldn't have
+    // to wait for a present, and is taken after it when both are;
     // allocationsMutex guards the allocation maps (lookups dominate);
     // samplerMutex guards static-sampler slot allocation at pipeline creation.
     std::mutex submitMutex;
+    std::mutex newTexturesMutex;
     std::shared_mutex allocationsMutex;
     std::mutex samplerMutex;
     std::mutex poolFreeListMutex;
@@ -1116,12 +1137,15 @@ struct VulkanDevice
         }
 
         vulkanDevice->graphicsQueueFamily = vulkanDevice->device.get_queue_index(vkb::QueueType::graphics).value();
+        vulkanDevice->graphicsQueue = vulkanDevice->device.get_queue(vkb::QueueType::graphics).value();
 
-        VkCommandPoolCreateInfo poolInfo = {};
-        poolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-        poolInfo.queueFamilyIndex = vulkanDevice->graphicsQueueFamily;
-        poolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-        vulkanDevice->dispatchTable.createCommandPool(&poolInfo, nullptr, &vulkanDevice->commandPool);
+        VkSemaphoreTypeCreateInfo timelineInfo = {};
+        timelineInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
+        timelineInfo.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+        VkSemaphoreCreateInfo progressInfo = {};
+        progressInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+        progressInfo.pNext = &timelineInfo;
+        vulkanDevice->dispatchTable.createSemaphore(&progressInfo, nullptr, &vulkanDevice->progress);
 
         VkSamplerCreateInfo samplerInfo{};
         samplerInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
@@ -1156,6 +1180,18 @@ struct VulkanDevice
             dispatchTable.destroyCommandPool(recycled.pool, nullptr);
         }
         commandPoolFreeList.clear();
+        for (auto& used : inUse)
+        {
+            dispatchTable.destroyCommandPool(used.pool.pool, nullptr);
+            dispatchTable.destroySemaphore(used.acquire, nullptr);
+        }
+        inUse.clear();
+        for (auto semaphore : acquireFreeList)
+        {
+            dispatchTable.destroySemaphore(semaphore, nullptr);
+        }
+        acquireFreeList.clear();
+        dispatchTable.destroySemaphore(progress, nullptr);
 
         if (patchDescriptorsPipeline != nullptr)
         {
@@ -1198,7 +1234,6 @@ struct VulkanDevice
             pool.blocks.clear();
         }
 
-        dispatchTable.destroyCommandPool(commandPool, nullptr);
         dispatchTable.destroySampler(defaultSampler, nullptr);
         for (auto sampler : staticSamplers)
         {
@@ -2173,20 +2208,11 @@ GpuTextureSizeAlign gpuTextureSizeAlign(GpuDevice device, GpuTextureDesc desc)
     return { imageMemoryRequirements.size, imageMemoryRequirements.alignment };
 }
 
-// Records an image layout transition. Images are never used in UNDEFINED on
-// drivers that honour layouts (e.g. Mesa RADV), so every image access path
-// routes through here. Conservative ALL_COMMANDS stage / MEMORY access masks
-// keep this simple and hazard-free; it is a no-op when already in newLayout.
-static void transitionImageLayout(VulkanDevice* vulkanDevice, VkCommandBuffer cb, GpuTexture texture, VkImageLayout newLayout)
+static VkImageMemoryBarrier layoutBarrier(GpuTexture texture, VkImageLayout oldLayout, VkImageLayout newLayout)
 {
-    if (texture->currentLayout == newLayout)
-    {
-        return;
-    }
-
     VkImageMemoryBarrier barrier = {};
     barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-    barrier.oldLayout = texture->currentLayout;
+    barrier.oldLayout = oldLayout;
     barrier.newLayout = newLayout;
     barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -2198,7 +2224,21 @@ static void transitionImageLayout(VulkanDevice* vulkanDevice, VkCommandBuffer cb
     barrier.subresourceRange.layerCount = VK_REMAINING_ARRAY_LAYERS;
     barrier.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
     barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    return barrier;
+}
 
+// Records an image layout transition. Images are never used in UNDEFINED on
+// drivers that honour layouts (e.g. Mesa RADV), so every image access path
+// routes through here. Conservative ALL_COMMANDS stage / MEMORY access masks
+// keep this simple and hazard-free; it is a no-op when already in newLayout.
+static void transitionImageLayout(VulkanDevice* vulkanDevice, VkCommandBuffer cb, GpuTexture texture, VkImageLayout newLayout)
+{
+    if (texture->currentLayout == newLayout)
+    {
+        return;
+    }
+
+    const VkImageMemoryBarrier barrier = layoutBarrier(texture, texture->currentLayout, newLayout);
     vulkanDevice->dispatchTable.cmdPipelineBarrier(
         cb,
         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
@@ -2258,57 +2298,13 @@ GpuTexture gpuCreateTexture(GpuDevice device, GpuTextureDesc desc, void* ptrGpu)
 
     GpuTexture texture = newTexture(desc, image, device);
 
-    // Move the image out of UNDEFINED into its resting layout (GENERAL) right
-    // away with a one-shot submit. Leaving it UNDEFINED until first use causes a
-    // GPU hang on drivers that honour layouts (RADV); since this only runs at
-    // resource-creation time the synchronous submit is acceptable.
-    //
-    // gpuCreateTexture is callable from any thread, so the one-shot must not
-    // touch externally-synchronized shared state unguarded: it uses its own
-    // transient command pool (the device pool would be raced by a concurrent
-    // gpuCreateTexture), and the submit + wait run under submitMutex (the
-    // graphics VkQueue is externally synchronized and shared with gpuSubmit /
-    // gpuPresent). The wait briefly stalls the queue, acceptable at creation.
-    VkCommandPoolCreateInfo poolInfo = {};
-    poolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-    poolInfo.queueFamilyIndex = vulkanDevice->graphicsQueueFamily;
-    poolInfo.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
-
-    VkCommandPool pool = VK_NULL_HANDLE;
-    vulkanDevice->dispatchTable.createCommandPool(&poolInfo, nullptr, &pool);
-
-    VkCommandBufferAllocateInfo allocInfo = {};
-    allocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    allocInfo.commandPool = pool;
-    allocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    allocInfo.commandBufferCount = 1;
-
-    VkCommandBuffer cmd = VK_NULL_HANDLE;
-    vulkanDevice->dispatchTable.allocateCommandBuffers(&allocInfo, &cmd);
-
-    VkCommandBufferBeginInfo beginInfo = {};
-    beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vulkanDevice->dispatchTable.beginCommandBuffer(cmd, &beginInfo);
-
-    transitionImageLayout(vulkanDevice, cmd, texture, VK_IMAGE_LAYOUT_GENERAL);
-
-    vulkanDevice->dispatchTable.endCommandBuffer(cmd);
-
-    VkSubmitInfo submitInfo = {};
-    submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    submitInfo.commandBufferCount = 1;
-    submitInfo.pCommandBuffers = &cmd;
-
-    VkQueue queue = vulkanDevice->device.get_queue(vkb::QueueType::graphics).value();
-    {
-        std::lock_guard lock(vulkanDevice->submitMutex);
-        vulkanDevice->dispatchTable.queueSubmit(queue, 1, &submitInfo, VK_NULL_HANDLE);
-        vulkanDevice->dispatchTable.queueWaitIdle(queue);
-    }
-
-    vulkanDevice->dispatchTable.destroyCommandPool(pool, nullptr);
-
+    // The next submission starts by moving the image out of UNDEFINED into its
+    // resting layout (see submitToQueue): using it in UNDEFINED hangs the GPU on
+    // drivers that honour layouts (RADV). Whatever uses the texture is submitted
+    // after this, so command buffers can take that as done.
+    texture->currentLayout = VK_IMAGE_LAYOUT_GENERAL;
+    std::lock_guard lock(vulkanDevice->newTexturesMutex);
+    vulkanDevice->newTextures.insert(texture);
     return texture;
 }
 
@@ -2351,6 +2347,35 @@ static void destroyViews(VulkanDevice* vulkanDevice, GpuTexture texture)
     }
 }
 
+// The app only waits for its own use of a texture. Setting it up may still be to
+// come, or be in a submission from another thread that is still running.
+static void waitForSetUp(VulkanDevice* vulkanDevice, GpuTexture texture)
+{
+    uint64_t setUpAt = texture->setUpAt.load(std::memory_order_acquire);
+    if (setUpAt == 0)
+    {
+        // Under submitMutex, so not halfway a submission either.
+        std::lock_guard lock(vulkanDevice->submitMutex);
+        std::lock_guard newTexturesLock(vulkanDevice->newTexturesMutex);
+        if (vulkanDevice->newTextures.erase(texture) != 0)
+        {
+            return;
+        }
+        setUpAt = texture->setUpAt.load(std::memory_order_acquire);
+    }
+
+    uint64_t done = 0;
+    if (vulkanDevice->dispatchTable.getSemaphoreCounterValue(vulkanDevice->progress, &done) != VK_SUCCESS || done < setUpAt)
+    {
+        VkSemaphoreWaitInfo waitInfo = {};
+        waitInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+        waitInfo.semaphoreCount = 1;
+        waitInfo.pSemaphores = &vulkanDevice->progress;
+        waitInfo.pValues = &setUpAt;
+        vulkanDevice->dispatchTable.waitSemaphores(&waitInfo, UINT64_MAX);
+    }
+}
+
 void gpuDestroyTexture(GpuTexture texture)
 {
     NGAPI_PROFILE("gpu.destroy_texture");
@@ -2360,6 +2385,7 @@ void gpuDestroyTexture(GpuTexture texture)
     }
 
     VulkanDevice* vulkanDevice = texture->device->vulkanDevice;
+    waitForSetUp(vulkanDevice, texture);
     destroyViews(vulkanDevice, texture);
     vulkanDevice->dispatchTable.destroyImage(texture->image, nullptr);
     delete texture;
@@ -3094,7 +3120,7 @@ void gpuFreeBlendState(GpuBlendState state)
 GpuQueue gpuCreateQueue(GpuDevice device)
 {
     VulkanDevice* vulkanDevice = device->vulkanDevice;
-    GpuQueue queue = new GpuQueue_T{ vulkanDevice->device.get_queue(vkb::QueueType::graphics).value(), device };
+    GpuQueue queue = new GpuQueue_T{ vulkanDevice->graphicsQueue, device };
     return queue;
 }
 
@@ -3109,9 +3135,11 @@ static void setDepthStencil(GpuCommandBuffer cb, const GpuDepthStencilDesc& desc
     VkCommandBuffer cmd = cb->commandBuffer;
 
     // Depth state
-    vulkanDevice->dispatchTable.cmdSetDepthTestEnable(cmd, (desc.depthMode & DEPTH_READ) ? VK_TRUE : VK_FALSE);
+    // Vulkan writes no depth without the test, so only writing it is a test that
+    // always passes.
+    vulkanDevice->dispatchTable.cmdSetDepthTestEnable(cmd, desc.depthMode != DEPTH_UNDEFINED ? VK_TRUE : VK_FALSE);
     vulkanDevice->dispatchTable.cmdSetDepthWriteEnable(cmd, (desc.depthMode & DEPTH_WRITE) ? VK_TRUE : VK_FALSE);
-    vulkanDevice->dispatchTable.cmdSetDepthCompareOp(cmd, gpuOpToVkCompareOp(desc.depthTest));
+    vulkanDevice->dispatchTable.cmdSetDepthCompareOp(cmd, (desc.depthMode & DEPTH_READ) ? gpuOpToVkCompareOp(desc.depthTest) : VK_COMPARE_OP_ALWAYS);
     vulkanDevice->dispatchTable.cmdSetDepthBoundsTestEnable(cmd, VK_FALSE);
 
     // Depth bias
@@ -3146,11 +3174,10 @@ static void setDepthStencil(GpuCommandBuffer cb, const GpuDepthStencilDesc& desc
     }
 }
 
-GpuCommandBuffer gpuStartCommandRecording(GpuQueue queue)
+// A command buffer that has begun, with a pool of its own.
+static VulkanDevice::RecycledCommandPool beginCommandPool(VulkanDevice* vulkanDevice)
 {
-    VulkanDevice* vulkanDevice = queue->device->vulkanDevice;
-
-    // One pool per command buffer: recording is lock-free across threads
+    // One pool per command buffer: recording threads never share a pool
     // (pools are externally synchronized, including during vkCmd* recording).
     // Pools are recycled through a free-list when their submission retires —
     // the reset keeps the driver-side memory warm, and the free-list lock is
@@ -3184,57 +3211,208 @@ GpuCommandBuffer gpuStartCommandRecording(GpuQueue queue)
     VkCommandBufferBeginInfo beginInfo = {};
     beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-
     vulkanDevice->dispatchTable.beginCommandBuffer(recycled.commandBuffer, &beginInfo);
+    return recycled;
+}
 
+// For pools whose command buffers the GPU is done with, or never got.
+static void recycleCommandPools(VulkanDevice* vulkanDevice, const std::vector<VulkanDevice::RecycledCommandPool>& pools)
+{
+    // Reset outside the lock, and without releasing resources: that keeps the
+    // pool's memory warm.
+    for (const auto& recycled : pools)
+    {
+        vulkanDevice->dispatchTable.resetCommandPool(recycled.pool, 0);
+    }
+    std::lock_guard lock(vulkanDevice->poolFreeListMutex);
+    vulkanDevice->commandPoolFreeList.insert(vulkanDevice->commandPoolFreeList.end(), pools.begin(), pools.end());
+}
+
+GpuCommandBuffer gpuStartCommandRecording(GpuQueue queue)
+{
+    const VulkanDevice::RecycledCommandPool recycled = beginCommandPool(queue->device->vulkanDevice);
     auto cb = new GpuCommandBuffer_T{ recycled.commandBuffer, queue->device, recycled.pool };
     setDepthStencil(cb, {}); // dynamic in every pipeline, so it must be set to draw
     return cb;
 }
 
-void gpuSubmit(GpuQueue queue, Span<GpuCommandBuffer> commandBuffers, GpuSemaphore semaphore, uint64_t value)
+static VkSemaphoreSubmitInfo semaphoreSubmitInfo(VkSemaphore semaphore, uint64_t value = 0)
+{
+    VkSemaphoreSubmitInfo info = {};
+    info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+    info.semaphore = semaphore;
+    info.value = value; // ignored for binary semaphores
+    info.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    return info;
+}
+
+// Takes back what the submissions that are done used. With submitMutex held.
+static void releaseFinished(VulkanDevice* vulkanDevice)
+{
+    uint64_t done = 0;
+    if (vulkanDevice->inUse.empty() || vulkanDevice->dispatchTable.getSemaphoreCounterValue(vulkanDevice->progress, &done) != VK_SUCCESS)
+    {
+        return;
+    }
+    std::vector<VulkanDevice::RecycledCommandPool> pools;
+    while (!vulkanDevice->inUse.empty() && vulkanDevice->inUse.front().until <= done)
+    {
+        const VulkanDevice::InUse& used = vulkanDevice->inUse.front();
+        if (used.pool.pool != VK_NULL_HANDLE)
+        {
+            pools.push_back(used.pool);
+        }
+        if (used.acquire != VK_NULL_HANDLE)
+        {
+            vulkanDevice->acquireFreeList.push_back(used.acquire);
+        }
+        vulkanDevice->inUse.pop_front();
+    }
+    recycleCommandPools(vulkanDevice, pools);
+}
+
+// The one place that submits to the graphics queue, with submitMutex held. Adds
+// what the library has to do itself: new textures are moved to the layout they
+// are used in, and the work waits for the swapchain images acquired before it.
+// As both hold for everything submitted later too, it doesn't matter whose
+// submission takes them along. `own` is a pool of the library's to take back.
+static VkResult submitToQueue(VulkanDevice* vulkanDevice, std::vector<VkCommandBuffer> commandBuffers, std::vector<VkSemaphoreSubmitInfo> waits, std::vector<VkSemaphoreSubmitInfo> signals, VulkanDevice::RecycledCommandPool own = {})
+{
+    releaseFinished(vulkanDevice);
+
+    std::vector<VulkanDevice::RecycledCommandPool> pools;
+    if (own.pool != VK_NULL_HANDLE)
+    {
+        pools.push_back(own);
+    }
+
+    std::unordered_set<GpuTexture> newTextures;
+    {
+        std::lock_guard lock(vulkanDevice->newTexturesMutex);
+        newTextures.swap(vulkanDevice->newTextures);
+    }
+    VkResult result = VK_SUCCESS;
+    if (!newTextures.empty())
+    {
+        std::vector<VkImageMemoryBarrier> barriers;
+        barriers.reserve(newTextures.size());
+        for (GpuTexture texture : newTextures)
+        {
+            barriers.push_back(layoutBarrier(texture, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL));
+            barriers.back().srcAccessMask = 0; // there is nothing in them to wait for
+        }
+        pools.push_back(beginCommandPool(vulkanDevice));
+        vulkanDevice->dispatchTable.cmdPipelineBarrier(
+            pools.back().commandBuffer,
+            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+            0,
+            0, nullptr,
+            0, nullptr,
+            static_cast<uint32_t>(barriers.size()), barriers.data());
+        result = vulkanDevice->dispatchTable.endCommandBuffer(pools.back().commandBuffer);
+        commandBuffers.insert(commandBuffers.begin(), pools.back().commandBuffer);
+    }
+
+    for (VkSemaphore acquire : vulkanDevice->acquires)
+    {
+        waits.push_back(semaphoreSubmitInfo(acquire));
+    }
+    const uint64_t progress = vulkanDevice->submittedProgress + 1;
+    if (!pools.empty() || !vulkanDevice->acquires.empty())
+    {
+        signals.push_back(semaphoreSubmitInfo(vulkanDevice->progress, progress));
+    }
+
+    std::vector<VkCommandBufferSubmitInfo> commandBufferInfos;
+    commandBufferInfos.reserve(commandBuffers.size());
+    for (VkCommandBuffer commandBuffer : commandBuffers)
+    {
+        commandBufferInfos.push_back({ .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = commandBuffer });
+    }
+    VkSubmitInfo2 submitInfo = {};
+    submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+    submitInfo.waitSemaphoreInfoCount = static_cast<uint32_t>(waits.size());
+    submitInfo.pWaitSemaphoreInfos = waits.data();
+    submitInfo.commandBufferInfoCount = static_cast<uint32_t>(commandBufferInfos.size());
+    submitInfo.pCommandBufferInfos = commandBufferInfos.data();
+    submitInfo.signalSemaphoreInfoCount = static_cast<uint32_t>(signals.size());
+    submitInfo.pSignalSemaphoreInfos = signals.data();
+    if (result == VK_SUCCESS)
+    {
+        result = vulkanDevice->dispatchTable.queueSubmit2(vulkanDevice->graphicsQueue, 1, &submitInfo, VK_NULL_HANDLE);
+    }
+
+    if (result != VK_SUCCESS)
+    {
+        // Nothing was submitted, so the next submission has it all to do.
+        std::lock_guard lock(vulkanDevice->newTexturesMutex);
+        vulkanDevice->newTextures.merge(newTextures);
+        recycleCommandPools(vulkanDevice, pools);
+        return result;
+    }
+
+    if (!pools.empty() || !vulkanDevice->acquires.empty())
+    {
+        vulkanDevice->submittedProgress = progress;
+    }
+    for (GpuTexture texture : newTextures)
+    {
+        texture->setUpAt.store(progress, std::memory_order_release);
+    }
+    for (const auto& pool : pools)
+    {
+        vulkanDevice->inUse.push_back({ progress, pool, VK_NULL_HANDLE });
+    }
+    for (VkSemaphore acquire : vulkanDevice->acquires)
+    {
+        vulkanDevice->inUse.push_back({ progress, {}, acquire });
+    }
+    vulkanDevice->acquires.clear();
+    return VK_SUCCESS;
+}
+
+RESULT gpuSubmit(GpuQueue queue, Span<GpuCommandBuffer> commandBuffers, GpuSemaphore semaphore, uint64_t value)
 {
     NGAPI_PROFILE("gpu.submit");
     VulkanDevice* vulkanDevice = queue->device->vulkanDevice;
+    VkResult result = VK_SUCCESS;
     std::vector<VkCommandBuffer> vkCommandBuffers;
-    for (auto cb : commandBuffers)
-    {
-        vkCommandBuffers.push_back(cb->commandBuffer);
-        vulkanDevice->dispatchTable.endCommandBuffer(cb->commandBuffer);
-    }
-
-    VkTimelineSemaphoreSubmitInfo timelineInfo = {};
-    timelineInfo.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
-    timelineInfo.signalSemaphoreValueCount = 1;
-    timelineInfo.pSignalSemaphoreValues = &value;
-
-    VkSubmitInfo submitInfo = {};
-    submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    submitInfo.pNext = &timelineInfo;
-    submitInfo.commandBufferCount = static_cast<uint32_t>(vkCommandBuffers.size());
-    submitInfo.pCommandBuffers = vkCommandBuffers.data();
-    submitInfo.signalSemaphoreCount = 1;
-    submitInfo.pSignalSemaphores = &semaphore->semaphore;
-
     std::vector<VulkanDevice::RecycledCommandPool> pools;
     pools.reserve(commandBuffers.size());
     for (auto cb : commandBuffers)
     {
+        // Running out of memory while recording is only told here.
+        const VkResult ended = vulkanDevice->dispatchTable.endCommandBuffer(cb->commandBuffer);
+        result = result == VK_SUCCESS ? ended : result;
+        vkCommandBuffers.push_back(cb->commandBuffer);
         pools.push_back({ cb->pool, cb->commandBuffer });
+        delete cb; // Frees the wrapper; the pool lives until the submission retires
     }
 
+    if (result == VK_SUCCESS)
     {
         // VkQueue is externally synchronized (and every GpuQueue aliases the
         // same graphics queue); the retirement map shares the same lock.
         std::lock_guard lock(vulkanDevice->submitMutex);
-        vulkanDevice->dispatchTable.queueSubmit(queue->queue, 1, &submitInfo, VK_NULL_HANDLE);
-        vulkanDevice->submittedCommandPools[{ semaphore->semaphore, value }] = std::move(pools);
+        result = submitToQueue(vulkanDevice, std::move(vkCommandBuffers), {}, { semaphoreSubmitInfo(semaphore->semaphore, value) });
+        if (result == VK_SUCCESS)
+        {
+            vulkanDevice->submittedCommandPools[{ semaphore->semaphore, value }] = std::move(pools);
+            return RESULT_SUCCESS;
+        }
     }
 
-    for (auto cb : commandBuffers)
+    recycleCommandPools(vulkanDevice, pools);
+    if (result != VK_ERROR_DEVICE_LOST)
     {
-        delete cb; // Frees the wrapper; the pool lives until the submission retires
+        report("work not submitted: %s", result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY ? "the driver is out of memory" : "the driver refused it");
     }
+    else if (!vulkanDevice->reportedLost.exchange(true))
+    {
+        report("the device is lost: the GPU crashed or hung, and does no more work");
+    }
+    return RESULT_FAILURE;
 }
 
 GpuSemaphore gpuCreateSemaphore(GpuDevice device, uint64_t initValue)
@@ -3273,9 +3451,7 @@ RESULT gpuWaitSemaphore(GpuSemaphore sema, uint64_t value, uint64_t timeout)
     }
 
     // Retire the command pools for this semaphore value and any earlier ones.
-    // Collected under the submit lock, reset outside it, then recycled: the
-    // reset (without releasing resources) keeps the pool's memory warm for
-    // the next gpuStartCommandRecording.
+    // Collected under the submit lock, and recycled outside it.
     std::vector<VulkanDevice::RecycledCommandPool> retired;
     {
         std::lock_guard lock(vulkanDevice->submitMutex);
@@ -3292,12 +3468,7 @@ RESULT gpuWaitSemaphore(GpuSemaphore sema, uint64_t value, uint64_t timeout)
     }
     if (!retired.empty())
     {
-        for (auto& recycled : retired)
-        {
-            vulkanDevice->dispatchTable.resetCommandPool(recycled.pool, 0);
-        }
-        std::lock_guard lock(vulkanDevice->poolFreeListMutex);
-        vulkanDevice->commandPoolFreeList.insert(vulkanDevice->commandPoolFreeList.end(), retired.begin(), retired.end());
+        recycleCommandPools(vulkanDevice, retired);
     }
     return RESULT_SUCCESS;
 }
@@ -4292,21 +4463,13 @@ Span<FORMAT> gpuSurfaceFormats(GpuDevice device, GpuSurface surface)
     return Span<FORMAT>(surface->formats);
 }
 
-// Frees the per-image resources (image wrappers/views, present semaphores,
-// present command buffers) but not the VkSwapchainKHR itself:
+// Frees the per-image resources (image wrappers/views, present semaphores)
+// but not the VkSwapchainKHR itself:
 // recreateSwapchain hands the old chain to the builder as oldSwapchain before
 // destroying it, and gpuDestroySwapchain destroys it after.
 static void destroySwapchainResources(GpuSwapchain swapchain)
 {
     VulkanDevice* vulkanDevice = swapchain->device->vulkanDevice;
-    if (!swapchain->presentCommandBuffers.empty())
-    {
-        vulkanDevice->dispatchTable.freeCommandBuffers(
-            vulkanDevice->commandPool,
-            static_cast<uint32_t>(swapchain->presentCommandBuffers.size()),
-            swapchain->presentCommandBuffers.data());
-        swapchain->presentCommandBuffers.clear();
-    }
     for (auto image : swapchain->images)
     {
         destroyViews(vulkanDevice, image);
@@ -4402,16 +4565,18 @@ static void buildSwapchainResources(GpuSwapchain swapchain)
         vulkanDevice->dispatchTable.createSemaphore(&semaphoreInfo, nullptr, &presentSemaphore);
         swapchain->presentSemaphores.push_back(presentSemaphore);
     }
+}
 
-    // One command buffer per swapchain image, used by gpuPresent to transition
-    // the image into PRESENT_SRC before presenting. Reused (reset) each frame.
-    swapchain->presentCommandBuffers.resize(swapchain->images.size());
-    VkCommandBufferAllocateInfo presentCbAllocInfo = {};
-    presentCbAllocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    presentCbAllocInfo.commandPool = vulkanDevice->commandPool;
-    presentCbAllocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    presentCbAllocInfo.commandBufferCount = static_cast<uint32_t>(swapchain->presentCommandBuffers.size());
-    vulkanDevice->dispatchTable.allocateCommandBuffers(&presentCbAllocInfo, swapchain->presentCommandBuffers.data());
+// Waits for everything on every queue, and for images that were acquired but not
+// drawn to or presented.
+static void waitForDevice(VulkanDevice* vulkanDevice)
+{
+    std::lock_guard lock(vulkanDevice->submitMutex);
+    if (!vulkanDevice->acquires.empty())
+    {
+        submitToQueue(vulkanDevice, {}, {}, {});
+    }
+    vulkanDevice->dispatchTable.deviceWaitIdle();
 }
 
 // The window system can retire a swapchain at any time (window resize, scale
@@ -4422,9 +4587,8 @@ static void buildSwapchainResources(GpuSwapchain swapchain)
 // their render area from the new image wrappers.
 static void recreateSwapchain(GpuSwapchain swapchain)
 {
-    VulkanDevice* vulkanDevice = swapchain->device->vulkanDevice;
     // The per-image resources may still be referenced by in-flight frames.
-    vulkanDevice->dispatchTable.deviceWaitIdle();
+    waitForDevice(swapchain->device->vulkanDevice);
     destroySwapchainResources(swapchain);
     buildSwapchainResources(swapchain);
 }
@@ -4445,10 +4609,6 @@ GpuSwapchain gpuCreateSwapchain(GpuDevice device, GpuSurface surface, uint32_t i
     swapchain->presentQueue = vulkanDevice->device.get_queue(vkb::QueueType::present).value();
     swapchain->device = device;
 
-    VkFenceCreateInfo fenceInfo = {};
-    fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    vulkanDevice->dispatchTable.createFence(&fenceInfo, nullptr, &swapchain->acquireFence);
-
     buildSwapchainResources(swapchain);
     return swapchain;
 }
@@ -4457,12 +4617,11 @@ void gpuDestroySwapchain(GpuSwapchain swapchain)
 {
     VulkanDevice* vulkanDevice = swapchain->device->vulkanDevice;
     // Drain all queues (including the present queue) before freeing the
-    // swapchain's images, present semaphores and command buffers, which may
-    // still be referenced by in-flight presentation work.
-    vulkanDevice->dispatchTable.deviceWaitIdle();
+    // swapchain's images and present semaphores, which may still be referenced
+    // by in-flight presentation work.
+    waitForDevice(vulkanDevice);
     destroySwapchainResources(swapchain);
     vulkanDevice->dispatchTable.destroySwapchainKHR(swapchain->swapchain, nullptr);
-    vulkanDevice->dispatchTable.destroyFence(swapchain->acquireFence, nullptr);
     delete swapchain;
 }
 
@@ -4476,6 +4635,25 @@ GpuTexture gpuSwapchainImage(GpuSwapchain swapchain)
     NGAPI_PROFILE("gpu.swapchain_image");
     VulkanDevice* vulkanDevice = swapchain->device->vulkanDevice;
 
+    // Signaled when the image can be drawn to, which may be after this returns.
+    // The next submission waits for it, on the GPU.
+    VkSemaphore acquired = VK_NULL_HANDLE;
+    {
+        std::lock_guard lock(vulkanDevice->submitMutex);
+        releaseFinished(vulkanDevice);
+        if (!vulkanDevice->acquireFreeList.empty())
+        {
+            acquired = vulkanDevice->acquireFreeList.back();
+            vulkanDevice->acquireFreeList.pop_back();
+        }
+    }
+    if (acquired == VK_NULL_HANDLE)
+    {
+        VkSemaphoreCreateInfo semaphoreInfo = {};
+        semaphoreInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+        vulkanDevice->dispatchTable.createSemaphore(&semaphoreInfo, nullptr, &acquired);
+    }
+
     // The acquire result must be checked before imageIndex is used: once the
     // window system has retired the chain, acquire fails with OUT_OF_DATE and
     // leaves imageIndex undefined, so indexing images[] with it reads garbage
@@ -4484,18 +4662,16 @@ GpuTexture gpuSwapchainImage(GpuSwapchain swapchain)
     // image; the recreate then happens after the present.
     for (int attempt = 0; attempt < 4; attempt++)
     {
-        vulkanDevice->dispatchTable.resetFences(1, &swapchain->acquireFence);
-
         VkResult result = vulkanDevice->dispatchTable.acquireNextImageKHR(
             swapchain->swapchain,
             UINT64_MAX,
+            acquired,
             VK_NULL_HANDLE,
-            swapchain->acquireFence,
             &swapchain->imageIndex);
 
         if (result == VK_ERROR_OUT_OF_DATE_KHR)
         {
-            recreateSwapchain(swapchain);
+            recreateSwapchain(swapchain); // the semaphore was left alone
             continue;
         }
         if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR)
@@ -4504,8 +4680,8 @@ GpuTexture gpuSwapchainImage(GpuSwapchain swapchain)
             abort();
         }
 
-        vulkanDevice->dispatchTable.waitForFences(1, &swapchain->acquireFence, VK_TRUE, UINT64_MAX);
-
+        std::lock_guard lock(vulkanDevice->submitMutex);
+        vulkanDevice->acquires.push_back(acquired);
         return swapchain->images[swapchain->imageIndex];
     }
 
@@ -4518,64 +4694,17 @@ void gpuPresent(GpuSwapchain swapchain, GpuSemaphore sema, uint64_t value)
     NGAPI_PROFILE("gpu.present");
     VulkanDevice* vulkanDevice = swapchain->device->vulkanDevice;
 
-    // The transition below submits on the graphics queue and presents on the
-    // present queue; both are externally synchronized, and the transition
-    // command buffer comes from the device-level pool — one lock covers all.
-    std::lock_guard lock(vulkanDevice->submitMutex);
-
-    // The presentation engine requires the image in PRESENT_SRC. Record that
-    // transition into this image's reusable command buffer; the prior present of
-    // this image has completed by the time it is re-acquired, so resetting is safe.
-    VkCommandBuffer transitionCmd = swapchain->presentCommandBuffers[swapchain->imageIndex];
-    vulkanDevice->dispatchTable.resetCommandBuffer(transitionCmd, 0);
-
-    VkCommandBufferBeginInfo beginInfo = {};
-    beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vulkanDevice->dispatchTable.beginCommandBuffer(transitionCmd, &beginInfo);
-
-    transitionImageLayout(vulkanDevice, transitionCmd, swapchain->images[swapchain->imageIndex], VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
-
-    vulkanDevice->dispatchTable.endCommandBuffer(transitionCmd);
-
-    VkSemaphoreSubmitInfo waitInfo = {};
-    waitInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-    waitInfo.semaphore = sema->semaphore;
-    waitInfo.value = value;
-    waitInfo.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-
-    VkSemaphoreSubmitInfo signalInfo = {};
-    signalInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-    signalInfo.semaphore = swapchain->presentSemaphores[swapchain->imageIndex];
-    signalInfo.value = 0;
-    signalInfo.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-
-    VkCommandBufferSubmitInfo commandBufferInfo = {};
-    commandBufferInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
-    commandBufferInfo.commandBuffer = transitionCmd;
-
-    VkSubmitInfo2 submitInfo = {};
-    submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
-    submitInfo.waitSemaphoreInfoCount = 1;
-    submitInfo.pWaitSemaphoreInfos = &waitInfo;
-    submitInfo.signalSemaphoreInfoCount = 1;
-    submitInfo.pSignalSemaphoreInfos = &signalInfo;
-    submitInfo.commandBufferInfoCount = 1;
-    submitInfo.pCommandBufferInfos = &commandBufferInfo;
-
-    // Submit on the graphics queue, NOT the present queue: the transition command
-    // buffer is allocated from the graphics-family command pool, and a command
-    // buffer may only be submitted to a queue of its pool's family. On hardware
-    // where present and graphics are separate families this would otherwise be a
-    // spec violation. The binary semaphore signalled here is waited on by the
-    // present below — signalling on one queue and waiting on another is valid.
-    // Waits on the timeline value (the rendering work), transitions to PRESENT_SRC.
-    VkQueue graphicsQueue = vulkanDevice->device.get_queue(vkb::QueueType::graphics).value();
-    vulkanDevice->dispatchTable.queueSubmit2(
-        graphicsQueue,
-        1,
-        &submitInfo,
-        VK_NULL_HANDLE);
+    // The presentation engine requires the image in PRESENT_SRC. The transition
+    // waits on the timeline value (the rendering work). It goes to the graphics
+    // queue, NOT the present queue: the command buffer is of the graphics
+    // family, and may only be submitted there. On hardware where present and
+    // graphics are separate families this would otherwise be a spec violation.
+    // The binary semaphore it signals is waited on by the present below —
+    // signalling on one queue and waiting on another is valid.
+    const VulkanDevice::RecycledCommandPool transition = beginCommandPool(vulkanDevice);
+    transitionImageLayout(vulkanDevice, transition.commandBuffer, swapchain->images[swapchain->imageIndex], VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    vulkanDevice->dispatchTable.endCommandBuffer(transition.commandBuffer);
+    const VkSemaphore presentSemaphore = swapchain->presentSemaphores[swapchain->imageIndex];
 
     VkPresentInfoKHR presentInfo = {};
     presentInfo.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
@@ -4583,11 +4712,18 @@ void gpuPresent(GpuSwapchain swapchain, GpuSemaphore sema, uint64_t value)
     presentInfo.pSwapchains = &swapchain->swapchain;
     presentInfo.pImageIndices = &swapchain->imageIndex;
     presentInfo.waitSemaphoreCount = 1;
-    presentInfo.pWaitSemaphores = &swapchain->presentSemaphores[swapchain->imageIndex];
+    presentInfo.pWaitSemaphores = &presentSemaphore;
 
-    VkResult result = vulkanDevice->dispatchTable.queuePresentKHR(
-        swapchain->presentQueue,
-        &presentInfo);
+    VkResult result = VK_SUCCESS;
+    {
+        // Both queues are externally synchronized; one lock covers them.
+        std::lock_guard lock(vulkanDevice->submitMutex);
+        result = submitToQueue(vulkanDevice, { transition.commandBuffer }, { semaphoreSubmitInfo(sema->semaphore, value) }, { semaphoreSubmitInfo(presentSemaphore) }, transition);
+        if (result == VK_SUCCESS)
+        {
+            result = vulkanDevice->dispatchTable.queuePresentKHR(swapchain->presentQueue, &presentInfo);
+        }
+    }
 
     // OUT_OF_DATE rejects the present (its semaphore wait still executes, so
     // nothing is left pending); SUBOPTIMAL presents but signals the chain no
@@ -4601,7 +4737,7 @@ void gpuPresent(GpuSwapchain swapchain, GpuSemaphore sema, uint64_t value)
     }
     else if (result != VK_SUCCESS)
     {
-        fprintf(stderr, "NoGraphicsAPI: vkQueuePresentKHR failed (VkResult %d)\n", result);
+        fprintf(stderr, "NoGraphicsAPI: presenting failed (VkResult %d)\n", result);
         abort();
     }
 }

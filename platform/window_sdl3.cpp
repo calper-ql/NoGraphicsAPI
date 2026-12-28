@@ -69,6 +69,11 @@ namespace ngapi
         SDL_Quit();
     }
 
+    void resizeWindow(Window* window, int width, int height)
+    {
+        SDL_SetWindowSize(window->handle, width, height);
+    }
+
     GpuSurface createSurface(Window* window)
     {
         VkSurfaceKHR surface = VK_NULL_HANDLE;

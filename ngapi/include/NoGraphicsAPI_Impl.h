@@ -114,8 +114,8 @@ enum CULL
 enum DEPTH_FLAGS
 {
     DEPTH_UNDEFINED = 0x0,
-    DEPTH_READ = 0x1,
-    DEPTH_WRITE = 0x2
+    DEPTH_READ = 0x1, // draw only where depthTest passes
+    DEPTH_WRITE = 0x2 // alone: draw everywhere
 };
 constexpr DEPTH_FLAGS operator|(DEPTH_FLAGS a, DEPTH_FLAGS b)
 {
@@ -672,7 +672,9 @@ void gpuFreeBlendState(GpuBlendState state);
 GpuQueue gpuCreateQueue(GpuDevice device);
 void gpuDestroyQueue(GpuQueue queue);
 GpuCommandBuffer gpuStartCommandRecording(GpuQueue queue);
-void gpuSubmit(GpuQueue queue, Span<GpuCommandBuffer> commandBuffers, GpuSemaphore semaphore, uint64_t value);
+// RESULT_FAILURE if the driver is out of memory or the device is lost, and on stderr which. The command
+// buffers are gone all the same, and the semaphore won't get to `value`.
+RESULT gpuSubmit(GpuQueue queue, Span<GpuCommandBuffer> commandBuffers, GpuSemaphore semaphore, uint64_t value);
 
 // Semaphores
 GpuSemaphore gpuCreateSemaphore(GpuDevice device, uint64_t initValue);
@@ -738,6 +740,8 @@ GpuSwapchain gpuCreateSwapchain(GpuDevice device, GpuSurface surface, uint32_t i
 void gpuDestroySwapchain(GpuSwapchain swapchain);
 
 GpuTextureDesc gpuSwapchainDesc(GpuSwapchain swapchain);
+// The next image to draw to, until gpuPresent. It may still be on screen: the next gpuSubmit, from
+// whichever thread, makes the GPU wait until it isn't.
 GpuTexture gpuSwapchainImage(GpuSwapchain swapchain);
 
 void gpuPresent(GpuSwapchain swapchain, GpuSemaphore sema, uint64_t value);

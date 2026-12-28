@@ -5,13 +5,13 @@ findings below it are now **implemented** on this branch. Status of each:
 
 | Finding | Fix |
 | --- | --- |
-| §1 single `VkCommandPool` | Each `GpuCommandBuffer` owns a transient pool, created in `gpuStartCommandRecording` and destroyed when its submission retires. Recording takes no locks. The device-level pool remains for swapchain present transitions only. |
+| §1 single `VkCommandPool` | Each `GpuCommandBuffer` owns a transient pool, created in `gpuStartCommandRecording` and destroyed when its submission retires. Recording takes no locks. What the library records itself, to set up new textures and to present, comes from the same recycled pools. |
 | §2 `allocations` vector | `std::shared_mutex`: shared lock for `findAllocation`, exclusive for create/free. |
 | §3 `currentPipeline` map | Moved into `GpuCommandBuffer_T`. |
-| §4 queue submission/retirement | `submitMutex` serializes `vkQueueSubmit`, the present transition + present, and the retirement map (now pools, not buffers). `gpuWaitSemaphore` collects retired pools under the lock and destroys them outside it. |
+| §4 queue submission/retirement | `submitMutex` serializes `vkQueueSubmit2`, the present transition + present, waiting for the device to be idle, and the retirement map (now pools, not buffers). New textures are listed under a mutex of their own, and the next submission from any thread sets them up. `gpuWaitSemaphore` collects retired pools under the lock and destroys them outside it. |
 | §5 lazy init | Everything is created eagerly in `gpuCreateDevice` (`initDeviceResources`); the descriptor-view counters are atomics. |
 | §6 static-sampler dedup | `samplerMutex` around slot lookup/creation. |
-| §7 `acquireFence` | Moved into the swapchain. Instance/device lifecycle and per-swapchain use are documented as externally synchronized. |
+| §7 `acquireFence` | Gone: acquiring an image signals a semaphore, which the next submission from any thread waits for. Instance/device lifecycle and per-swapchain use are documented as externally synchronized. |
 
 The contract (also in `NoGraphicsAPI_Impl.h`): creation/destruction and queue
 operations are thread-safe; recording is parallel across command buffers; a

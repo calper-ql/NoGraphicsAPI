@@ -72,6 +72,11 @@ namespace ngapi
         glfwTerminate();
     }
 
+    void resizeWindow(Window* window, int width, int height)
+    {
+        glfwSetWindowSize(window->handle, width, height);
+    }
+
     GpuSurface createSurface(Window* window)
     {
         VkSurfaceKHR surface = VK_NULL_HANDLE;

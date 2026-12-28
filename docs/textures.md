@@ -70,8 +70,8 @@ gpuDestroyTexture(fog);
 gpuFree(device, fogMemory);
 ```
 
-Creating a texture waits for the GPU to be idle, so create them while loading,
-not in the middle of a frame.
+Creating a texture doesn't wait for the GPU: the next `gpuSubmit` sets it up. A
+texture can be destroyed as soon as the work that uses it is done.
 
 ## Copying to and from memory
 

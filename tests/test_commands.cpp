@@ -286,6 +286,20 @@ namespace
                        clear == 0.0f ? "clearDepth 0: a reversed depth test passes" : "clearDepth 1: a reversed depth test fails");
         }
 
+        // Written without being tested against, whatever the test says.
+        auto writeOnly = gpuCreateDepthStencilState({ .depthMode = DEPTH_WRITE, .depthTest = OP_NEVER });
+        ctx.pass({ .color = { { color } }, .depth = { .texture = depth, .clearDepth = 0.0f } }, [&](GpuCommandBuffer cb)
+                 {
+                     gpuSetPipeline(cb, pipeline);
+                     gpuSetDepthStencilState(cb, writeOnly);
+                     ctx.draw(cb, farAll, ctx.color(RED));
+                     gpuSetDepthStencilState(cb, nearest);
+                     ctx.draw(cb, nearLeft, ctx.color(GREEN)); });
+        image = ctx.read(color);
+        checkValid(filled(image, 0, 0, SIZE / 2, SIZE, GREEN) && filled(image, SIZE / 2, 0, SIZE, SIZE, RED),
+                   "DEPTH_WRITE alone writes the depth of everything drawn");
+        gpuFreeDepthStencilState(writeOnly);
+
         // As a shadow map: a pass with no colour target at all, its depth then
         // tested against by another.
         ctx.run([&](GpuCommandBuffer cb)
