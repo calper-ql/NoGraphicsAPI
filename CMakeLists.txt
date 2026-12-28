@@ -127,7 +127,8 @@ set(COMMON_SHADER_DEPS
     "${NGAPI_INCLUDE_DIR}/NoGraphicsAPI.h"
     "${NGAPI_INCLUDE_DIR}/NoGraphicsAPI_Impl.h"
     "${NGAPI_INCLUDE_DIR}/Config.h"
-    "${NGAPI_INCLUDE_DIR}/Sampler.h")
+    "${NGAPI_INCLUDE_DIR}/Sampler.h"
+    "${NGAPI_INCLUDE_DIR}/Texture.h")
 
 set(NGAPI_SHADER_OUTPUTS "")
 compile_shader(SOURCE samples/compute/Compute.slang     STAGE compute  OUTPUT compute/Compute.spv
@@ -179,6 +180,9 @@ compile_shader(SOURCE samples/learning/Tensor.slang STAGE compute OUTPUT learnin
 if(NGAPI_BUILD_TESTS)
     compile_shader(SOURCE tests/shaders/HeapProbe.slang STAGE compute OUTPUT tests/HeapProbe.spv
         EXTRA_DEPENDS ${COMMON_SHADER_DEPS} "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/HeapProbe.h")
+    compile_shader(SOURCE tests/shaders/Textures.slang STAGE compute OUTPUT tests/Textures.spv
+        ENTRY loadTexels storeTexels sampleTexture compareDepth integers mixedTextures
+        EXTRA_DEPENDS ${COMMON_SHADER_DEPS} "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/Textures.h")
     set(COMMANDS_SHADER_DEPS ${COMMON_SHADER_DEPS}
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/Commands.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/RectCorner.slang")

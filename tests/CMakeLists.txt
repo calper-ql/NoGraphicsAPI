@@ -31,6 +31,7 @@ endfunction()
 add_render_test(test_compute    test_compute.cpp    samples/compute)
 add_render_test(test_graphics   test_graphics.cpp   samples/graphics)
 add_render_test(test_heaps      test_heaps.cpp      samples/common) # no golden; texture-heap checks
+add_render_test(test_textures   test_textures.cpp   samples/common) # no golden; every type and format
 add_render_test(test_commands   test_commands.cpp   samples/common) # no golden; draws, passes, builds
 add_render_test(test_raytracing test_raytracing.cpp samples/raytracing)
 add_render_test(test_msdf       test_msdf.cpp       samples/common)

@@ -85,13 +85,54 @@
 // Implementation detail: the hardware sampler heap (descriptor set 2) that
 // sampler slots index into, aliased once per sampling flavor. The
 // implementation owns its contents — user code never references these.
+#pragma warning(push)
+#pragma warning(disable : 39001) // they overlap on purpose
 [[vk::binding(0, 2)]]
 SamplerState ngapiSamplerHeap[];
 [[vk::binding(0, 2)]]
 SamplerComparisonState ngapiSamplerCmpHeap[];
+#pragma warning(pop)
 
 #define NGAPI_SAMPLER_BITS(minF, magF, mipF, aU, aV, aW, maxAniso, border, compare) \
     ((minF) | ((magF) << 1) | ((mipF) << 2) | ((aU) << 3) | ((aV) << 6) | ((aW) << 9) | ((maxAniso) << 12) | ((border) << 17) | ((compare) << 19))
+
+// A texture's Sample* methods, for the texture itself and for its index in the
+// heap (Texture.h): sampler.Sample(data->albedo, uv). `coord` is a position in
+// [0, 1] per axis (a direction for cubes), followed by the layer in an array.
+#define NGAPI_SAMPLE(TextureType, IndexType, coord)                        \
+    float4 Sample(TextureType<float4> tex, coord uv)                       \
+    {                                                                      \
+        return tex.Sample(ngapiSamplerHeap[slot], uv);                     \
+    }                                                                      \
+    float4 Sample(IndexType tex, coord uv)                                 \
+    {                                                                      \
+        return tex.get().Sample(ngapiSamplerHeap[slot], uv);               \
+    }                                                                      \
+    float4 SampleLevel(TextureType<float4> tex, coord uv, float lod = 0.0) \
+    {                                                                      \
+        return tex.SampleLevel(ngapiSamplerHeap[slot], uv, lod);           \
+    }                                                                      \
+    float4 SampleLevel(IndexType tex, coord uv, float lod = 0.0)           \
+    {                                                                      \
+        return tex.get().SampleLevel(ngapiSamplerHeap[slot], uv, lod);     \
+    }
+#define NGAPI_SAMPLE_CMP(TextureType, IndexType, coord)                                   \
+    float SampleCmp(TextureType<float4> tex, coord uv, float compareValue)                \
+    {                                                                                     \
+        return tex.SampleCmp(ngapiSamplerCmpHeap[slot], uv, compareValue);                \
+    }                                                                                     \
+    float SampleCmp(IndexType tex, coord uv, float compareValue)                          \
+    {                                                                                     \
+        return tex.get().SampleCmp(ngapiSamplerCmpHeap[slot], uv, compareValue);          \
+    }                                                                                     \
+    float SampleCmpLevelZero(TextureType<float4> tex, coord uv, float compareValue)       \
+    {                                                                                     \
+        return tex.SampleCmpLevelZero(ngapiSamplerCmpHeap[slot], uv, compareValue);       \
+    }                                                                                     \
+    float SampleCmpLevelZero(IndexType tex, coord uv, float compareValue)                 \
+    {                                                                                     \
+        return tex.get().SampleCmpLevelZero(ngapiSamplerCmpHeap[slot], uv, compareValue); \
+    }
 
 // A hardware sampler reached through a heap slot the host picked at pipeline
 // creation. Sample()/SampleCmp() use implicit derivatives (pixel shaders
@@ -101,25 +142,18 @@ struct HwSampler
 {
     uint slot;
 
-    float4 Sample(Texture2D<float4> tex, float2 uv)
-    {
-        return tex.Sample(ngapiSamplerHeap[slot], uv);
-    }
+    NGAPI_SAMPLE(Texture1D, Tex1D, float)
+    NGAPI_SAMPLE(Texture2D, Tex2D, float2)
+    NGAPI_SAMPLE(Texture3D, Tex3D, float3)
+    NGAPI_SAMPLE(TextureCube, TexCube, float3)
+    NGAPI_SAMPLE(Texture1DArray, Tex1DArray, float2)
+    NGAPI_SAMPLE(Texture2DArray, Tex2DArray, float3)
+    NGAPI_SAMPLE(TextureCubeArray, TexCubeArray, float4)
 
-    float4 SampleLevel(Texture2D<float4> tex, float2 uv, float lod = 0.0)
-    {
-        return tex.SampleLevel(ngapiSamplerHeap[slot], uv, lod);
-    }
-
-    float SampleCmp(Texture2D<float4> tex, float2 uv, float compareValue)
-    {
-        return tex.SampleCmp(ngapiSamplerCmpHeap[slot], uv, compareValue);
-    }
-
-    float SampleCmpLevelZero(Texture2D<float4> tex, float2 uv, float compareValue)
-    {
-        return tex.SampleCmpLevelZero(ngapiSamplerCmpHeap[slot], uv, compareValue);
-    }
+    NGAPI_SAMPLE_CMP(Texture2D, Tex2D, float2)
+    NGAPI_SAMPLE_CMP(TextureCube, TexCube, float3)
+    NGAPI_SAMPLE_CMP(Texture2DArray, Tex2DArray, float3)
+    NGAPI_SAMPLE_CMP(TextureCubeArray, TexCubeArray, float4)
 };
 
 // Named sampler at global scope with the full state. The accessor is a

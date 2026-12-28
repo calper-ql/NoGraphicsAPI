@@ -43,7 +43,7 @@ int main()
         .type = TEXTURE_2D,
         .dimensions = { static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1 },
         .format = FORMAT_RGBA8_UNORM,
-        .usage = static_cast<USAGE_FLAGS>(USAGE_SAMPLED | USAGE_TRANSFER_DST)
+        .usage = USAGE_SAMPLED | USAGE_TRANSFER_DST
     };
 
     GpuTextureSizeAlign textureSizeAlign = gpuTextureSizeAlign(device, textureDesc);
@@ -54,14 +54,11 @@ int main()
         .type = TEXTURE_2D,
         .dimensions = { static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1 },
         .format = FORMAT_RGBA8_UNORM,
-        .usage = static_cast<USAGE_FLAGS>(USAGE_STORAGE | USAGE_TRANSFER_SRC)
+        .usage = USAGE_STORAGE | USAGE_TRANSFER_SRC
     };
 
     void* outputPtr = gpuMalloc(device, textureSizeAlign.size, MEMORY_GPU);
     auto outputTexture = gpuCreateTexture(device, outputTextureDes, outputPtr);
-
-    textureHeap.cpu[0] = gpuTextureViewDescriptor(texture, GpuViewDesc{ .format = FORMAT_RGBA8_UNORM });
-    textureHeap.cpu[1] = gpuRWTextureViewDescriptor(outputTexture, GpuViewDesc{ .format = FORMAT_RGBA8_UNORM });
 
     auto commandBuffer = gpuStartCommandRecording(queue);
     gpuCopyToTexture(commandBuffer, upload.gpu, texture);
@@ -71,8 +68,11 @@ int main()
     auto data = allocator.allocate<ComputeData>(1);
 
     data.cpu->imageSize = { static_cast<uint32_t>(width), static_cast<uint32_t>(height) };
-    data.cpu->srcTexture = 0;
-    data.cpu->dstTexture = 1;
+
+    // Each puts a texture's descriptor in the heap and returns its index there,
+    // typed for the shader.
+    data.cpu->srcTexture = gpuSetHeapTexture<Tex2D>(textureHeap.cpu, 0, texture);
+    data.cpu->dstTexture = gpuSetHeapTexture<RWTex2D>(textureHeap.cpu, 1, outputTexture);
 
     // Attach a regular buffer: allocate an array of Tint structs, fill it on the
     // CPU, and hand its GPU pointer to the shader through the data struct. Nothing

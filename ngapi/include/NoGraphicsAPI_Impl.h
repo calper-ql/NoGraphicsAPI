@@ -166,7 +166,9 @@ enum TEXTURE
     TEXTURE_3D,
     TEXTURE_CUBE,
     TEXTURE_2D_ARRAY,
-    TEXTURE_CUBE_ARRAY
+    TEXTURE_CUBE_ARRAY,
+    TEXTURE_1D_ARRAY,
+    TEXTURE_NONE // in a GpuViewDesc: the texture's own type
 };
 enum FORMAT
 {
@@ -184,7 +186,40 @@ enum FORMAT
     // SVG icons). Appended so existing ordinals stay stable.
     FORMAT_R8_UNORM,
     // What swapchains usually are (see gpuSwapchainDesc).
-    FORMAT_BGRA8_UNORM /*, ...*/
+    FORMAT_BGRA8_UNORM,
+    FORMAT_RG8_UNORM,
+    FORMAT_RGBA8_SRGB,
+    // Integers: shaders read and write them through Tex2DUint, Tex2DInt, ... (Texture.h).
+    FORMAT_R8_UINT,
+    FORMAT_RGBA8_UINT,
+    FORMAT_R16_UNORM,
+    FORMAT_R16_FLOAT,
+    FORMAT_RG16_FLOAT,
+    FORMAT_R16_UINT,
+    FORMAT_RG16_UINT,
+    FORMAT_RGBA16_UINT,
+    FORMAT_R32_FLOAT,
+    FORMAT_R32_UINT,
+    FORMAT_R32_SINT,
+    FORMAT_RG32_UINT,
+    FORMAT_RGBA32_UINT,
+    FORMAT_D16_UNORM,
+    // Block-compressed, 4 x 4 texels a block: sampled and copied to and from, never drawn to,
+    // blitted to or written by shaders.
+    FORMAT_BC1_UNORM, // RGB and one bit of alpha
+    FORMAT_BC1_SRGB,
+    FORMAT_BC3_UNORM, // RGBA
+    FORMAT_BC3_SRGB,
+    FORMAT_BC4_UNORM,   // R
+    FORMAT_BC5_UNORM,   // RG: normal maps
+    FORMAT_BC6H_UFLOAT, // HDR RGB
+    FORMAT_BC7_UNORM,   // RGBA, better than BC3
+    FORMAT_BC7_SRGB     /*, ...*/
+};
+enum FILTER
+{
+    FILTER_NEAREST,
+    FILTER_LINEAR
 };
 enum USAGE_FLAGS
 {
@@ -195,6 +230,10 @@ enum USAGE_FLAGS
     USAGE_TRANSFER_DST = 1 << 4,
     USAGE_TRANSFER_SRC = 1 << 5 /*, ...*/
 };
+constexpr USAGE_FLAGS operator|(USAGE_FLAGS a, USAGE_FLAGS b)
+{
+    return static_cast<USAGE_FLAGS>(static_cast<int>(a) | static_cast<int>(b));
+}
 enum STAGE
 {
     STAGE_TRANSFER,
@@ -316,21 +355,41 @@ struct GpuRasterDesc
 struct GpuTextureDesc
 {
     TEXTURE type = TEXTURE_2D;
-    uint3 dimensions;
-    uint32_t mipCount = 1;
-    uint32_t layerCount = 1;
+    uint3 dimensions;        // 1D: { w }   3D: { w, h, d }   the others: { w, h }
+    uint32_t mipCount = 1;   // ALL_MIPS: down to 1 x 1 x 1
+    uint32_t layerCount = 1; // an array's length, 6 for each cube of a TEXTURE_CUBE_ARRAY; the others: leave it
     uint32_t sampleCount = 1;
     FORMAT format = FORMAT_NONE;
     USAGE_FLAGS usage = USAGE_SAMPLED;
 };
 
+// What of a texture a shader sees. The default is all of it, as it is.
 struct GpuViewDesc
 {
-    FORMAT format = FORMAT_NONE;
+    FORMAT format = FORMAT_NONE; // FORMAT_NONE: the texture's own. Or its _SRGB or _UNORM twin.
     uint8_t baseMip = 0;
     uint8_t mipCount = ALL_MIPS;
     uint16_t baseLayer = 0;
+    uint16_t layerCount = ALL_LAYERS; // ALL_LAYERS: the rest; or as many as `type` has, 1 or a cube's 6
+    TEXTURE type = TEXTURE_NONE;      // TEXTURE_NONE: the texture's own. Or, say, TEXTURE_2D for a cube's face.
+};
+
+// Part of one mip of a texture. The default is all of mip 0, in every layer.
+struct GpuTextureRegion
+{
+    uint8_t mip = 0;
+    uint16_t baseLayer = 0;
     uint16_t layerCount = ALL_LAYERS;
+    uint3 offset = { 0, 0, 0 }; // in texels
+    uint3 size = { 0, 0, 0 };   // in texels; 0 along an axis: the rest of the mip
+};
+
+// How a texture's texels lie in memory: row after row, then depth slice after slice, then layer after
+// layer. The default is tightly packed.
+struct GpuTextureLayout
+{
+    uint32_t rowPitch = 0;   // bytes from a row to the next (a row of blocks, if compressed); 0: packed
+    uint32_t slicePitch = 0; // bytes from a slice or layer to the next, a multiple of the rows'; 0: packed
 };
 
 struct GpuRenderPassDesc
@@ -362,6 +421,13 @@ struct GpuDeviceDesc
     uint64_t dedicatedMemory;
     bool discrete;
     bool cooperativeMatrix; // optional: shaders using cooperative matrices (CoopMat) need it
+};
+
+struct GpuDeviceOptions
+{
+    // How many entries of a texture heap shaders can reach. Where descriptors aren't 32 bytes it is also
+    // how many different views can exist at once, and costs memory. Capped at what the device can do.
+    uint32_t textureHeapSize = 65536;
 };
 
 struct GpuTextureSizeAlign
@@ -462,7 +528,7 @@ uint32_t gpuDeviceCount();
 GpuDeviceDesc gpuDeviceDesc(uint32_t index);
 
 // Device
-GpuDevice gpuCreateDevice(uint32_t deviceIndex);
+GpuDevice gpuCreateDevice(uint32_t deviceIndex, GpuDeviceOptions options = {});
 void gpuDestroyDevice(GpuDevice device);
 
 // Memory
@@ -492,11 +558,24 @@ void gpuReserveMemory(GpuDevice device, MEMORY memory, uint64_t bytes);
 GpuMemoryStats gpuMemoryStats(GpuDevice device, MEMORY memory);
 
 // Textures
+//
+// 1D, 2D, 3D, cubes and arrays all go through the same calls. gpuCreateTexture returns nullptr if the
+// device can't create the texture; gpuTextureSupported tells beforehand.
+bool gpuTextureSupported(GpuDevice device, GpuTextureDesc desc);
 GpuTextureSizeAlign gpuTextureSizeAlign(GpuDevice device, GpuTextureDesc desc);
 GpuTexture gpuCreateTexture(GpuDevice device, GpuTextureDesc desc, void* ptrGpu);
 void gpuDestroyTexture(GpuTexture texture);
+
+// What a heap entry holds. gpuSetHeapTexture (Texture.h) writes one, and returns its index typed.
+// The RW one is of a single mip, baseMip. Cubes are written as 2D arrays, a layer for each face.
 GpuTextureDescriptor gpuTextureViewDescriptor(GpuTexture texture, GpuViewDesc desc);
 GpuTextureDescriptor gpuRWTextureViewDescriptor(GpuTexture texture, GpuViewDesc desc);
+
+// A mip's size: half the one before along every axis, depth too, but never below 1.
+uint3 gpuMipDimensions(uint3 dimensions, uint32_t mip);
+uint32_t gpuMipCount(uint3 dimensions);
+// How many bytes a region takes in memory, tightly packed.
+size_t gpuTextureDataSize(GpuTextureDesc desc, GpuTextureRegion region = {});
 
 // Pipelines
 GpuPipeline gpuCreateComputePipeline(GpuDevice device, ByteSpan computeIR, const char* entry = "main", uint32_t requiredSubgroupSize = 0);
@@ -539,9 +618,11 @@ void gpuDestroySemaphore(GpuSemaphore sema);
 
 // Commands
 void gpuMemCpy(GpuCommandBuffer cb, void* destGpu, void* srcGpu, uint64_t size);
-void gpuCopyToTexture(GpuCommandBuffer cb, void* srcGpu, GpuTexture texture);
-void gpuCopyFromTexture(GpuCommandBuffer cb, void* destGpu, GpuTexture texture);
-void gpuBlitTexture(GpuCommandBuffer cb, GpuTexture destTexture, GpuTexture srcTexture);
+void gpuCopyToTexture(GpuCommandBuffer cb, void* srcGpu, GpuTexture texture, GpuTextureRegion region = {}, GpuTextureLayout layout = {});
+void gpuCopyFromTexture(GpuCommandBuffer cb, void* destGpu, GpuTexture texture, GpuTextureRegion region = {}, GpuTextureLayout layout = {});
+// Scales srcRegion to destRegion, in depth too for 3D. FILTER_LINEAR is nearest for formats that can't
+// be filtered: integers and depth.
+void gpuBlitTexture(GpuCommandBuffer cb, GpuTexture destTexture, GpuTexture srcTexture, GpuTextureRegion destRegion = {}, GpuTextureRegion srcRegion = {}, FILTER filter = FILTER_NEAREST);
 
 void gpuSetActiveTextureHeapPtr(GpuCommandBuffer cb, void* ptrGpu);
 

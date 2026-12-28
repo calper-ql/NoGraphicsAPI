@@ -13,7 +13,9 @@
 #include <vector>
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
@@ -52,19 +54,41 @@ struct GpuPipeline_T
     VkPipelineBindPoint bindPoint;
     GpuDevice device;
 };
+// What a view of a texture shows: a GpuViewDesc with its defaults filled in.
+struct TextureViewKey
+{
+    TEXTURE type = TEXTURE_NONE;
+    FORMAT format = FORMAT_NONE;
+    uint32_t baseMip = 0;
+    uint32_t mipCount = 0;
+    uint32_t baseLayer = 0;
+    uint32_t layerCount = 0;
+    bool writable = false;
+    bool operator==(const TextureViewKey&) const = default;
+};
+struct TextureView
+{
+    TextureViewKey key;
+    VkImageView view = VK_NULL_HANDLE;
+    // Descriptor-patching devices only: the view's slot in the device-global
+    // sampled or (writable) storage descriptor array.
+    uint32_t patchSlot = UINT32_MAX;
+};
 struct GpuTexture_T
 {
     GpuTextureDesc desc = {};
     VkImage image = VK_NULL_HANDLE;
-    VkImageView view = VK_NULL_HANDLE;
+    // For render passes: mip 0 of the first layer. Null without the usage.
+    VkImageView attachmentView = VK_NULL_HANDLE;
     GpuDevice device;
     // Tracks the image's current Vulkan layout so transitions can be issued
     // automatically. Images rest in VK_IMAGE_LAYOUT_GENERAL; only swapchain
     // images move to PRESENT_SRC for presentation.
     VkImageLayout currentLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    // Descriptor-patching devices only: this texture's slot in the
-    // device-global sampled [0] / storage [1] descriptor arrays, or UINT32_MAX.
-    uint32_t patchSlots[2] = { UINT32_MAX, UINT32_MAX };
+    // The views shaders were given descriptors of. They live as long as the
+    // texture, as a heap may refer to them; asking again finds the same one.
+    std::mutex viewsMutex;
+    std::vector<TextureView> views;
 };
 struct VulkanDevice;
 struct GpuDevice_T
@@ -183,66 +207,107 @@ VkPipelineStageFlags gpuStageToVkStage(STAGE stage)
     }
 }
 
+// Something the caller got wrong, or the device can't do.
+static void report(const char* format, ...)
+{
+    std::fputs("NoGraphicsAPI: ", stderr);
+    va_list args;
+    va_start(args, format);
+    std::vfprintf(stderr, format, args);
+    va_end(args);
+    std::fputc('\n', stderr);
+}
+
+struct FormatInfo
+{
+    FORMAT format;
+    const char* name;
+    VkFormat vkFormat;
+    uint32_t blockBytes;       // a texel's bytes or, compressed, a block's
+    uint32_t blockSize = 1;    // a block's width and height in texels
+    FORMAT twin = FORMAT_NONE; // the same, but for being UNORM or sRGB
+};
+
+// By FORMAT.
+static constexpr FormatInfo formatInfos[] = {
+    { FORMAT_NONE, "NONE", VK_FORMAT_UNDEFINED, 0 },
+    { FORMAT_RGBA8_UNORM, "RGBA8_UNORM", VK_FORMAT_R8G8B8A8_UNORM, 4, 1, FORMAT_RGBA8_SRGB },
+    { FORMAT_BGRA8_SRGB, "BGRA8_SRGB", VK_FORMAT_B8G8R8A8_SRGB, 4, 1, FORMAT_BGRA8_UNORM },
+    { FORMAT_D32_FLOAT, "D32_FLOAT", VK_FORMAT_D32_SFLOAT, 4 },
+    { FORMAT_RG11B10_FLOAT, "RG11B10_FLOAT", VK_FORMAT_B10G11R11_UFLOAT_PACK32, 4 },
+    { FORMAT_RGB10_A2_UNORM, "RGB10_A2_UNORM", VK_FORMAT_A2B10G10R10_UNORM_PACK32, 4 },
+    { FORMAT_RGB32_FLOAT, "RGB32_FLOAT", VK_FORMAT_R32G32B32_SFLOAT, 12 },
+    { FORMAT_RG32_FLOAT, "RG32_FLOAT", VK_FORMAT_R32G32_SFLOAT, 8 },
+    { FORMAT_RGBA32_FLOAT, "RGBA32_FLOAT", VK_FORMAT_R32G32B32A32_SFLOAT, 16 },
+    { FORMAT_RGBA16_FLOAT, "RGBA16_FLOAT", VK_FORMAT_R16G16B16A16_SFLOAT, 8 },
+    { FORMAT_R8_UNORM, "R8_UNORM", VK_FORMAT_R8_UNORM, 1 },
+    { FORMAT_BGRA8_UNORM, "BGRA8_UNORM", VK_FORMAT_B8G8R8A8_UNORM, 4, 1, FORMAT_BGRA8_SRGB },
+    { FORMAT_RG8_UNORM, "RG8_UNORM", VK_FORMAT_R8G8_UNORM, 2 },
+    { FORMAT_RGBA8_SRGB, "RGBA8_SRGB", VK_FORMAT_R8G8B8A8_SRGB, 4, 1, FORMAT_RGBA8_UNORM },
+    { FORMAT_R8_UINT, "R8_UINT", VK_FORMAT_R8_UINT, 1 },
+    { FORMAT_RGBA8_UINT, "RGBA8_UINT", VK_FORMAT_R8G8B8A8_UINT, 4 },
+    { FORMAT_R16_UNORM, "R16_UNORM", VK_FORMAT_R16_UNORM, 2 },
+    { FORMAT_R16_FLOAT, "R16_FLOAT", VK_FORMAT_R16_SFLOAT, 2 },
+    { FORMAT_RG16_FLOAT, "RG16_FLOAT", VK_FORMAT_R16G16_SFLOAT, 4 },
+    { FORMAT_R16_UINT, "R16_UINT", VK_FORMAT_R16_UINT, 2 },
+    { FORMAT_RG16_UINT, "RG16_UINT", VK_FORMAT_R16G16_UINT, 4 },
+    { FORMAT_RGBA16_UINT, "RGBA16_UINT", VK_FORMAT_R16G16B16A16_UINT, 8 },
+    { FORMAT_R32_FLOAT, "R32_FLOAT", VK_FORMAT_R32_SFLOAT, 4 },
+    { FORMAT_R32_UINT, "R32_UINT", VK_FORMAT_R32_UINT, 4 },
+    { FORMAT_R32_SINT, "R32_SINT", VK_FORMAT_R32_SINT, 4 },
+    { FORMAT_RG32_UINT, "RG32_UINT", VK_FORMAT_R32G32_UINT, 8 },
+    { FORMAT_RGBA32_UINT, "RGBA32_UINT", VK_FORMAT_R32G32B32A32_UINT, 16 },
+    { FORMAT_D16_UNORM, "D16_UNORM", VK_FORMAT_D16_UNORM, 2 },
+    { FORMAT_BC1_UNORM, "BC1_UNORM", VK_FORMAT_BC1_RGBA_UNORM_BLOCK, 8, 4, FORMAT_BC1_SRGB },
+    { FORMAT_BC1_SRGB, "BC1_SRGB", VK_FORMAT_BC1_RGBA_SRGB_BLOCK, 8, 4, FORMAT_BC1_UNORM },
+    { FORMAT_BC3_UNORM, "BC3_UNORM", VK_FORMAT_BC3_UNORM_BLOCK, 16, 4, FORMAT_BC3_SRGB },
+    { FORMAT_BC3_SRGB, "BC3_SRGB", VK_FORMAT_BC3_SRGB_BLOCK, 16, 4, FORMAT_BC3_UNORM },
+    { FORMAT_BC4_UNORM, "BC4_UNORM", VK_FORMAT_BC4_UNORM_BLOCK, 8, 4 },
+    { FORMAT_BC5_UNORM, "BC5_UNORM", VK_FORMAT_BC5_UNORM_BLOCK, 16, 4 },
+    { FORMAT_BC6H_UFLOAT, "BC6H_UFLOAT", VK_FORMAT_BC6H_UFLOAT_BLOCK, 16, 4 },
+    { FORMAT_BC7_UNORM, "BC7_UNORM", VK_FORMAT_BC7_UNORM_BLOCK, 16, 4, FORMAT_BC7_SRGB },
+    { FORMAT_BC7_SRGB, "BC7_SRGB", VK_FORMAT_BC7_SRGB_BLOCK, 16, 4, FORMAT_BC7_UNORM },
+};
+static_assert(
+    []
+    {
+        for (size_t i = 0; i < std::size(formatInfos); i++)
+        {
+            const FormatInfo& info = formatInfos[i];
+            if (info.format != static_cast<FORMAT>(i) || (info.twin != FORMAT_NONE && formatInfos[info.twin].twin != info.format))
+            {
+                return false;
+            }
+        }
+        return std::size(formatInfos) == FORMAT_BC7_SRGB + 1;
+    }(),
+    "formatInfos has one row for each FORMAT, in its order, and twins name each other");
+
+static const FormatInfo& formatInfo(FORMAT format)
+{
+    return formatInfos[static_cast<size_t>(format) < std::size(formatInfos) ? format : FORMAT_NONE];
+}
+
+static VkImageAspectFlags formatAspect(FORMAT format)
+{
+    return format == FORMAT_D32_FLOAT || format == FORMAT_D16_UNORM ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+}
+
 FORMAT gpuVkFormatToGpuFormat(VkFormat format)
 {
-    switch (format)
+    for (const FormatInfo& info : formatInfos)
     {
-    case VK_FORMAT_R8G8B8A8_UNORM:
-        return FORMAT_RGBA8_UNORM;
-    case VK_FORMAT_B8G8R8A8_SRGB:
-        return FORMAT_BGRA8_SRGB;
-    case VK_FORMAT_B8G8R8A8_UNORM:
-        return FORMAT_BGRA8_UNORM;
-    case VK_FORMAT_D32_SFLOAT:
-        return FORMAT_D32_FLOAT;
-    case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
-        return FORMAT_RG11B10_FLOAT;
-    case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
-        return FORMAT_RGB10_A2_UNORM;
-    case VK_FORMAT_R32G32_SFLOAT:
-        return FORMAT_RG32_FLOAT;
-    case VK_FORMAT_R32G32B32_SFLOAT:
-        return FORMAT_RGB32_FLOAT;
-    case VK_FORMAT_R32G32B32A32_SFLOAT:
-        return FORMAT_RGBA32_FLOAT;
-    case VK_FORMAT_R16G16B16A16_SFLOAT:
-        return FORMAT_RGBA16_FLOAT;
-    case VK_FORMAT_R8_UNORM:
-        return FORMAT_R8_UNORM;
-    default:
-        return FORMAT_NONE;
+        if (info.vkFormat == format)
+        {
+            return info.format;
+        }
     }
+    return FORMAT_NONE;
 }
 
 VkFormat gpuFormatToVkFormat(FORMAT format)
 {
-    switch (format)
-    {
-    case FORMAT_RGBA8_UNORM:
-        return VK_FORMAT_R8G8B8A8_UNORM;
-    case FORMAT_BGRA8_SRGB:
-        return VK_FORMAT_B8G8R8A8_SRGB;
-    case FORMAT_BGRA8_UNORM:
-        return VK_FORMAT_B8G8R8A8_UNORM;
-    case FORMAT_D32_FLOAT:
-        return VK_FORMAT_D32_SFLOAT;
-    case FORMAT_RG11B10_FLOAT:
-        return VK_FORMAT_B10G11R11_UFLOAT_PACK32;
-    case FORMAT_RGB10_A2_UNORM:
-        return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
-    case FORMAT_RG32_FLOAT:
-        return VK_FORMAT_R32G32_SFLOAT;
-    case FORMAT_RGB32_FLOAT:
-        return VK_FORMAT_R32G32B32_SFLOAT;
-    case FORMAT_RGBA32_FLOAT:
-        return VK_FORMAT_R32G32B32A32_SFLOAT;
-    case FORMAT_RGBA16_FLOAT:
-        return VK_FORMAT_R16G16B16A16_SFLOAT;
-    case FORMAT_R8_UNORM:
-        return VK_FORMAT_R8_UNORM;
-    default:
-        return VK_FORMAT_UNDEFINED;
-    }
+    return formatInfo(format).vkFormat;
 }
 
 USAGE_FLAGS gpuVkUsageToGpuUsage(VkImageUsageFlags usage)
@@ -267,6 +332,10 @@ USAGE_FLAGS gpuVkUsageToGpuUsage(VkImageUsageFlags usage)
     if (usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)
     {
         result = static_cast<uint32_t>(USAGE_TRANSFER_DST) | result;
+    }
+    if (usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
+    {
+        result = static_cast<uint32_t>(USAGE_TRANSFER_SRC) | result;
     }
 
     return static_cast<USAGE_FLAGS>(result);
@@ -301,6 +370,118 @@ VkImageUsageFlagBits gpuGpuUsageToVkUsage(USAGE_FLAGS usage)
     }
 
     return static_cast<VkImageUsageFlagBits>(result);
+}
+
+uint3 gpuMipDimensions(uint3 dimensions, uint32_t mip)
+{
+    const auto half = [mip](uint32_t size)
+    {
+        return mip < 32 ? std::max(size >> mip, 1u) : 1u;
+    };
+    return { half(dimensions.x), half(dimensions.y), half(dimensions.z) };
+}
+
+uint32_t gpuMipCount(uint3 dimensions)
+{
+    return std::bit_width(std::max({ dimensions.x, dimensions.y, dimensions.z, 1u }));
+}
+
+// By TEXTURE.
+static const char* const textureTypeNames[] = { "1D", "2D", "3D", "cube", "2D array", "cube array", "1D array", "typeless" };
+
+static bool isCube(TEXTURE type)
+{
+    return type == TEXTURE_CUBE || type == TEXTURE_CUBE_ARRAY;
+}
+
+static bool isArray(TEXTURE type)
+{
+    return type == TEXTURE_1D_ARRAY || type == TEXTURE_2D_ARRAY || type == TEXTURE_CUBE_ARRAY;
+}
+
+static VkImageType imageType(TEXTURE type)
+{
+    return type == TEXTURE_1D || type == TEXTURE_1D_ARRAY ? VK_IMAGE_TYPE_1D
+           : type == TEXTURE_3D                           ? VK_IMAGE_TYPE_3D
+                                                          : VK_IMAGE_TYPE_2D;
+}
+
+static VkImageViewType imageViewType(TEXTURE type)
+{
+    switch (type)
+    {
+    case TEXTURE_1D:
+        return VK_IMAGE_VIEW_TYPE_1D;
+    case TEXTURE_3D:
+        return VK_IMAGE_VIEW_TYPE_3D;
+    case TEXTURE_CUBE:
+        return VK_IMAGE_VIEW_TYPE_CUBE;
+    case TEXTURE_1D_ARRAY:
+        return VK_IMAGE_VIEW_TYPE_1D_ARRAY;
+    case TEXTURE_2D_ARRAY:
+        return VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+    case TEXTURE_CUBE_ARRAY:
+        return VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
+    default:
+        return VK_IMAGE_VIEW_TYPE_2D;
+    }
+}
+
+// The desc with what it may leave out filled in: axes the type doesn't have,
+// ALL_MIPS, a cube's six layers.
+static GpuTextureDesc completeTextureDesc(GpuTextureDesc desc)
+{
+    desc.dimensions = gpuMipDimensions(desc.dimensions, 0);
+    desc.mipCount = desc.mipCount == ALL_MIPS ? gpuMipCount(desc.dimensions) : std::max(desc.mipCount, 1u);
+    desc.layerCount = desc.type == TEXTURE_CUBE && desc.layerCount <= 1 ? 6 : std::max(desc.layerCount, 1u);
+    desc.sampleCount = std::max(desc.sampleCount, 1u);
+    return desc;
+}
+
+// The region of a (completed) texture with its defaults filled in; false when
+// it isn't inside the texture.
+static bool completeRegion(const GpuTextureDesc& desc, GpuTextureRegion* region)
+{
+    if (region->mip >= desc.mipCount || region->baseLayer >= desc.layerCount)
+    {
+        return false;
+    }
+    if (region->layerCount == ALL_LAYERS)
+    {
+        region->layerCount = static_cast<uint16_t>(desc.layerCount - region->baseLayer);
+    }
+    const uint3 mip = gpuMipDimensions(desc.dimensions, region->mip);
+    const auto axis = [](uint32_t offset, uint32_t* size, uint32_t whole)
+    {
+        if (offset >= whole)
+        {
+            return false;
+        }
+        *size = *size == 0 ? whole - offset : *size;
+        return *size <= whole - offset;
+    };
+    return region->layerCount > 0 && region->layerCount <= desc.layerCount - region->baseLayer &&
+           axis(region->offset.x, &region->size.x, mip.x) &&
+           axis(region->offset.y, &region->size.y, mip.y) &&
+           axis(region->offset.z, &region->size.z, mip.z);
+}
+
+// How many blocks (texels, when not compressed) cover this many texels.
+static uint32_t blockCount(uint32_t texels, const FormatInfo& format)
+{
+    return (texels + format.blockSize - 1) / format.blockSize;
+}
+
+size_t gpuTextureDataSize(GpuTextureDesc desc, GpuTextureRegion region)
+{
+    desc = completeTextureDesc(desc);
+    if (!completeRegion(desc, &region))
+    {
+        return 0;
+    }
+    const FormatInfo& format = formatInfo(desc.format);
+    return static_cast<size_t>(format.blockBytes) * blockCount(region.size.x, format) * blockCount(region.size.y, format) *
+           region.size.z * region.layerCount;
 }
 
 VkBlendOp gpuBlendOpToVkBlendOp(BLEND blend)
@@ -675,20 +856,25 @@ struct VulkanDevice
     VkDeviceSize samplerDescriptorSetLayoutSize = 0;
     VkDeviceSize samplerDescriptorSetLayoutOffset = 0;
 
+    // What each FORMAT can be used for, by FORMAT.
+    VkFormatFeatureFlags2 formatFeatures[std::size(formatInfos)] = {};
+    bool cubeArrays = false; // the device has the imageCubeArray feature
+
     // Descriptors
-    uint32_t descriptorCount = 1024;
+    uint32_t descriptorCount = 0; // of each texture heap: GpuDeviceOptions::textureHeapSize
+    static constexpr uint32_t samplerCount = 1024;
     GpuPipeline patchDescriptorsPipeline = nullptr;
     void* descriptorDataCpu = nullptr;          // the raw descriptor data, possibly out of order
     void* rwDescriptorDataCpu = nullptr;        // the raw read/write descriptor data, possibly out of order
     void* patchedDescriptorDataCpu = nullptr;   // the temporary patched descriptor data
     void* rwPatchedDescriptorDataCpu = nullptr; // the temporary patched read/write descriptor data
     // Slot allocation in descriptorDataCpu [0] / rwDescriptorDataCpu [1]:
-    // slots are handed out once per texture and returned when it is destroyed.
+    // slots are handed out once per view and returned when its texture is destroyed.
     std::mutex patchSlotMutex;
     uint32_t nextPatchSlot[2] = { 0, 0 };
     std::vector<uint32_t> freePatchSlots[2];
 
-    static VulkanDevice* createVulkan(uint32_t deviceIndex)
+    static VulkanDevice* createVulkan(uint32_t deviceIndex, const GpuDeviceOptions& options)
     {
         if (vulkanInstance == nullptr)
         {
@@ -750,6 +936,7 @@ struct VulkanDevice
         physicalDeviceVulkan12Features.timelineSemaphore = VK_TRUE;
         physicalDeviceVulkan12Features.bufferDeviceAddress = VK_TRUE;
         physicalDeviceVulkan12Features.runtimeDescriptorArray = VK_TRUE;
+        physicalDeviceVulkan12Features.descriptorBindingVariableDescriptorCount = VK_TRUE; // see createPipelineLayout
         physicalDeviceVulkan12Features.shaderInt8 = VK_TRUE;
         physicalDeviceVulkan12Features.samplerMirrorClampToEdge = VK_TRUE; // MIRROR_CLAMP address mode
         physicalDeviceVulkan12Features.vulkanMemoryModel = VK_TRUE;        // required by VK_KHR_cooperative_matrix
@@ -760,8 +947,26 @@ struct VulkanDevice
         physicalDeviceVulkan12Features.storagePushConstant8 = VK_TRUE;
 #endif
 
+        // Threads side by side using different textures of the heap. Every
+        // desktop device can, but not having it is no reason to refuse one.
+        VkPhysicalDeviceVulkan12Features supported = {};
+        supported.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        VkPhysicalDeviceFeatures2 supported2 = {};
+        supported2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        supported2.pNext = &supported;
+        vulkanInstance->instanceDispatchTable.getPhysicalDeviceFeatures2(vulkanDevice->physicalDevice, &supported2);
+        physicalDeviceVulkan12Features.shaderSampledImageArrayNonUniformIndexing = supported.shaderSampledImageArrayNonUniformIndexing;
+        physicalDeviceVulkan12Features.shaderStorageImageArrayNonUniformIndexing = supported.shaderStorageImageArrayNonUniformIndexing;
+
         vulkanDevice->physicalDevice.features.shaderInt64 = VK_TRUE;
         vulkanDevice->physicalDevice.features.samplerAnisotropy = VK_TRUE; // static samplers can request anisotropy
+        // What some textures need; without it gpuTextureSupported turns them down.
+        VkPhysicalDeviceFeatures compression = {};
+        compression.textureCompressionBC = VK_TRUE;
+        vulkanDevice->physicalDevice.enable_features_if_present(compression);
+        VkPhysicalDeviceFeatures cubeArrays = {};
+        cubeArrays.imageCubeArray = VK_TRUE;
+        vulkanDevice->cubeArrays = vulkanDevice->physicalDevice.enable_features_if_present(cubeArrays);
 
 #ifdef GPU_RAY_TRACING_EXTENSION
 #endif // GPU_RAY_TRACING_EXTENSION
@@ -778,6 +983,7 @@ struct VulkanDevice
         vulkanDevice->physicalDeviceProperties2.pNext = &vulkanDevice->descriptorBufferProperties;
         vulkanInstance->instanceDispatchTable.getPhysicalDeviceProperties2(vulkanDevice->physicalDevice, &vulkanDevice->physicalDeviceProperties2);
         vulkanDevice->setupPools();
+        vulkanDevice->setupTextures(options);
 
         if (cooperativeMatrix)
         {
@@ -1174,31 +1380,199 @@ struct VulkanDevice
         return true;
     }
 
-    VkImage createImage(GpuTextureDesc desc)
+    // What textures can be on this device, and how many views of them.
+    void setupTextures(const GpuDeviceOptions& options)
     {
-        VkImageCreateInfo imageInfo = {};
-        imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-        imageInfo.imageType = desc.type == TEXTURE_1D ? VK_IMAGE_TYPE_1D : desc.type == TEXTURE_2D ? VK_IMAGE_TYPE_2D
-                                                                       : desc.type == TEXTURE_3D   ? VK_IMAGE_TYPE_3D
-                                                                                                   : VK_IMAGE_TYPE_MAX_ENUM;
-        imageInfo.extent.width = desc.dimensions.x;
-        imageInfo.extent.height = desc.dimensions.y;
-        imageInfo.extent.depth = desc.dimensions.z;
-        imageInfo.mipLevels = desc.mipCount;
-        imageInfo.arrayLayers = desc.layerCount;
-        imageInfo.samples = static_cast<VkSampleCountFlagBits>(desc.sampleCount);
-        imageInfo.format = gpuFormatToVkFormat(desc.format);
-        imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
-        imageInfo.usage = gpuGpuUsageToVkUsage(desc.usage);
-        imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-        imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        for (const FormatInfo& info : formatInfos)
+        {
+            VkFormatProperties3 properties3 = {};
+            properties3.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3;
+            VkFormatProperties2 properties = {};
+            properties.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2;
+            properties.pNext = &properties3;
+            if (info.format != FORMAT_NONE)
+            {
+                vulkanInstance->instanceDispatchTable.getPhysicalDeviceFormatProperties2(physicalDevice, info.vkFormat, &properties);
+            }
+            formatFeatures[info.format] = properties3.optimalTilingFeatures;
+        }
 
-        VkMemoryRequirements imageMemoryRequirements = {};
+        // A pipeline layout has the heap twice, as sampled and as storage
+        // images, and render targets count as resources too. The last two are
+        // the descriptor buffer's size and the patching dispatch's.
+        const VkPhysicalDeviceLimits& limits = physicalDeviceProperties2.properties.limits;
+        const uint32_t most = std::min({ limits.maxPerStageDescriptorSampledImages,
+                                         limits.maxPerStageDescriptorStorageImages,
+                                         limits.maxDescriptorSetSampledImages,
+                                         limits.maxDescriptorSetStorageImages,
+                                         (limits.maxPerStageResources - limits.maxColorAttachments) / 2,
+                                         static_cast<uint32_t>(std::min<VkDeviceSize>(descriptorBufferProperties.maxResourceDescriptorBufferRange / std::max(descriptorBufferProperties.sampledImageDescriptorSize, descriptorBufferProperties.storageImageDescriptorSize), UINT32_MAX)),
+                                         static_cast<uint32_t>(std::min<uint64_t>(uint64_t(16) * limits.maxComputeWorkGroupCount[0], UINT32_MAX)) });
+        descriptorCount = std::clamp(options.textureHeapSize, 1u, most);
+        if (options.textureHeapSize > most)
+        {
+            report("the texture heap has %u entries, as many as the device allows, not the %u of GpuDeviceOptions::textureHeapSize", most, options.textureHeapSize);
+        }
+    }
 
-        VkImage image;
-        dispatchTable.createImage(&imageInfo, nullptr, &image);
+    // The VkImageCreateInfo of a completed desc, with what it points to.
+    struct ImageInfo
+    {
+        VkImageCreateInfo image = {};
+        VkImageFormatListCreateInfo formatList = {};
+        VkFormat formats[2] = {};
 
-        return image;
+        explicit ImageInfo(const GpuTextureDesc& desc)
+        {
+            const FormatInfo& format = formatInfo(desc.format);
+            image.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            image.imageType = imageType(desc.type);
+            image.extent = { desc.dimensions.x, desc.dimensions.y, desc.dimensions.z };
+            image.mipLevels = desc.mipCount;
+            image.arrayLayers = desc.layerCount;
+            image.samples = static_cast<VkSampleCountFlagBits>(desc.sampleCount);
+            image.format = format.vkFormat;
+            image.tiling = VK_IMAGE_TILING_OPTIMAL;
+            image.usage = gpuGpuUsageToVkUsage(desc.usage);
+            image.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            image.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            if (isCube(desc.type))
+            {
+                image.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+            }
+            if (desc.type == TEXTURE_3D && (desc.usage & USAGE_COLOR_ATTACHMENT))
+            {
+                image.flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT; // a render pass draws to a slice
+            }
+            if (format.twin != FORMAT_NONE)
+            {
+                // Views may be of either twin. Naming the two lets drivers keep
+                // the image compressed.
+                formats[0] = format.vkFormat;
+                formats[1] = gpuFormatToVkFormat(format.twin);
+                formatList.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO;
+                formatList.viewFormatCount = 2;
+                formatList.pViewFormats = formats;
+                image.pNext = &formatList;
+                image.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+                if (desc.usage & USAGE_STORAGE)
+                {
+                    // Few devices can write sRGB; the UNORM twin is enough.
+                    image.flags |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+                }
+            }
+        }
+        ImageInfo(const ImageInfo&) = delete;
+    };
+
+    // Why a texture of this (completed) desc can't be created; empty if it can.
+    std::string textureProblem(const GpuTextureDesc& desc)
+    {
+        const uint3 size = desc.dimensions;
+        if (desc.type < TEXTURE_1D || desc.type >= TEXTURE_NONE)
+        {
+            return "it has no type";
+        }
+        if (formatInfo(desc.format).format == FORMAT_NONE)
+        {
+            return "it has no format";
+        }
+        if (desc.usage == 0)
+        {
+            return "it has no usage";
+        }
+        if (imageType(desc.type) == VK_IMAGE_TYPE_1D && (size.y != 1 || size.z != 1))
+        {
+            return "a 1D texture only has a width: dimensions = { w }";
+        }
+        if (imageType(desc.type) == VK_IMAGE_TYPE_2D && size.z != 1)
+        {
+            return "only a TEXTURE_3D has a depth; an array's length is its layerCount";
+        }
+        if (isCube(desc.type) && size.x != size.y)
+        {
+            return "a cube's faces are square";
+        }
+        if (desc.type == TEXTURE_3D && desc.layerCount != 1)
+        {
+            return "a 3D texture has no layers; its slices are dimensions.z";
+        }
+        if ((desc.type == TEXTURE_1D || desc.type == TEXTURE_2D) && desc.layerCount != 1)
+        {
+            return "a texture with layers is a TEXTURE_1D_ARRAY or TEXTURE_2D_ARRAY";
+        }
+        if ((desc.type == TEXTURE_CUBE && desc.layerCount != 6) || (desc.type == TEXTURE_CUBE_ARRAY && desc.layerCount % 6 != 0))
+        {
+            return "a cube has 6 layers, and a cube array 6 for each cube";
+        }
+        if (desc.mipCount > gpuMipCount(size))
+        {
+            return "it has more mips than its size allows; ALL_MIPS is as many as it does";
+        }
+        if (desc.sampleCount > 1 && desc.mipCount > 1)
+        {
+            return "a multisampled texture has one mip";
+        }
+        if (desc.type == TEXTURE_CUBE_ARRAY && !cubeArrays)
+        {
+            return "the device has no cube arrays";
+        }
+
+        const ImageInfo info(desc);
+        VkPhysicalDeviceImageFormatInfo2 query = {};
+        query.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2;
+        query.pNext = info.image.pNext;
+        query.format = info.image.format;
+        query.type = info.image.imageType;
+        query.tiling = info.image.tiling;
+        query.usage = info.image.usage;
+        query.flags = info.image.flags;
+        VkImageFormatProperties2 result = {};
+        result.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
+        if (vulkanInstance->instanceDispatchTable.getPhysicalDeviceImageFormatProperties2(physicalDevice, &query, &result) != VK_SUCCESS)
+        {
+            return "the device has no such texture in this format with this usage";
+        }
+        const VkImageFormatProperties& limits = result.imageFormatProperties;
+        if (size.x > limits.maxExtent.width || size.y > limits.maxExtent.height || size.z > limits.maxExtent.depth ||
+            desc.mipCount > limits.maxMipLevels || desc.layerCount > limits.maxArrayLayers)
+        {
+            return "it is larger than the device allows";
+        }
+        if (!std::has_single_bit(desc.sampleCount) || !(limits.sampleCounts & desc.sampleCount))
+        {
+            return "the device doesn't have this sampleCount for it";
+        }
+        return {};
+    }
+
+    // Null when the driver is out of memory.
+    VkImage createImage(const GpuTextureDesc& desc)
+    {
+        const ImageInfo info(desc);
+        VkImage image = VK_NULL_HANDLE;
+        return dispatchTable.createImage(&info.image, nullptr, &image) == VK_SUCCESS ? image : VK_NULL_HANDLE;
+    }
+
+    // `usage`: what the view is for. The image's others may not suit its format.
+    VkImageView createView(VkImage image, const TextureViewKey& key, VkImageUsageFlags usage)
+    {
+        VkImageViewUsageCreateInfo usageInfo = {};
+        usageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO;
+        usageInfo.usage = usage;
+        VkImageViewCreateInfo viewInfo = {};
+        viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        viewInfo.pNext = &usageInfo;
+        viewInfo.image = image;
+        viewInfo.viewType = imageViewType(key.type);
+        viewInfo.format = gpuFormatToVkFormat(key.format);
+        viewInfo.subresourceRange.aspectMask = formatAspect(key.format);
+        viewInfo.subresourceRange.baseMipLevel = key.baseMip;
+        viewInfo.subresourceRange.levelCount = key.mipCount;
+        viewInfo.subresourceRange.baseArrayLayer = key.baseLayer;
+        viewInfo.subresourceRange.layerCount = key.layerCount;
+        VkImageView view = VK_NULL_HANDLE;
+        return dispatchTable.createImageView(&viewInfo, nullptr, &view) == VK_SUCCESS ? view : VK_NULL_HANDLE;
     }
 
     void createPipelineLayout()
@@ -1209,8 +1583,17 @@ struct VulkanDevice
         textureBinding.descriptorCount = descriptorCount;
         textureBinding.stageFlags = VK_SHADER_STAGE_ALL;
 
+        // The app's heap is bound as it is where descriptors are 32 bytes, and
+        // may be shorter than the layout: a variable count allows that.
+        const VkDescriptorBindingFlags heapFlags = VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
+        VkDescriptorSetLayoutBindingFlagsCreateInfo heapFlagsInfo = {};
+        heapFlagsInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;
+        heapFlagsInfo.bindingCount = 1;
+        heapFlagsInfo.pBindingFlags = &heapFlags;
+
         VkDescriptorSetLayoutCreateInfo descriptorSetLayoutCreateInfo = {};
         descriptorSetLayoutCreateInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        descriptorSetLayoutCreateInfo.pNext = &heapFlagsInfo;
         descriptorSetLayoutCreateInfo.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
         descriptorSetLayoutCreateInfo.bindingCount = 1;
         descriptorSetLayoutCreateInfo.pBindings = &textureBinding;
@@ -1224,6 +1607,7 @@ struct VulkanDevice
 
         VkDescriptorSetLayoutCreateInfo rwDescriptorSetLayoutCreateInfo = {};
         rwDescriptorSetLayoutCreateInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        rwDescriptorSetLayoutCreateInfo.pNext = &heapFlagsInfo;
         rwDescriptorSetLayoutCreateInfo.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
         rwDescriptorSetLayoutCreateInfo.bindingCount = 1;
         rwDescriptorSetLayoutCreateInfo.pBindings = &rwTextureBinding;
@@ -1232,7 +1616,7 @@ struct VulkanDevice
         VkDescriptorSetLayoutBinding samplerBinding = {};
         samplerBinding.binding = 0;
         samplerBinding.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
-        samplerBinding.descriptorCount = descriptorCount;
+        samplerBinding.descriptorCount = samplerCount;
         samplerBinding.stageFlags = VK_SHADER_STAGE_ALL;
 
         VkDescriptorSetLayoutCreateInfo samplerDescriptorSetLayoutCreateInfo = {};
@@ -1437,14 +1821,14 @@ GpuDeviceDesc gpuDeviceDesc(uint32_t index)
 // lazily initialized so no first-use initialization races command recording.
 void initDeviceResources(GpuDevice device);
 
-GpuDevice gpuCreateDevice(uint32_t deviceIndex)
+GpuDevice gpuCreateDevice(uint32_t deviceIndex, GpuDeviceOptions options)
 {
     if (vulkanInstance == nullptr)
     {
         return nullptr;
     }
 
-    VulkanDevice* vulkanDevice = VulkanDevice::createVulkan(deviceIndex);
+    VulkanDevice* vulkanDevice = VulkanDevice::createVulkan(deviceIndex, options);
     if (vulkanDevice == nullptr)
     {
         return nullptr;
@@ -1680,10 +2064,21 @@ void* gpuHostToDevicePointer(GpuDevice device, void* ptr)
     return nullptr;
 }
 
+bool gpuTextureSupported(GpuDevice device, GpuTextureDesc desc)
+{
+    return device->vulkanDevice->textureProblem(completeTextureDesc(desc)).empty();
+}
+
 GpuTextureSizeAlign gpuTextureSizeAlign(GpuDevice device, GpuTextureDesc desc)
 {
     VulkanDevice* vulkanDevice = device->vulkanDevice;
-    VkImage image = vulkanDevice->createImage(desc);
+    desc = completeTextureDesc(desc);
+    // An unsupported texture has no size; gpuCreateTexture says why.
+    VkImage image = vulkanDevice->textureProblem(desc).empty() ? vulkanDevice->createImage(desc) : VK_NULL_HANDLE;
+    if (image == VK_NULL_HANDLE)
+    {
+        return { 0, 1 };
+    }
 
     VkMemoryRequirements imageMemoryRequirements = {};
     vulkanDevice->dispatchTable.getImageMemoryRequirements(image, &imageMemoryRequirements);
@@ -1710,7 +2105,7 @@ static void transitionImageLayout(VulkanDevice* vulkanDevice, VkCommandBuffer cb
     barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.image = texture->image;
-    barrier.subresourceRange.aspectMask = (texture->desc.usage & USAGE_DEPTH_STENCIL_ATTACHMENT) ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+    barrier.subresourceRange.aspectMask = formatAspect(texture->desc.format);
     barrier.subresourceRange.baseMipLevel = 0;
     barrier.subresourceRange.levelCount = VK_REMAINING_MIP_LEVELS;
     barrier.subresourceRange.baseArrayLayer = 0;
@@ -1734,30 +2129,45 @@ GpuTexture gpuCreateTexture(GpuDevice device, GpuTextureDesc desc, void* ptrGpu)
 {
     NGAPI_PROFILE("gpu.create_texture");
     VulkanDevice* vulkanDevice = device->vulkanDevice;
+    desc = completeTextureDesc(desc);
+    const std::string problem = vulkanDevice->textureProblem(desc);
+    if (!problem.empty())
+    {
+        report("can't create the %s texture (%s, %u x %u x %u, %u mips, %u layers): %s",
+               textureTypeNames[std::min(desc.type, TEXTURE_NONE)], formatInfo(desc.format).name,
+               desc.dimensions.x, desc.dimensions.y, desc.dimensions.z, desc.mipCount, desc.layerCount, problem.c_str());
+        return nullptr;
+    }
     Allocation alloc = vulkanDevice->findAllocation(reinterpret_cast<VkDeviceAddress>(ptrGpu));
+    if (alloc.memory == VK_NULL_HANDLE)
+    {
+        report("can't create a texture: its memory isn't a GPU pointer from gpuMalloc");
+        return nullptr;
+    }
 
     VkImage image = vulkanDevice->createImage(desc);
+    VkImageView attachmentView = VK_NULL_HANDLE;
+    const VkDeviceSize offset = reinterpret_cast<VkDeviceAddress>(ptrGpu) - alloc.address;
+    bool created = image != VK_NULL_HANDLE && vulkanDevice->dispatchTable.bindImageMemory(image, alloc.memory, offset) == VK_SUCCESS;
 
-    VkDeviceSize offset = reinterpret_cast<VkDeviceAddress>(ptrGpu) - alloc.address;
-    vulkanDevice->dispatchTable.bindImageMemory(image, alloc.memory, offset);
+    // Made here rather than when first drawn to: command buffers are recorded
+    // on any number of threads.
+    const VkImageUsageFlags attachmentUsage =
+        gpuGpuUsageToVkUsage(desc.usage) & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+    if (created && attachmentUsage != 0)
+    {
+        const TEXTURE type = imageType(desc.type) == VK_IMAGE_TYPE_1D ? TEXTURE_1D : TEXTURE_2D;
+        attachmentView = vulkanDevice->createView(image, { .type = type, .format = desc.format, .mipCount = 1, .layerCount = 1 }, attachmentUsage);
+        created = attachmentView != VK_NULL_HANDLE;
+    }
+    if (!created)
+    {
+        report("can't create a texture: the driver is out of memory");
+        vulkanDevice->dispatchTable.destroyImage(image, nullptr);
+        return nullptr;
+    }
 
-    VkImageViewCreateInfo viewInfo = {};
-    viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-    viewInfo.image = image;
-    viewInfo.viewType = desc.type == TEXTURE_1D ? VK_IMAGE_VIEW_TYPE_1D : desc.type == TEXTURE_2D ? VK_IMAGE_VIEW_TYPE_2D
-                                                                      : desc.type == TEXTURE_3D   ? VK_IMAGE_VIEW_TYPE_3D
-                                                                                                  : VK_IMAGE_VIEW_TYPE_MAX_ENUM;
-    viewInfo.format = gpuFormatToVkFormat(desc.format);
-    viewInfo.subresourceRange.aspectMask = (desc.usage & USAGE_DEPTH_STENCIL_ATTACHMENT) ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
-    viewInfo.subresourceRange.baseMipLevel = 0;
-    viewInfo.subresourceRange.levelCount = desc.mipCount;
-    viewInfo.subresourceRange.baseArrayLayer = 0;
-    viewInfo.subresourceRange.layerCount = desc.layerCount;
-
-    VkImageView imageView = VK_NULL_HANDLE;
-    vulkanDevice->dispatchTable.createImageView(&viewInfo, nullptr, &imageView);
-
-    GpuTexture texture = new GpuTexture_T{ desc, image, imageView, device };
+    GpuTexture texture = new GpuTexture_T{ desc, image, attachmentView, device };
 
     // Move the image out of UNDEFINED into its resting layout (GENERAL) right
     // away with a one-shot submit. Leaving it UNDEFINED until first use causes a
@@ -1813,51 +2223,37 @@ GpuTexture gpuCreateTexture(GpuDevice device, GpuTextureDesc desc, void* ptrGpu)
     return texture;
 }
 
-// Descriptor-patching devices keep each texture's real descriptor in a
-// device-global array (descriptorDataCpu / rwDescriptorDataCpu) and put its
-// byte offset in the user's heap entry. A texture keeps one slot per type for
-// its lifetime -- GpuViewDesc is not implemented yet, so every view of a
-// texture is the same descriptor -- and gives it back when destroyed; without
-// that, every descriptor call consumed a slot and the arrays overflowed.
-// Returns UINT32_MAX when the slot was already assigned (nothing to write).
-static uint32_t acquirePatchSlot(VulkanDevice* vulkanDevice, GpuTexture texture, uint32_t type)
+// Descriptor-patching devices keep each view's real descriptor in a
+// device-global array (descriptorDataCpu [0] / rwDescriptorDataCpu [1]) and put
+// its byte offset in the user's heap entry. A view keeps its slot until its
+// texture is destroyed. UINT32_MAX when there are none left.
+static uint32_t acquirePatchSlot(VulkanDevice* vulkanDevice, uint32_t type)
 {
     std::lock_guard lock(vulkanDevice->patchSlotMutex);
-    if (texture->patchSlots[type] != UINT32_MAX)
-    {
-        return UINT32_MAX;
-    }
-
     auto& freeList = vulkanDevice->freePatchSlots[type];
     if (!freeList.empty())
     {
-        texture->patchSlots[type] = freeList.back();
+        const uint32_t slot = freeList.back();
         freeList.pop_back();
+        return slot;
     }
-    else if (vulkanDevice->nextPatchSlot[type] < vulkanDevice->descriptorCount)
-    {
-        texture->patchSlots[type] = vulkanDevice->nextPatchSlot[type]++;
-    }
-    else
-    {
-        fprintf(stderr, "NoGraphicsAPI: more than %u live textures with %s descriptors\n",
-                vulkanDevice->descriptorCount, type == 0 ? "sampled" : "storage");
-        abort();
-    }
-    return texture->patchSlots[type];
+    return vulkanDevice->nextPatchSlot[type] < vulkanDevice->descriptorCount ? vulkanDevice->nextPatchSlot[type]++ : UINT32_MAX;
 }
 
-static void releasePatchSlots(VulkanDevice* vulkanDevice, GpuTexture texture)
+// Destroys the texture's views, and with them every descriptor of it.
+static void destroyViews(VulkanDevice* vulkanDevice, GpuTexture texture)
 {
     std::lock_guard lock(vulkanDevice->patchSlotMutex);
-    for (uint32_t type = 0; type < 2; type++)
+    for (const TextureView& view : texture->views)
     {
-        if (texture->patchSlots[type] != UINT32_MAX)
+        if (view.patchSlot != UINT32_MAX)
         {
-            vulkanDevice->freePatchSlots[type].push_back(texture->patchSlots[type]);
-            texture->patchSlots[type] = UINT32_MAX;
+            vulkanDevice->freePatchSlots[view.key.writable].push_back(view.patchSlot);
         }
+        vulkanDevice->dispatchTable.destroyImageView(view.view, nullptr);
     }
+    texture->views.clear();
+    vulkanDevice->dispatchTable.destroyImageView(texture->attachmentView, nullptr);
 }
 
 void gpuDestroyTexture(GpuTexture texture)
@@ -1869,88 +2265,165 @@ void gpuDestroyTexture(GpuTexture texture)
     }
 
     VulkanDevice* vulkanDevice = texture->device->vulkanDevice;
-    releasePatchSlots(vulkanDevice, texture);
-    vulkanDevice->dispatchTable.destroyImageView(texture->view, nullptr);
+    destroyViews(vulkanDevice, texture);
     vulkanDevice->dispatchTable.destroyImage(texture->image, nullptr);
     delete texture;
 }
 
-GpuTextureDescriptor gpuTextureViewDescriptor(GpuTexture texture, GpuViewDesc desc)
+// Fills in a view's defaults. Returns what is wrong with it, or nothing.
+static std::string completeView(VulkanDevice* vulkanDevice, const GpuTextureDesc& texture, const GpuViewDesc& desc, bool writable, TextureViewKey* key)
 {
+    *key = { .type = desc.type == TEXTURE_NONE ? texture.type : desc.type,
+             .format = desc.format == FORMAT_NONE ? texture.format : desc.format,
+             .baseMip = desc.baseMip,
+             .baseLayer = desc.baseLayer,
+             .writable = writable };
+    if (writable && isCube(key->type))
+    {
+        key->type = TEXTURE_2D_ARRAY; // shaders have no writable cubes
+    }
+    const std::string as = std::string("viewed as ") + textureTypeNames[std::min(key->type, TEXTURE_NONE)] + ", ";
+
+    if (!(texture.usage & (writable ? USAGE_STORAGE : USAGE_SAMPLED)))
+    {
+        return writable ? "for shaders to write to it, it needs USAGE_STORAGE" : "for shaders to read it, it needs USAGE_SAMPLED";
+    }
+    if (key->type >= TEXTURE_NONE || imageType(key->type) != imageType(texture.type) || (isCube(key->type) && !isCube(texture.type)))
+    {
+        return as + "which it can't be";
+    }
+
+    const FormatInfo& format = formatInfo(texture.format);
+    if (key->format != texture.format && (key->format != format.twin || format.twin == FORMAT_NONE))
+    {
+        return std::string("viewed as ") + formatInfo(key->format).name + ", but a view's format is the texture's own, or its _SRGB or _UNORM twin";
+    }
+    if (!(vulkanDevice->formatFeatures[key->format] & (writable ? VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT : VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT)))
+    {
+        const std::string what = std::string("the device's shaders can't ") + (writable ? "write to " : "read ") + formatInfo(key->format).name;
+        return format.twin == FORMAT_NONE ? what : what + "; view it as its _UNORM twin";
+    }
+
+    if (key->baseMip >= texture.mipCount)
+    {
+        return "the view starts past its last mip";
+    }
+    const uint32_t mips = texture.mipCount - key->baseMip;
+    key->mipCount = writable ? 1 : desc.mipCount == ALL_MIPS ? mips
+                                                             : desc.mipCount;
+    if (key->mipCount == 0 || key->mipCount > mips)
+    {
+        return "the view has more mips than there are, or none";
+    }
+
+    if (texture.type == TEXTURE_3D)
+    {
+        key->baseLayer = 0; // no layers: a shader picks the slice
+        key->layerCount = 1;
+        return {};
+    }
+    if (key->baseLayer >= texture.layerCount)
+    {
+        return "the view starts past its last layer";
+    }
+    const uint32_t layers = texture.layerCount - key->baseLayer;
+    const uint32_t unit = isCube(key->type) ? 6 : 1; // layers come in sixes in a cube
+    key->layerCount = desc.layerCount != ALL_LAYERS ? desc.layerCount : isArray(key->type) ? layers / unit * unit
+                                                                                           : unit;
+    if (key->layerCount == 0 || key->layerCount > layers || key->layerCount % unit != 0 || (!isArray(key->type) && key->layerCount != unit))
+    {
+        if (isCube(key->type))
+        {
+            return as + "which takes 6 layers for each cube; view one face as TEXTURE_2D";
+        }
+        return as + (isArray(key->type) ? "with more layers than there are, or none" : "which takes 1 layer");
+    }
+    return {};
+}
+
+static GpuTextureDescriptor viewDescriptor(GpuTexture texture, const GpuViewDesc& desc, bool writable)
+{
+    if (texture == nullptr)
+    {
+        report("no descriptor for a null texture");
+        return {};
+    }
     VulkanDevice* vulkanDevice = texture->device->vulkanDevice;
-    VkDescriptorImageInfo imageInfo = {};
-    imageInfo.sampler = vulkanDevice->defaultSampler;
-    imageInfo.imageView = texture->view;
-    imageInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    TextureViewKey key;
+    const std::string problem = completeView(vulkanDevice, texture->desc, desc, writable, &key);
+    if (!problem.empty())
+    {
+        report("no descriptor for the %s texture (%s): %s", textureTypeNames[texture->desc.type], formatInfo(texture->desc.format).name, problem.c_str());
+        return {};
+    }
 
-    VkDescriptorGetInfoEXT descriptorGetInfo = {};
-    descriptorGetInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT;
-    descriptorGetInfo.type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-    descriptorGetInfo.data.pSampledImage = &imageInfo;
+    std::lock_guard lock(texture->viewsMutex);
+    auto view = std::find_if(texture->views.begin(), texture->views.end(), [&](const TextureView& existing)
+                             { return existing.key == key; });
+    const bool isNew = view == texture->views.end();
+    if (isNew)
+    {
+        TextureView created = { .key = key };
+        if (vulkanDevice->descriptorsNeedPatching())
+        {
+            created.patchSlot = acquirePatchSlot(vulkanDevice, writable);
+            if (created.patchSlot == UINT32_MAX)
+            {
+                report("no descriptor: there are already %u views for shaders to %s, as many as GpuDeviceOptions::textureHeapSize allows",
+                       vulkanDevice->descriptorCount, writable ? "write to" : "read");
+                return {};
+            }
+        }
+        created.view = vulkanDevice->createView(texture->image, key, writable ? VK_IMAGE_USAGE_STORAGE_BIT : VK_IMAGE_USAGE_SAMPLED_BIT);
+        if (created.view == VK_NULL_HANDLE)
+        {
+            if (created.patchSlot != UINT32_MAX)
+            {
+                std::lock_guard slotLock(vulkanDevice->patchSlotMutex);
+                vulkanDevice->freePatchSlots[writable].push_back(created.patchSlot);
+            }
+            report("no descriptor: the driver is out of memory");
+            return {};
+        }
+        view = texture->views.insert(view, created);
+    }
 
-    std::vector<uint8_t> buffer(vulkanDevice->descriptorBufferProperties.sampledImageDescriptorSize);
-    vulkanDevice->dispatchTable.getDescriptorEXT(&descriptorGetInfo, vulkanDevice->descriptorBufferProperties.sampledImageDescriptorSize, buffer.data());
-
+    const auto& sizes = vulkanDevice->descriptorBufferProperties;
+    const size_t size = writable ? sizes.storageImageDescriptorSize : sizes.sampledImageDescriptorSize;
     GpuTextureDescriptor descriptor = {};
-
+    void* destination = descriptor.data;
     if (vulkanDevice->descriptorsNeedPatching())
     {
-        // descriptorDataCpu is created at device creation; slot allocation
-        // is locked, so concurrent view creation is safe.
-        const uint32_t newSlot = acquirePatchSlot(vulkanDevice, texture, 0);
-        const uint32_t index = texture->patchSlots[0];
-        if (newSlot != UINT32_MAX)
+        // The descriptor arrays are created with the device, and the slot is
+        // this view's alone, so concurrent view creation is safe.
+        descriptor.data[0] = view->patchSlot * size; // byte offset in our array
+        descriptor.data[1] = writable;               // which of them
+        destination = static_cast<uint8_t*>(writable ? vulkanDevice->rwDescriptorDataCpu : vulkanDevice->descriptorDataCpu) + descriptor.data[0];
+        if (!isNew)
         {
-            uint8_t* dest = static_cast<uint8_t*>(vulkanDevice->descriptorDataCpu) + index * vulkanDevice->descriptorBufferProperties.sampledImageDescriptorSize;
-            memcpy(dest, buffer.data(), vulkanDevice->descriptorBufferProperties.sampledImageDescriptorSize);
+            return descriptor;
         }
-        descriptor.data[0] = index * vulkanDevice->descriptorBufferProperties.sampledImageDescriptorSize; // Store byte offset in our internal buffer
-        descriptor.data[1] = 0;                                                                           // type 0 for read, 1 for read/write
-    }
-    else
-    {
-        memcpy(descriptor.data, buffer.data(), vulkanDevice->descriptorBufferProperties.sampledImageDescriptorSize);
     }
 
+    VkDescriptorImageInfo imageInfo = {};
+    imageInfo.imageView = view->view;
+    imageInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    VkDescriptorGetInfoEXT getInfo = {};
+    getInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT;
+    getInfo.type = writable ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    getInfo.data.pSampledImage = &imageInfo; // pStorageImage is the same member of the union
+    vulkanDevice->dispatchTable.getDescriptorEXT(&getInfo, size, destination);
     return descriptor;
+}
+
+GpuTextureDescriptor gpuTextureViewDescriptor(GpuTexture texture, GpuViewDesc desc)
+{
+    return viewDescriptor(texture, desc, false);
 }
 
 GpuTextureDescriptor gpuRWTextureViewDescriptor(GpuTexture texture, GpuViewDesc desc)
 {
-    VulkanDevice* vulkanDevice = texture->device->vulkanDevice;
-    VkDescriptorImageInfo imageInfo = {};
-    imageInfo.sampler = VK_NULL_HANDLE;
-    imageInfo.imageView = texture->view;
-    imageInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-
-    VkDescriptorGetInfoEXT descriptorGetInfo = {};
-    descriptorGetInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT;
-    descriptorGetInfo.type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    descriptorGetInfo.data.pStorageImage = &imageInfo;
-
-    std::vector<uint8_t> buffer(vulkanDevice->descriptorBufferProperties.storageImageDescriptorSize);
-    vulkanDevice->dispatchTable.getDescriptorEXT(&descriptorGetInfo, vulkanDevice->descriptorBufferProperties.storageImageDescriptorSize, buffer.data());
-
-    GpuTextureDescriptor descriptor = {};
-
-    if (vulkanDevice->descriptorsNeedPatching())
-    {
-        const uint32_t newSlot = acquirePatchSlot(vulkanDevice, texture, 1);
-        const uint32_t index = texture->patchSlots[1];
-        if (newSlot != UINT32_MAX)
-        {
-            uint8_t* dest = static_cast<uint8_t*>(vulkanDevice->rwDescriptorDataCpu) + index * vulkanDevice->descriptorBufferProperties.storageImageDescriptorSize;
-            memcpy(dest, buffer.data(), vulkanDevice->descriptorBufferProperties.storageImageDescriptorSize);
-        }
-        descriptor.data[0] = index * vulkanDevice->descriptorBufferProperties.storageImageDescriptorSize; // Store byte offset in our internal buffer
-        descriptor.data[1] = 1;                                                                           // type 0 for read, 1 for read/write
-    }
-    else
-    {
-        memcpy(descriptor.data, buffer.data(), vulkanDevice->descriptorBufferProperties.storageImageDescriptorSize);
-    }
-
-    return descriptor;
+    return viewDescriptor(texture, desc, true);
 }
 
 // Lazily creates the internal sampler descriptor heap (set 2) with the
@@ -2100,7 +2573,7 @@ uint32_t staticSamplerSlot(VulkanDevice* vulkanDevice, uint64_t packedState)
     samplerInfo.maxLod = maxLodBits == 255 ? VK_LOD_CLAMP_NONE : static_cast<float>(maxLodBits) / 16.0f;
 
     const uint32_t slot = vulkanDevice->nextSamplerSlot++;
-    assert(slot < vulkanDevice->descriptorCount);
+    assert(slot < VulkanDevice::samplerCount);
 
     VkSampler sampler;
     vulkanDevice->dispatchTable.createSampler(&samplerInfo, nullptr, &sampler);
@@ -2688,63 +3161,102 @@ void gpuMemCpy(GpuCommandBuffer cb, void* destGpu, void* srcGpu, uint64_t size)
     vulkanDevice->dispatchTable.cmdCopyBuffer(cb->commandBuffer, src.buffer, dst.buffer, 1, &copyRegion);
 }
 
-void gpuCopyToTexture(GpuCommandBuffer cb, void* srcGpu, GpuTexture texture)
+// The Vulkan copy between a texture's region and memory at `bufferOffset` in its
+// buffer; false, having said why, if there is none.
+static bool textureCopy(GpuTexture texture, GpuTextureRegion region, GpuTextureLayout layout, VkDeviceSize bufferOffset, VkBufferImageCopy* copy)
+{
+    const GpuTextureDesc& desc = texture->desc;
+    const FormatInfo& format = formatInfo(desc.format);
+    if (!completeRegion(desc, &region))
+    {
+        const uint3 size = gpuMipDimensions(desc.dimensions, region.mip);
+        report("texture not copied: the region isn't inside the texture (mip %u of %u is %u x %u x %u, in %u layers)",
+               region.mip, desc.mipCount, size.x, size.y, size.z, desc.layerCount);
+        return false;
+    }
+
+    // Vulkan has the pitches in texels and rows.
+    const uint32_t row = blockCount(region.size.x, format) * format.blockBytes;
+    const uint32_t rowPitch = layout.rowPitch != 0 ? layout.rowPitch : row;
+    const uint32_t slice = blockCount(region.size.y, format) * rowPitch;
+    const uint32_t slicePitch = layout.slicePitch != 0 ? layout.slicePitch : slice;
+    if (rowPitch < row || rowPitch % format.blockBytes != 0 || slicePitch < slice || slicePitch % rowPitch != 0)
+    {
+        report("texture not copied: with this region and format, rowPitch must be a multiple of %u bytes, at least %u, and slicePitch a multiple of rowPitch, at least %u",
+               format.blockBytes, row, slice);
+        return false;
+    }
+
+    *copy = {};
+    copy->bufferOffset = bufferOffset;
+    copy->bufferRowLength = rowPitch / format.blockBytes * format.blockSize;
+    copy->bufferImageHeight = slicePitch / rowPitch * format.blockSize;
+    copy->imageSubresource = { formatAspect(desc.format), region.mip, region.baseLayer, region.layerCount };
+    copy->imageOffset = { static_cast<int32_t>(region.offset.x), static_cast<int32_t>(region.offset.y), static_cast<int32_t>(region.offset.z) };
+    copy->imageExtent = { region.size.x, region.size.y, region.size.z };
+    return true;
+}
+
+void gpuCopyToTexture(GpuCommandBuffer cb, void* srcGpu, GpuTexture texture, GpuTextureRegion region, GpuTextureLayout layout)
 {
     VulkanDevice* vulkanDevice = cb->device->vulkanDevice;
     Allocation src = vulkanDevice->findAllocation(reinterpret_cast<VkDeviceAddress>(srcGpu));
-
-    VkBufferImageCopy region = {};
-    region.bufferOffset = reinterpret_cast<VkDeviceAddress>(srcGpu) - src.address;
-    region.bufferRowLength = 0;
-    region.bufferImageHeight = 0;
-    region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    region.imageSubresource.mipLevel = 0;
-    region.imageSubresource.baseArrayLayer = 0;
-    region.imageSubresource.layerCount = 1;
-    region.imageOffset = { 0, 0, 0 };
-    region.imageExtent = { texture->desc.dimensions.x, texture->desc.dimensions.y, texture->desc.dimensions.z };
-
-    transitionImageLayout(vulkanDevice, cb->commandBuffer, texture, VK_IMAGE_LAYOUT_GENERAL);
-    vulkanDevice->dispatchTable.cmdCopyBufferToImage(cb->commandBuffer, src.buffer, texture->image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+    VkBufferImageCopy copy;
+    if (textureCopy(texture, region, layout, reinterpret_cast<VkDeviceAddress>(srcGpu) - src.address, &copy))
+    {
+        transitionImageLayout(vulkanDevice, cb->commandBuffer, texture, VK_IMAGE_LAYOUT_GENERAL);
+        vulkanDevice->dispatchTable.cmdCopyBufferToImage(cb->commandBuffer, src.buffer, texture->image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
+    }
 }
 
-void gpuCopyFromTexture(GpuCommandBuffer cb, void* destGpu, GpuTexture texture)
+void gpuCopyFromTexture(GpuCommandBuffer cb, void* destGpu, GpuTexture texture, GpuTextureRegion region, GpuTextureLayout layout)
 {
     VulkanDevice* vulkanDevice = cb->device->vulkanDevice;
     Allocation dst = vulkanDevice->findAllocation(reinterpret_cast<VkDeviceAddress>(destGpu));
-
-    VkBufferImageCopy region = {};
-    region.bufferOffset = reinterpret_cast<VkDeviceAddress>(destGpu) - dst.address;
-    region.bufferRowLength = 0;
-    region.bufferImageHeight = 0;
-    region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    region.imageSubresource.mipLevel = 0;
-    region.imageSubresource.baseArrayLayer = 0;
-    region.imageSubresource.layerCount = 1;
-    region.imageOffset = { 0, 0, 0 };
-    region.imageExtent = { texture->desc.dimensions.x, texture->desc.dimensions.y, texture->desc.dimensions.z };
-
-    transitionImageLayout(vulkanDevice, cb->commandBuffer, texture, VK_IMAGE_LAYOUT_GENERAL);
-    vulkanDevice->dispatchTable.cmdCopyImageToBuffer(cb->commandBuffer, texture->image, VK_IMAGE_LAYOUT_GENERAL, dst.buffer, 1, &region);
+    VkBufferImageCopy copy;
+    if (textureCopy(texture, region, layout, reinterpret_cast<VkDeviceAddress>(destGpu) - dst.address, &copy))
+    {
+        transitionImageLayout(vulkanDevice, cb->commandBuffer, texture, VK_IMAGE_LAYOUT_GENERAL);
+        vulkanDevice->dispatchTable.cmdCopyImageToBuffer(cb->commandBuffer, texture->image, VK_IMAGE_LAYOUT_GENERAL, dst.buffer, 1, &copy);
+    }
 }
 
-void gpuBlitTexture(GpuCommandBuffer cb, GpuTexture destTexture, GpuTexture srcTexture)
+void gpuBlitTexture(GpuCommandBuffer cb, GpuTexture destTexture, GpuTexture srcTexture, GpuTextureRegion destRegion, GpuTextureRegion srcRegion, FILTER filter)
 {
     VulkanDevice* vulkanDevice = cb->device->vulkanDevice;
-    VkImageBlit blit = {};
-    blit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    blit.srcSubresource.mipLevel = 0;
-    blit.srcSubresource.baseArrayLayer = 0;
-    blit.srcSubresource.layerCount = 1;
-    blit.srcOffsets[0] = { 0, 0, 0 };
-    blit.srcOffsets[1] = { static_cast<int32_t>(srcTexture->desc.dimensions.x), static_cast<int32_t>(srcTexture->desc.dimensions.y), static_cast<int32_t>(srcTexture->desc.dimensions.z) };
-    blit.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    blit.dstSubresource.mipLevel = 0;
-    blit.dstSubresource.baseArrayLayer = 0;
-    blit.dstSubresource.layerCount = 1;
-    blit.dstOffsets[0] = { 0, 0, 0 };
-    blit.dstOffsets[1] = { static_cast<int32_t>(destTexture->desc.dimensions.x), static_cast<int32_t>(destTexture->desc.dimensions.y), static_cast<int32_t>(destTexture->desc.dimensions.z) };
+    const VkFormatFeatureFlags2 srcFeatures = vulkanDevice->formatFeatures[formatInfo(srcTexture->desc.format).format];
+    const VkFormatFeatureFlags2 destFeatures = vulkanDevice->formatFeatures[formatInfo(destTexture->desc.format).format];
+    if (!(srcFeatures & VK_FORMAT_FEATURE_2_BLIT_SRC_BIT) || !(destFeatures & VK_FORMAT_FEATURE_2_BLIT_DST_BIT))
+    {
+        report("texture not blitted: the device can't blit from %s to %s", formatInfo(srcTexture->desc.format).name, formatInfo(destTexture->desc.format).name);
+        return;
+    }
 
+    // Left out, the layers are as many as both have.
+    const bool matchLayers = srcRegion.layerCount == ALL_LAYERS || destRegion.layerCount == ALL_LAYERS;
+    if (!completeRegion(srcTexture->desc, &srcRegion) || !completeRegion(destTexture->desc, &destRegion))
+    {
+        report("texture not blitted: a region isn't inside its texture");
+        return;
+    }
+    if (matchLayers)
+    {
+        srcRegion.layerCount = destRegion.layerCount = std::min(srcRegion.layerCount, destRegion.layerCount);
+    }
+
+    const auto corners = [](const GpuTextureRegion& region, VkOffset3D* offsets)
+    {
+        offsets[0] = { static_cast<int32_t>(region.offset.x), static_cast<int32_t>(region.offset.y), static_cast<int32_t>(region.offset.z) };
+        offsets[1] = { static_cast<int32_t>(region.offset.x + region.size.x), static_cast<int32_t>(region.offset.y + region.size.y), static_cast<int32_t>(region.offset.z + region.size.z) };
+    };
+    VkImageBlit blit = {};
+    blit.srcSubresource = { formatAspect(srcTexture->desc.format), srcRegion.mip, srcRegion.baseLayer, srcRegion.layerCount };
+    blit.dstSubresource = { formatAspect(destTexture->desc.format), destRegion.mip, destRegion.baseLayer, destRegion.layerCount };
+    corners(srcRegion, blit.srcOffsets);
+    corners(destRegion, blit.dstOffsets);
+
+    const bool linear = filter == FILTER_LINEAR && (srcFeatures & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT) &&
+                        formatAspect(srcTexture->desc.format) == VK_IMAGE_ASPECT_COLOR_BIT;
     transitionImageLayout(vulkanDevice, cb->commandBuffer, srcTexture, VK_IMAGE_LAYOUT_GENERAL);
     transitionImageLayout(vulkanDevice, cb->commandBuffer, destTexture, VK_IMAGE_LAYOUT_GENERAL);
     vulkanDevice->dispatchTable.cmdBlitImage(
@@ -2755,7 +3267,7 @@ void gpuBlitTexture(GpuCommandBuffer cb, GpuTexture destTexture, GpuTexture srcT
         VK_IMAGE_LAYOUT_GENERAL,
         1,
         &blit,
-        VK_FILTER_NEAREST);
+        linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
 }
 
 // Every stage that can read descriptors or acceleration structures.
@@ -2788,7 +3300,7 @@ void gpuSetActiveTextureHeapPtr(GpuCommandBuffer cb, void* ptrGpu)
         auto rwPatchedDescriptorDataGpu = gpuHostToDevicePointer(device, vulkanDevice->rwPatchedDescriptorDataCpu);
 
         PatchDescriptorsData patchData = {};
-        patchData.numDescriptors = static_cast<uint32_t>((alloc.size - (address - alloc.address)) / sizeof(GpuTextureDescriptor));
+        patchData.numDescriptors = static_cast<uint32_t>(std::min<VkDeviceSize>((alloc.size - (address - alloc.address)) / sizeof(GpuTextureDescriptor), vulkanDevice->descriptorCount));
         patchData.descriptorSize = vulkanDevice->descriptorBufferProperties.sampledImageDescriptorSize;
         patchData.rwDescriptorSize = vulkanDevice->descriptorBufferProperties.storageImageDescriptorSize;
         patchData.descriptors = static_cast<Descriptor*>(ptrGpu);
@@ -2815,8 +3327,7 @@ void gpuSetActiveTextureHeapPtr(GpuCommandBuffer cb, void* ptrGpu)
         vulkanDevice->dispatchTable.cmdBindPipeline(cb->commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, vulkanDevice->patchDescriptorsPipeline->pipeline);
         vulkanDevice->dispatchTable.cmdPushConstants(cb->commandBuffer, computeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(patchData), &patchData);
 
-        assert(vulkanDevice->descriptorCount >= 16 && vulkanDevice->descriptorCount % 16 == 0);
-        vulkanDevice->dispatchTable.cmdDispatch(cb->commandBuffer, vulkanDevice->descriptorCount / 16, 1, 1);
+        vulkanDevice->dispatchTable.cmdDispatch(cb->commandBuffer, (patchData.numDescriptors + 15) / 16, 1, 1);
 
         // Make the patched descriptors visible to every shader stage that
         // reads them (not just compute: draws read them too).
@@ -3174,6 +3685,17 @@ void gpuDispatchIndirect(GpuCommandBuffer cb, void* dataGpu, void* gridDimension
         reinterpret_cast<VkDeviceAddress>(gridDimensionsGpu) - grid.address);
 }
 
+// What a render pass draws to in the texture.
+static VkImageView attachmentView(GpuTexture target)
+{
+    if (target->attachmentView == VK_NULL_HANDLE)
+    {
+        report("a render pass can't draw to the %s texture (%s): it needs USAGE_COLOR_ATTACHMENT or USAGE_DEPTH_STENCIL_ATTACHMENT",
+               textureTypeNames[target->desc.type], formatInfo(target->desc.format).name);
+    }
+    return target->attachmentView;
+}
+
 void gpuBeginRenderPass(GpuCommandBuffer cb, GpuRenderPassDesc desc)
 {
     VulkanDevice* vulkanDevice = cb->device->vulkanDevice;
@@ -3202,7 +3724,7 @@ void gpuBeginRenderPass(GpuCommandBuffer cb, GpuRenderPassDesc desc)
     {
         VkRenderingAttachmentInfo colorAttachment = {};
         colorAttachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-        colorAttachment.imageView = colorTarget->view;
+        colorAttachment.imageView = attachmentView(colorTarget);
         colorAttachment.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
         colorAttachment.loadOp = loadOp;
         colorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -3212,7 +3734,7 @@ void gpuBeginRenderPass(GpuCommandBuffer cb, GpuRenderPassDesc desc)
         if (at < desc.resolveTargets.size() && desc.resolveTargets[at] != nullptr)
         {
             colorAttachment.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
-            colorAttachment.resolveImageView = desc.resolveTargets[at]->view;
+            colorAttachment.resolveImageView = attachmentView(desc.resolveTargets[at]);
             colorAttachment.resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL;
             colorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
         }
@@ -3223,7 +3745,7 @@ void gpuBeginRenderPass(GpuCommandBuffer cb, GpuRenderPassDesc desc)
     if (desc.depthStencilTarget != nullptr)
     {
         depthAttachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-        depthAttachment.imageView = desc.depthStencilTarget->view;
+        depthAttachment.imageView = attachmentView(desc.depthStencilTarget);
         depthAttachment.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
         depthAttachment.loadOp = loadOp;
         depthAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -3487,8 +4009,7 @@ static void destroySwapchainResources(GpuSwapchain swapchain)
     }
     for (auto image : swapchain->images)
     {
-        releasePatchSlots(vulkanDevice, image);
-        vulkanDevice->dispatchTable.destroyImageView(image->view, nullptr);
+        destroyViews(vulkanDevice, image);
         delete image;
     }
     swapchain->images.clear();

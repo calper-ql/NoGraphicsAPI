@@ -14,8 +14,11 @@ struct alignas(16) Tint
 struct alignas(16) ComputeData
 {
     uint2 imageSize;
-    uint srcTexture;
-    uint dstTexture;
+
+    // Indices into the texture heap. Their types say what is there, so the
+    // shader can use them as the textures themselves.
+    Tex2D srcTexture;
+    RWTex2D dstTexture;
 
     // A regular buffer attached by pointer: the shader dereferences `tints`
     // directly (a GPU address), no descriptor binding involved.

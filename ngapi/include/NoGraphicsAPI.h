@@ -12,13 +12,10 @@
 
 #define AccelerationStructure uint64_t
 
-[[vk::binding(0, 0)]]
-Texture2D<float4> textureHeap[];
-
-[[vk::binding(0, 1)]]
-RWTexture2D<float4> rwTextureHeap[];
-
 #endif
+
+// The texture heap, and typed indices into it: Tex2D, Tex3D, RWTex2D, ...
+#include "Texture.h"
 
 // Software samplers: plain-data sampler state with shader-code filtering.
 #include "Sampler.h"

@@ -197,7 +197,7 @@ struct alignas(16) VertexData
 
 struct alignas(16) PixelData
 {
-    uint texture;
+    Tex2D texture; // see Textures below
 };
 ```
 ### Vertex Shader
@@ -218,7 +218,7 @@ VertexOut main(uint vertexId: SV_VertexID, VertexData *data, PixelData *_)
 ```
 ### Pixel Shader
 ```cpp
-STATIC_SAMPLER(aniso16Wrap, LINEAR, LINEAR, LINEAR, WRAP, WRAP, 16)
+STATIC_SAMPLER(aniso16Wrap, LINEAR, LINEAR, LINEAR, WRAP, WRAP, WRAP, 16, TRANSPARENT_BLACK, COMPARE_NONE, 0.0, 0.0, LOD_UNBOUNDED)
 
 struct PixelIn
 {
@@ -234,10 +234,125 @@ struct PixelOut
 PixelOut main(PixelIn pixel, VertexData* _, PixelData* data)
 {
     PixelOut out;
-    out.color = aniso16Wrap().Sample(textureHeap[data->texture], pixel.uv);
+    out.color = aniso16Wrap().Sample(data->texture, pixel.uv);
     return out;
 }
 ```
+
+## Textures
+
+Every texture a shader uses is in one heap, whatever its type, and shaders know
+it by its index there. `Tex2D`, `Tex3D` and the like are such an index, 4 bytes,
+that also says what is at it. Put them in the data a shader is given:
+
+```cpp
+struct alignas(16) FogData
+{
+    Tex2D albedo;
+    Tex3D fog;      // read
+    RWTex3D fogOut; // written
+};
+```
+
+`gpuSetHeapTexture` puts a texture in the heap and returns its index:
+
+```cpp
+auto heap = static_cast<GpuTextureDescriptor*>(gpuMalloc(device, 1024 * sizeof(GpuTextureDescriptor), MEMORY_DESCRIPTOR));
+
+data->albedo = gpuSetHeapTexture<Tex2D>(heap, 0, albedo);
+data->fog = gpuSetHeapTexture<Tex3D>(heap, 1, fog);
+data->fogOut = gpuSetHeapTexture<RWTex3D>(heap, 2, nextFog);
+
+gpuSetActiveTextureHeapPtr(commandBuffer, gpuHostToDevicePointer(device, heap));
+```
+
+In a shader the index is the texture. Using one as another type, or with the
+wrong number of coordinates, doesn't compile:
+
+```cpp
+float4 a = aniso16Wrap().Sample(data->albedo, uv); // filtered
+float4 b = data->fog[cell];                        // one texel, of mip 0
+float4 c = data->fog.Load(int4(cell, mip));        // one texel, of any mip
+data->fogOut[cell] = b + c;
+```
+
+| Texture | `dimensions` | Read as | Written as |
+| --- | --- | --- | --- |
+| `TEXTURE_1D` | `{ w }` | `Tex1D` | `RWTex1D` |
+| `TEXTURE_2D` | `{ w, h }` | `Tex2D` | `RWTex2D` |
+| `TEXTURE_3D` | `{ w, h, d }` | `Tex3D` | `RWTex3D` |
+| `TEXTURE_CUBE` | `{ w, w }` | `TexCube` | `RWTex2DArray`, a face per layer |
+| `TEXTURE_1D_ARRAY` | `{ w }`, and `layerCount` | `Tex1DArray` | `RWTex1DArray` |
+| `TEXTURE_2D_ARRAY` | `{ w, h }`, and `layerCount` | `Tex2DArray` | `RWTex2DArray` |
+| `TEXTURE_CUBE_ARRAY` | `{ w, w }`, and `layerCount`, 6 per cube | `TexCubeArray` | `RWTex2DArray` |
+
+Integer formats have types of their own: `Tex2DUint`, `RWTex3DInt` and so on.
+
+### Creating one, with its mips
+
+```cpp
+GpuTextureDesc desc = {
+    .type = TEXTURE_3D,
+    .dimensions = { 128, 128, 64 },
+    .mipCount = ALL_MIPS,
+    .format = FORMAT_RGBA16_FLOAT,
+    .usage = USAGE_SAMPLED | USAGE_TRANSFER_DST | USAGE_TRANSFER_SRC
+};
+GpuTextureSizeAlign size = gpuTextureSizeAlign(device, desc);
+GpuTexture fog = gpuCreateTexture(device, desc, gpuMalloc(device, size.size, size.align, MEMORY_GPU));
+
+// `upload` is a GPU pointer to gpuTextureDataSize(desc) bytes, tightly packed.
+gpuCopyToTexture(commandBuffer, upload, fog);
+
+// Each mip from the one before.
+for (uint8_t mip = 1; mip < gpuMipCount(desc.dimensions); mip++)
+{
+    const uint8_t previous = mip - 1;
+    gpuBarrier(commandBuffer, STAGE_TRANSFER, STAGE_TRANSFER);
+    gpuBlitTexture(commandBuffer, fog, fog, { .mip = mip }, { .mip = previous }, FILTER_LINEAR);
+}
+gpuBarrier(commandBuffer, STAGE_TRANSFER, STAGE_COMPUTE);
+```
+
+`gpuCopyToTexture`, `gpuCopyFromTexture` and `gpuBlitTexture` take a
+`GpuTextureRegion`: a mip, layers, and a box in them. Any part left out means
+all there is, so `{ .mip = 2 }` is the whole of mip 2 and
+`{ .baseLayer = 3, .layerCount = 1 }` a cube's fourth face.
+
+### Views
+
+A `GpuViewDesc` puts part of a texture in the heap, or shows it as something
+else:
+
+```cpp
+gpuSetHeapTexture<Tex2D>(heap, 3, cube, { .baseLayer = 4 });                // one face
+gpuSetHeapTexture<RWTex3D>(heap, 4, fog, { .baseMip = 1 });                 // one mip, to write
+gpuSetHeapTexture<Tex2D>(heap, 5, albedo, { .format = FORMAT_RGBA8_SRGB }); // UNORM read as sRGB
+```
+
+A format can only change between a `_UNORM` and its `_SRGB` twin. Few devices
+write to sRGB formats; write to them through the `_UNORM` one.
+
+### When something isn't possible
+
+`gpuTextureSupported(device, desc)` says whether the device has such a texture;
+`gpuCreateTexture` returns `nullptr` if not. That and any other mistake, such as
+a view of a mip that isn't there, is explained on `stderr`, and nothing is done.
+A refused view leaves its heap entry empty, and shaders must not use an empty
+entry: that can crash the program or lose the device.
+
+### The heap
+
+The heap holds 65,536 textures. `gpuCreateDevice(0, { .textureHeapSize = n })`
+changes that, up to what the device allows.
+
+Plain `uint` indices work too, with `textureHeap[i]`, `textureHeap3D[i]`,
+`rwTextureHeap[i]` and so on, but nothing then checks that the heap's name
+matches the texture. An index that differs between neighbouring pixels or
+threads, as with a material per triangle, must also be marked:
+`textureHeap[NonUniformResourceIndex(i)]`. `Tex2D` and the like do that
+themselves. The full list is in
+[`ngapi/include/Texture.h`](ngapi/include/Texture.h).
 
 ## Samplers
 
@@ -252,9 +367,9 @@ creates (and deduplicates) at pipeline creation. Two forms:
 //             name         min     mag     mip     U     V     W     aniso  border             compare       bias minLod maxLod
 STATIC_SAMPLER(aniso16Wrap, LINEAR, LINEAR, LINEAR, WRAP, WRAP, WRAP, 16,    TRANSPARENT_BLACK, COMPARE_NONE, 0.0, 0.0,   LOD_UNBOUNDED)
 
-float4 color = aniso16Wrap().Sample(textureHeap[t], uv);          // implicit lod (pixel shaders)
-float4 level = aniso16Wrap().SampleLevel(textureHeap[t], uv, 2);  // explicit lod
-float shadow = aniso16Wrap().SampleCmp(textureHeap[s], uv, ref);  // needs a COMPARE_* op
+float4 color = aniso16Wrap().Sample(data->albedo, uv);          // implicit lod (pixel shaders)
+float4 level = aniso16Wrap().SampleLevel(data->albedo, uv, 2);  // explicit lod
+float shadow = lessEqual().SampleCmp(data->shadowMap, uv, ref); // needs a COMPARE_* op
 ```
 
 **Inline, anywhere in shader code** (same fields minus the three lod values,
@@ -262,7 +377,7 @@ which stay at their defaults — bias 0, unclamped):
 
 ```cpp
 HwSampler sampler = INLINE_SAMPLER(LINEAR, LINEAR, NEAREST, CLAMP, CLAMP, CLAMP, 1, TRANSPARENT_BLACK, COMPARE_NONE);
-float4 color = sampler.SampleLevel(textureHeap[t], uv, 0);
+float4 color = sampler.SampleLevel(data->albedo, uv, 0);
 ```
 
 The fields, in order:
@@ -293,6 +408,7 @@ for `INLINE_SAMPLER` — then creates the `VkSampler`, and rewires the
 declaration to its heap slot. No sidecar metadata, no new API calls, and the
 slot folds to a literal in the compiled pipeline. See
 [`ngapi/include/Sampler.h`](ngapi/include/Sampler.h).
+
 ## Multithreading
 
 Resource creation/destruction, pipeline creation and queue operations
