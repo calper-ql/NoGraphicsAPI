@@ -290,6 +290,7 @@ namespace
             ok = ok && submission.family == setup.family[k] && submission.index == setup.index[k] && submission.waits.empty();
         }
         check(ok, "the right queue for each kind");
+        check(log.mostSignals == 1, "the library's own signal comes before the app's, in a batch of its own");
 
         const auto unused = std::make_unique<Texel>(device);
         ok = setup.sharedBuffers ? log.ownBuffers == 0 && log.sharedBuffers > 0 : log.sharedBuffers == 0 && log.ownBuffers > 0;

@@ -4208,9 +4208,8 @@ static VkResult submitToQueue(VulkanDevice* vulkanDevice, DeviceQueue* queue, Su
     {
         submission.waits.push_back(semaphoreSubmitInfo(other->progress, at));
     }
-    // First, so that who waits for one of the others finds the work done (takeFinished).
     const uint64_t progress = queue->submitted + 1;
-    submission.signals.insert(submission.signals.begin(), semaphoreSubmitInfo(queue->progress, progress));
+    const VkSemaphoreSubmitInfo progressInfo = semaphoreSubmitInfo(queue->progress, progress);
 
     std::vector<VkCommandBufferSubmitInfo> commandBufferInfos;
     commandBufferInfos.reserve(submission.commandBuffers.size());
@@ -4218,18 +4217,22 @@ static VkResult submitToQueue(VulkanDevice* vulkanDevice, DeviceQueue* queue, Su
     {
         commandBufferInfos.push_back({ .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = commandBuffer });
     }
-    VkSubmitInfo2 submitInfo = {};
-    submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
-    submitInfo.waitSemaphoreInfoCount = static_cast<uint32_t>(submission.waits.size());
-    submitInfo.pWaitSemaphoreInfos = submission.waits.data();
-    submitInfo.commandBufferInfoCount = static_cast<uint32_t>(commandBufferInfos.size());
-    submitInfo.pCommandBufferInfos = commandBufferInfos.data();
-    submitInfo.signalSemaphoreInfoCount = static_cast<uint32_t>(submission.signals.size());
-    submitInfo.pSignalSemaphoreInfos = submission.signals.data();
+    // Who waits for one of the submission's signals has to find the work done (takeFinished), so
+    // `progress` comes before them. Vulkan orders the signals of two batches, but not those of one.
+    VkSubmitInfo2 batches[2] = {};
+    batches[0].sType = batches[1].sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+    batches[0].waitSemaphoreInfoCount = static_cast<uint32_t>(submission.waits.size());
+    batches[0].pWaitSemaphoreInfos = submission.waits.data();
+    batches[0].commandBufferInfoCount = static_cast<uint32_t>(commandBufferInfos.size());
+    batches[0].pCommandBufferInfos = commandBufferInfos.data();
+    batches[0].signalSemaphoreInfoCount = 1;
+    batches[0].pSignalSemaphoreInfos = &progressInfo;
+    batches[1].signalSemaphoreInfoCount = static_cast<uint32_t>(submission.signals.size());
+    batches[1].pSignalSemaphoreInfos = submission.signals.data();
     if (result == VK_SUCCESS)
     {
         // Nothing is given to a lost device, which leaves what it had been given undefined.
-        result = vulkanDevice->lost ? VK_ERROR_DEVICE_LOST : vulkanDevice->dispatchTable.queueSubmit2(queue->queue, 1, &submitInfo, VK_NULL_HANDLE);
+        result = vulkanDevice->lost ? VK_ERROR_DEVICE_LOST : vulkanDevice->dispatchTable.queueSubmit2(queue->queue, submission.signals.empty() ? 1 : 2, batches, VK_NULL_HANDLE);
     }
 
     if (result != VK_SUCCESS)

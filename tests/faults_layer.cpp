@@ -151,8 +151,9 @@ namespace
 
     VKAPI_ATTR VkDeviceAddress VKAPI_CALL bufferAddress(VkDevice device, const VkBufferDeviceAddressInfo* info)
     {
-        faults.lastBuffer = nextDevice<PFN_vkGetBufferDeviceAddress>("vkGetBufferDeviceAddress")(device, info) + faults.addressOffset;
-        return faults.lastBuffer;
+        const VkDeviceAddress address = nextDevice<PFN_vkGetBufferDeviceAddress>("vkGetBufferDeviceAddress")(device, info) + faults.addressOffset;
+        faults.lastBuffer = address;
+        return address;
     }
 
     VKAPI_ATTR VkResult VKAPI_CALL deviceExtensions(VkPhysicalDevice device, const char* layer, uint32_t* count, VkExtensionProperties* properties)

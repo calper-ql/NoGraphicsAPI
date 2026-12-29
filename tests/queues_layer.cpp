@@ -228,7 +228,16 @@ namespace
                 }
                 return result;
             };
-            theLog.submissions.push_back({ queue->family, queue->index, info.commandBufferInfoCount, semaphores(queue->held.back().waits), semaphores(queue->held.back().signals) });
+            const std::vector<QueuesLayerLog::Semaphore> signals = semaphores(queue->held.back().signals);
+            theLog.mostSignals = std::max(theLog.mostSignals, info.signalSemaphoreInfoCount);
+            if (i > 0 && info.waitSemaphoreInfoCount == 0 && info.commandBufferInfoCount == 0)
+            {
+                // Only signals after what comes before it: a part of that to who reads the log.
+                std::vector<QueuesLayerLog::Semaphore>& all = theLog.submissions.back().signals;
+                all.insert(all.end(), signals.begin(), signals.end());
+                continue;
+            }
+            theLog.submissions.push_back({ queue->family, queue->index, info.commandBufferInfoCount, semaphores(queue->held.back().waits), signals });
         }
         if (fence != VK_NULL_HANDLE || (!waiting.empty() && !families.mix))
         {
