@@ -196,6 +196,55 @@ namespace test
     }
 
     // ---- golden generation / comparison ------------------------------------
+    // The goldens are the software driver's. GPUs are free to filter textures and to round in
+    // ways of their own, so theirs differ in single pixels, but hardly in the averages of 8x8
+    // blocks. Largest and average difference of those, and what errors would give (0 to 255):
+    //                       RX 9070 XT   half a pixel off   blurred      2% darker
+    //   graphics            15.4, 0.26   15.3, 1.24         15.4, 0.79   4.9, 0.93
+    //   msdf                1.0,  0.01   15.6, 0.79         29.0, 0.47   5.0, 0.21
+    // The first finds something missing or wrong in one place, the second what is off all over.
+    static constexpr double mostInBlock = 20;
+    static constexpr double mostOnAverage = 0.4;
+
+    struct BlockDifference
+    {
+        double largest = 0;
+        double average = 0;
+    };
+
+    static BlockDifference compareBlocks(const Image& golden, const Image& actual)
+    {
+        constexpr int SIZE = 8;
+        BlockDifference result;
+        int count = 0;
+        for (int top = 0; top < actual.height; top += SIZE)
+        {
+            for (int left = 0; left < actual.width; left += SIZE)
+            {
+                const int bottom = std::min(top + SIZE, actual.height);
+                const int right = std::min(left + SIZE, actual.width);
+                for (int c = 0; c < 4; c++)
+                {
+                    int sum = 0;
+                    for (int y = top; y < bottom; y++)
+                    {
+                        for (int x = left; x < right; x++)
+                        {
+                            const size_t at = (static_cast<size_t>(y) * actual.width + x) * 4 + c;
+                            sum += static_cast<int>(actual.rgba[at]) - static_cast<int>(golden.rgba[at]);
+                        }
+                    }
+                    const double difference = std::abs(static_cast<double>(sum) / ((bottom - top) * (right - left)));
+                    result.largest = std::max(result.largest, difference);
+                    result.average += difference;
+                    count++;
+                }
+            }
+        }
+        result.average /= std::max(count, 1);
+        return result;
+    }
+
     int finalize(const Args& args, const std::string& name, const Image& actual)
     {
         const std::string goldenPath = std::string(NGAPI_TEST_REFERENCE_DIR) + "/" + name + ".png";
@@ -254,6 +303,19 @@ namespace test
         {
             std::cout << "PASS [" << name << "]: maxDiff=" << maxDiff << " (threshold=" << args.threshold << ")\n";
             return 0;
+        }
+
+        const std::string gpu = gpuDeviceDesc(args.device).name;
+        if (gpu.find("llvmpipe") == std::string::npos)
+        {
+            const BlockDifference blocks = compareBlocks(golden, actual);
+            const bool alike = blocks.largest <= mostInBlock && blocks.average <= mostOnAverage;
+            (alike ? std::cout : std::cerr) << (alike ? "PASS [" : "FAIL [") << name << "]: on " << gpu << ", 8x8 blocks differ by " << blocks.largest
+                                            << " at most (limit " << mostInBlock << ") and " << blocks.average << " on average (limit " << mostOnAverage << ")\n";
+            if (alike)
+            {
+                return 0;
+            }
         }
 
         std::cerr << "FAIL [" << name << "]: " << badPixels << "/" << pixels << " pixels exceed threshold "

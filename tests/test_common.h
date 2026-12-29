@@ -53,8 +53,10 @@ namespace test
     // Copies an RGBA8_UNORM texture back to CPU memory (texture must allow TRANSFER_SRC).
     Image readbackRGBA8(GpuDevice device, GpuQueue queue, GpuTexture texture, uint32_t width, uint32_t height);
 
-    // Generate-or-compare against tests/reference/<name>.png. Returns a process exit
-    // code: 0 = pass (or golden generated), non-zero = mismatch / missing golden / error.
+    // Generate-or-compare against tests/reference/<name>.png: pixel by pixel on the software
+    // driver, and by the averages of 8x8 blocks on a GPU whose pixels differ. Before
+    // gpuDestroyInstance(). Returns a process exit code: 0 = pass (or golden generated),
+    // non-zero = mismatch / missing golden / error.
     // On mismatch, writes <name>_actual.png and <name>_diff.png in the current directory.
     int finalize(const Args& args, const std::string& name, const Image& actual);
 } // namespace test
