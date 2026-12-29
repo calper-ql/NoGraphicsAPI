@@ -14,6 +14,7 @@ namespace ngapi
     struct Window
     {
         GLFWwindow* handle = nullptr;
+        GpuSurface surface = nullptr;
         std::array<bool, static_cast<size_t>(Key::Count)> down{};
         std::array<bool, static_cast<size_t>(Key::Count)> pressed{};
     };
@@ -77,15 +78,21 @@ namespace ngapi
         glfwSetWindowSize(window->handle, width, height);
     }
 
+    // So that the swapchain has the window's size where the surface doesn't report it (Wayland).
+    static void updateSurfaceSize(Window* window)
+    {
+        int width = 0, height = 0;
+        glfwGetFramebufferSize(window->handle, &width, &height);
+        gpuSetSurfaceSize(window->surface, static_cast<uint32_t>(width), static_cast<uint32_t>(height));
+    }
+
     GpuSurface createSurface(Window* window)
     {
         VkSurfaceKHR surface = VK_NULL_HANDLE;
         glfwCreateWindowSurface(static_cast<VkInstance>(gpuVulkanInstance()), window->handle, nullptr, &surface);
-        // Pass the framebuffer size so the swapchain sizes correctly where the
-        // surface does not report its own extent (Wayland).
-        int fbWidth = 0, fbHeight = 0;
-        glfwGetFramebufferSize(window->handle, &fbWidth, &fbHeight);
-        return gpuCreateSurface(surface, static_cast<uint32_t>(fbWidth), static_cast<uint32_t>(fbHeight));
+        window->surface = gpuCreateSurface(surface);
+        updateSurfaceSize(window);
+        return window->surface;
     }
 
     void destroySurface(Window* window, GpuSurface surface)
@@ -95,11 +102,13 @@ namespace ngapi
         VkSurfaceKHR vkSurface = static_cast<VkSurfaceKHR>(gpuVulkanSurface(surface));
         vkDestroySurfaceKHR(static_cast<VkInstance>(gpuVulkanInstance()), vkSurface, nullptr);
         gpuDestroySurface(surface);
+        window->surface = nullptr;
     }
 
     void pollEvents(Window* window)
     {
         glfwPollEvents();
+        updateSurfaceSize(window);
         for (size_t i = 0; i < window->down.size(); i++)
         {
             bool now = glfwGetKey(window->handle, toGlfwKey(static_cast<Key>(i))) == GLFW_PRESS;

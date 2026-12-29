@@ -353,6 +353,47 @@ namespace
 
         gpuWaitSemaphore(frames.semaphore, frames.frame);
         gpuDestroySwapchain(frames.swapchain);
+
+        // Where only the window knows its size, and nothing gets OUT_OF_DATE when it changes.
+        const auto size = [&]
+        {
+            const uint3 dimensions = gpuSwapchainDesc(frames.swapchain).dimensions;
+            return std::to_string(dimensions.x) + " x " + std::to_string(dimensions.y);
+        };
+        faults->sizeUnknown = true;
+        frames.swapchain = create();
+        check(size() == "64 x 64", "a surface that doesn't report its size has the window's");
+        bool followed = true;
+        for (int width : { 100, 40, 64 })
+        {
+            ngapi::resizeWindow(window, width, 64);
+            for (int i = 0; i < 100 && size() != std::to_string(width) + " x 64"; i++)
+            {
+                frames.draw(1);
+            }
+            followed = followed && size() == std::to_string(width) + " x 64";
+        }
+        check(followed && messages.empty(), "  and follows it");
+        before = faults->swapchainsCreated;
+        frames.draw(5);
+        check(faults->swapchainsCreated == before, "  without being rebuilt when it stays the same");
+        gpuSetSurfaceSize(surface, 50, 30);
+        check(gpuSwapchainImage(frames.swapchain) != nullptr && size() == "50 x 30" && faults->swapchainsCreated == before + 1, "  the next image has the new size");
+        gpuPresent(frames.swapchain, frames.semaphore, frames.frame);
+        gpuSetSurfaceSize(surface, 0, 0);
+        check(gpuSwapchainImage(frames.swapchain) != nullptr && size() == "50 x 30", "  and keeps it while there is no other");
+        gpuPresent(frames.swapchain, frames.semaphore, frames.frame);
+        faults->sizeUnknown = false;
+        gpuSetSurfaceSize(nullptr, 1, 1);
+        gpuWaitSemaphore(frames.semaphore, frames.frame);
+        gpuDestroySwapchain(frames.swapchain);
+        frames.swapchain = create();
+        before = faults->swapchainsCreated;
+        gpuSetSurfaceSize(surface, 50, 30);
+        frames.draw(5);
+        check(size() == "64 x 64" && faults->swapchainsCreated == before, "a surface that reports its size has that one");
+        gpuWaitSemaphore(frames.semaphore, frames.frame);
+        gpuDestroySwapchain(frames.swapchain);
         gpuDestroySemaphore(frames.semaphore);
         gpuDestroyQueue(queue);
     }

@@ -585,11 +585,13 @@ struct GpuAccelerationStructureDesc
 #ifdef GPU_EXPOSE_INTERNAL
 void* gpuVulkanInstance();
 #ifdef GPU_SURFACE_EXTENSION
-// fallbackWidth/Height: the window's framebuffer size in pixels. Used as the
-// swapchain's desired extent when the surface does not report its own size
-// (e.g. Wayland, where currentExtent is 0xFFFFFFFF); ignored otherwise. Pass 0
-// (the default) if unknown — the swapchain then uses the backend default size.
-GpuSurface gpuCreateSurface(void* vulkanSurface, uint32_t fallbackWidth = 0, uint32_t fallbackHeight = 0);
+// width/height: the window's framebuffer size in pixels, for surfaces that don't
+// know it themselves (on Wayland); ignored otherwise. 0 (the default) if unknown:
+// the swapchain then has a default size.
+GpuSurface gpuCreateSurface(void* vulkanSurface, uint32_t width = 0, uint32_t height = 0);
+// When the window's size changes, or in every frame: the next gpuSwapchainImage has
+// the new one. From any thread. (platform's pollEvents does this for its windows.)
+void gpuSetSurfaceSize(GpuSurface surface, uint32_t width, uint32_t height);
 void* gpuVulkanSurface(GpuSurface surface);
 void gpuDestroySurface(GpuSurface surface);
 #endif // GPU_SURFACE_EXTENSION

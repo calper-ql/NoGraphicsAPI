@@ -13,6 +13,7 @@ namespace ngapi
     struct Window
     {
         SDL_Window* handle = nullptr;
+        GpuSurface surface = nullptr;
         bool closeRequested = false;
         std::array<bool, static_cast<size_t>(Key::Count)> down{};
         std::array<bool, static_cast<size_t>(Key::Count)> pressed{};
@@ -74,15 +75,21 @@ namespace ngapi
         SDL_SetWindowSize(window->handle, width, height);
     }
 
+    // So that the swapchain has the window's size where the surface doesn't report it (Wayland).
+    static void updateSurfaceSize(Window* window)
+    {
+        int width = 0, height = 0;
+        SDL_GetWindowSizeInPixels(window->handle, &width, &height);
+        gpuSetSurfaceSize(window->surface, static_cast<uint32_t>(width), static_cast<uint32_t>(height));
+    }
+
     GpuSurface createSurface(Window* window)
     {
         VkSurfaceKHR surface = VK_NULL_HANDLE;
         SDL_Vulkan_CreateSurface(window->handle, static_cast<VkInstance>(gpuVulkanInstance()), nullptr, &surface);
-        // Pass the framebuffer size so the swapchain sizes correctly where the
-        // surface does not report its own extent (Wayland).
-        int fbWidth = 0, fbHeight = 0;
-        SDL_GetWindowSizeInPixels(window->handle, &fbWidth, &fbHeight);
-        return gpuCreateSurface(surface, static_cast<uint32_t>(fbWidth), static_cast<uint32_t>(fbHeight));
+        window->surface = gpuCreateSurface(surface);
+        updateSurfaceSize(window);
+        return window->surface;
     }
 
     void destroySurface(Window* window, GpuSurface surface)
@@ -90,6 +97,7 @@ namespace ngapi
         VkSurfaceKHR vkSurface = static_cast<VkSurfaceKHR>(gpuVulkanSurface(surface));
         SDL_Vulkan_DestroySurface(static_cast<VkInstance>(gpuVulkanInstance()), vkSurface, nullptr);
         gpuDestroySurface(surface);
+        window->surface = nullptr;
     }
 
     void pollEvents(Window* window)
@@ -123,6 +131,7 @@ namespace ngapi
                 }
             }
         }
+        updateSurfaceSize(window);
     }
 
     bool shouldClose(Window* window)

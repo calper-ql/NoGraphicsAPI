@@ -297,7 +297,9 @@ the header:
 ```
 
 `gpuVulkanInstance()` returns the `VkInstance` to make the `VkSurfaceKHR` with,
-and `gpuCreateSurface(surface, width, height)` takes it from there.
+and `gpuCreateSurface(surface, width, height)` takes it from there. When the
+window's size changes, or in every frame, `gpuSetSurfaceSize(surface, width,
+height)` passes it on: on Wayland, only the window knows it.
 [`platform/`](../platform/) does this for GLFW and SDL3.
 
 ```cpp

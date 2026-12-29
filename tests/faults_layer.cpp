@@ -108,6 +108,12 @@ namespace
         {
             capabilities->currentExtent = capabilities->minImageExtent = capabilities->maxImageExtent = { 0, 0 };
         }
+        else if (faults.sizeUnknown)
+        {
+            capabilities->currentExtent = { UINT32_MAX, UINT32_MAX };
+            capabilities->minImageExtent = { 1, 1 };
+            capabilities->maxImageExtent = { 16384, 16384 };
+        }
         return result;
     }
 

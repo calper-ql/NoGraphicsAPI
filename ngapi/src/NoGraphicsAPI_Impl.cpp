@@ -214,17 +214,16 @@ struct GpuSurface_T
     VkSurfaceKHR surface = VK_NULL_HANDLE;
     std::vector<FORMAT> formats;
     GpuDevice device;
-    // Window framebuffer size (pixels), used as the swapchain's desired extent
-    // on platforms whose surface does not report its own size (Wayland). 0 = unknown.
-    uint32_t fallbackWidth = 0;
-    uint32_t fallbackHeight = 0;
+    // The window's framebuffer size in pixels, for swapchains of surfaces that don't
+    // report their own (Wayland). 0: unknown.
+    std::atomic<VkExtent2D> size = VkExtent2D{ 0, 0 };
 };
 struct GpuSwapchain_T
 {
     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
     // Kept so the swapchain can be rebuilt in place when the window system
     // retires it (resize, scale change, ...).
-    VkSurfaceKHR surface = VK_NULL_HANDLE;
+    GpuSurface surface = nullptr;
     VkQueue presentQueue = VK_NULL_HANDLE;
     uint32_t presentFamily = 0;
     static constexpr uint32_t noImage = UINT32_MAX;
@@ -234,9 +233,9 @@ struct GpuSwapchain_T
     GpuTextureDesc desc = {};
     std::vector<GpuTexture> images;
     std::vector<VkSemaphore> presentSemaphores;
-    // Desired extent when the surface does not report its own size (Wayland).
-    uint32_t fallbackWidth = 0;
-    uint32_t fallbackHeight = 0;
+    // The surface's size this was built with, if that is up to us (Wayland).
+    bool sizeIsOurs = false;
+    VkExtent2D builtSize = { 0, 0 };
     // As asked for by the app, for every rebuild.
     uint32_t minImages = 0;
     PRESENT_MODE presentMode = PRESENT_MODE_MAILBOX;
@@ -2091,12 +2090,19 @@ void* gpuVulkanInstance()
 }
 
 #ifdef GPU_SURFACE_EXTENSION
-GpuSurface gpuCreateSurface(void* vulkanSurface, uint32_t fallbackWidth, uint32_t fallbackHeight)
+GpuSurface gpuCreateSurface(void* vulkanSurface, uint32_t width, uint32_t height)
 {
     auto surface = new GpuSurface_T{ static_cast<VkSurfaceKHR>(vulkanSurface), {} };
-    surface->fallbackWidth = fallbackWidth;
-    surface->fallbackHeight = fallbackHeight;
+    gpuSetSurfaceSize(surface, width, height);
     return surface;
+}
+
+void gpuSetSurfaceSize(GpuSurface surface, uint32_t width, uint32_t height)
+{
+    if (surface != nullptr)
+    {
+        surface->size = VkExtent2D{ width, height };
+    }
 }
 
 void* gpuVulkanSurface(GpuSurface surface)
@@ -5332,8 +5338,18 @@ static bool isMinimized(GpuSwapchain swapchain)
 {
     VkSurfaceCapabilitiesKHR capabilities = {};
     const VkResult result = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
-        swapchain->device->vulkanDevice->physicalDevice, swapchain->surface, &capabilities);
+        swapchain->device->vulkanDevice->physicalDevice, swapchain->surface->surface, &capabilities);
+    // On Wayland the window is as large as what is presented to it.
+    swapchain->sizeIsOurs = result == VK_SUCCESS && capabilities.currentExtent.width == UINT32_MAX;
     return result == VK_SUCCESS && (capabilities.currentExtent.width == 0 || capabilities.currentExtent.height == 0);
+}
+
+// Whether the window's size changed without anything being OUT_OF_DATE.
+static bool isResized(GpuSwapchain swapchain)
+{
+    const VkExtent2D size = swapchain->surface->size;
+    return swapchain->sizeIsOurs && size.width != 0 && size.height != 0 &&
+           (size.width != swapchain->builtSize.width || size.height != swapchain->builtSize.height);
 }
 
 // Builds (or rebuilds) the VkSwapchainKHR and its per-image resources into
@@ -5348,7 +5364,7 @@ static VkResult buildSwapchainResources(GpuSwapchain swapchain)
         return VK_NOT_READY;
     }
 
-    vkb::SwapchainBuilder builder{ vulkanDevice->physicalDevice, vulkanDevice->device, swapchain->surface,
+    vkb::SwapchainBuilder builder{ vulkanDevice->physicalDevice, vulkanDevice->device, swapchain->surface->surface,
                                    vulkanDevice->queueOf[QUEUE_GRAPHICS]->family, swapchain->presentFamily };
     builder.add_image_usage_flags(VK_IMAGE_USAGE_TRANSFER_DST_BIT)
         .set_old_swapchain(swapchain->swapchain);
@@ -5375,9 +5391,10 @@ static VkResult buildSwapchainResources(GpuSwapchain swapchain)
     // currentExtent and ignores this; when it does not (e.g. Wayland reports
     // currentExtent = 0xFFFFFFFF) vk-bootstrap would otherwise fall back to its
     // 256x256 default, so steer it to the window's framebuffer size instead.
-    if (swapchain->fallbackWidth != 0 && swapchain->fallbackHeight != 0)
+    swapchain->builtSize = swapchain->surface->size;
+    if (swapchain->builtSize.width != 0 && swapchain->builtSize.height != 0)
     {
-        builder.set_desired_extent(swapchain->fallbackWidth, swapchain->fallbackHeight);
+        builder.set_desired_extent(swapchain->builtSize.width, swapchain->builtSize.height);
     }
     auto built = builder.build();
     vulkanDevice->dispatchTable.destroySwapchainKHR(swapchain->swapchain, nullptr);
@@ -5484,9 +5501,7 @@ GpuSwapchain gpuCreateSwapchain(GpuDevice device, GpuSurface surface, uint32_t i
     }
 
     auto swapchain = new GpuSwapchain_T{};
-    swapchain->surface = surface->surface;
-    swapchain->fallbackWidth = surface->fallbackWidth;
-    swapchain->fallbackHeight = surface->fallbackHeight;
+    swapchain->surface = surface;
     swapchain->minImages = images;
     swapchain->presentMode = presentMode;
     // The graphics queue nearly always can present. If not, the first that can.
@@ -5575,6 +5590,7 @@ GpuTexture gpuSwapchainImage(GpuSwapchain swapchain)
     {
         result = VK_ERROR_DEVICE_LOST;
     }
+    swapchain->rebuild = swapchain->rebuild || isResized(swapchain);
 
     // The acquire result must be checked before imageIndex is used: once the
     // window system has retired the chain, acquire fails with OUT_OF_DATE and
