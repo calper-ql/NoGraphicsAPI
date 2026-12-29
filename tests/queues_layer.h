@@ -26,6 +26,7 @@ struct QueuesLayerLog
     uint32_t ownBuffers = 0;
     uint32_t sharedImages = 0;
     uint32_t ownImages = 0;
+    uint32_t commandPools = 0;
     uint32_t stuck = 0;       // submissions waiting for something that was never submitted
     uint32_t staleEvents = 0; // events set again without being reset: waiting for them doesn't wait
 };

@@ -85,6 +85,16 @@ if(NGAPI_BUILD_SAMPLES)
     add_render_test(test_swapchain test_swapchain.cpp samples/common)
     target_link_libraries(test_swapchain PRIVATE ngapi-platform)
 
+    # All of it at once, as in a game, for as long as asked.
+    add_render_test(test_stress test_stress.cpp samples/common) # no golden
+    target_link_libraries(test_stress PRIVATE ngapi-platform)
+    if(UNIX AND NOT APPLE)
+        add_dependencies(test_stress queues_layer)
+        target_compile_definitions(test_stress PRIVATE
+            NGAPI_TEST_QUEUES_LAYER="$<TARGET_FILE:queues_layer>"
+            NGAPI_TEST_LAYER_DIR="${TEST_LAYER_DIR}")
+    endif()
+
     # What the library does when something fails, which a Vulkan layer makes it do.
     if(UNIX AND NOT APPLE)
         add_test_layer(faults_layer "Calls that fail when a test says so")

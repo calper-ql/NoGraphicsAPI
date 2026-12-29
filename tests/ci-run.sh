@@ -58,6 +58,16 @@ for t in test_api test_submit test_queues test_memory test_heaps test_textures t
     fi
 done
 
+# Everything at once, for a few seconds: on the driver's queue, and on made-up ones.
+stress=(./test_stress --seconds 5 "${EXTRA_ARGS[@]}")
+echo "==> ${stress[*]}"
+if ! "${stress[@]}"; then
+    status=1
+fi
+if ! "${stress[@]}" --queues "gct1 ct4 t1"; then
+    status=1
+fi
+
 # Without a window system (no surface extensions) offscreen work must still run.
 echo "==> test_api without window-system extensions"
 if ! no_wsi_out="$(LD_PRELOAD="$(find "$BUILD" -name libno_wsi.so | head -1)" ./test_api 2>&1)"; then
@@ -93,6 +103,9 @@ if command -v Xvfb > /dev/null; then
             status=1
         fi
     done
+    if ! "${windowed[@]}" "${stress[@]}" --window; then
+        status=1
+    fi
 
     samples=(compute graphics raytracing msdf)
     pids=()

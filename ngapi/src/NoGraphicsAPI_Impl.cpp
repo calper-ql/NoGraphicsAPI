@@ -2728,16 +2728,10 @@ static uint32_t acquirePatchSlot(VulkanDevice* vulkanDevice, uint32_t type)
 // Destroys the texture's views, and with them every descriptor of it.
 static void destroyViews(VulkanDevice* vulkanDevice, GpuTexture texture)
 {
-    std::lock_guard lock(vulkanDevice->patchSlotMutex);
     for (const TextureView& view : texture->views)
     {
-        if (view.patchSlot != UINT32_MAX)
-        {
-            vulkanDevice->freePatchSlots[view.key.writable].push_back(view.patchSlot);
-        }
         vulkanDevice->dispatchTable.destroyImageView(view.view, nullptr);
     }
-    texture->views.clear();
     if (texture->attachmentViews)
     {
         for (size_t i = 0; i < size_t(texture->desc.mipCount) * attachmentLayers(texture->desc); i++)
@@ -2745,6 +2739,17 @@ static void destroyViews(VulkanDevice* vulkanDevice, GpuTexture texture)
             vulkanDevice->dispatchTable.destroyImageView(texture->attachmentViews[i].load(), nullptr);
         }
     }
+
+    // Only for this: a driver can take a while to destroy a view, and other threads would wait.
+    std::lock_guard lock(vulkanDevice->patchSlotMutex);
+    for (const TextureView& view : texture->views)
+    {
+        if (view.patchSlot != UINT32_MAX)
+        {
+            vulkanDevice->freePatchSlots[view.key.writable].push_back(view.patchSlot);
+        }
+    }
+    texture->views.clear();
 }
 
 // The app only waits for its own use of a texture. Setting it up may still be to

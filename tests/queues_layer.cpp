@@ -10,7 +10,10 @@
 // NGAPI_TEST_QUEUES has the families: what they do (Graphics, Compute, Transfer, Video,
 // or X for one that can't copy just any part of a texture) and how many queues they have,
 // as in "gct1 ct4 t1". And "own" if textures are only for one family at a time, or "old"
-// for a driver without VK_KHR_maintenance9, which doesn't tell.
+// for a driver without VK_KHR_maintenance9, which doesn't tell. And "mix" for another order
+// each time: either only what is waited for runs, and what that waits for, or everything
+// does, in any order that the waits allow. The first finds what doesn't wait for what it
+// reads, the second what doesn't wait before it overwrites something.
 #include "queues_layer.h"
 
 #include <vulkan/vk_layer.h>
@@ -20,9 +23,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <set>
 #include <sstream>
 #include <string>
@@ -35,6 +40,7 @@ namespace
         std::vector<VkQueueFamilyProperties> all;
         bool own = false;
         bool old = false;
+        bool mix = false;
 
         Families()
         {
@@ -42,9 +48,10 @@ namespace
             std::istringstream words(description != nullptr ? description : "gct1");
             for (std::string word; words >> word;)
             {
-                if (word == "own" || word == "old")
+                if (word == "own" || word == "old" || word == "mix")
                 {
-                    (word == "own" ? own : old) = true;
+                    (word == "own" ? own : word == "old" ? old
+                                                         : mix) = true;
                     continue;
                 }
                 const auto has = [&](char c)
@@ -86,8 +93,9 @@ namespace
     std::mutex mutex; // guards the rest
     std::vector<std::unique_ptr<Queue>> queues;
     std::map<VkSemaphore, uint64_t> signaled; // by what was given to the driver
-    uint32_t waiting = 0;                     // threads
-    std::set<VkEvent> setEvents;              // by what was recorded, and not reset since
+    std::list<VkSemaphoreSubmitInfo> waiting; // what threads wait for
+    std::minstd_rand random;
+    std::set<VkEvent> setEvents; // by what was recorded, and not reset since
     QueuesLayerLog theLog;
 
     template <typename Function>
@@ -102,45 +110,102 @@ namespace
         return reinterpret_cast<Function>(nextDeviceProcAddr(theDevice, name));
     }
 
-    bool ready(const Queue::Submission& submission)
+    // Whether what the driver was given gets the semaphore that far. (0: a swapchain image's.)
+    bool reached(const VkSemaphoreSubmitInfo& wait)
     {
-        return std::all_of(submission.waits.begin(), submission.waits.end(), [](const VkSemaphoreSubmitInfo& wait)
-                           {
-                               uint64_t value = 0;
-                               return wait.value == 0 || signaled[wait.semaphore] >= wait.value || // 0: a swapchain image's
-                                      (nextDevice<PFN_vkGetSemaphoreCounterValue>("vkGetSemaphoreCounterValue")(theDevice, wait.semaphore, &value) == VK_SUCCESS && value >= wait.value); });
+        uint64_t value = 0;
+        return wait.value == 0 || signaled[wait.semaphore] >= wait.value ||
+               (nextDevice<PFN_vkGetSemaphoreCounterValue>("vkGetSemaphoreCounterValue")(theDevice, wait.semaphore, &value) == VK_SUCCESS && value >= wait.value);
+    }
+
+    bool ready(const Queue& queue)
+    {
+        return !queue.held.empty() && std::all_of(queue.held.front().waits.begin(), queue.held.front().waits.end(), reached);
+    }
+
+    // Gives the driver the first submission that the queue holds.
+    void give(Queue& queue)
+    {
+        const Queue::Submission submission = std::move(queue.held.front());
+        queue.held.pop_front();
+        VkSubmitInfo2 info = {};
+        info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+        info.waitSemaphoreInfoCount = static_cast<uint32_t>(submission.waits.size());
+        info.pWaitSemaphoreInfos = submission.waits.data();
+        info.commandBufferInfoCount = static_cast<uint32_t>(submission.commandBuffers.size());
+        info.pCommandBufferInfos = submission.commandBuffers.data();
+        info.signalSemaphoreInfoCount = static_cast<uint32_t>(submission.signals.size());
+        info.pSignalSemaphoreInfos = submission.signals.data();
+        nextDevice<PFN_vkQueueSubmit2>("vkQueueSubmit2")(driverQueue, 1, &info, VK_NULL_HANDLE);
+        for (const VkSemaphoreSubmitInfo& signal : submission.signals)
+        {
+            signaled[signal.semaphore] = std::max(signaled[signal.semaphore], signal.value);
+        }
     }
 
     // Gives the driver all that is held, in the worst order.
     void run()
     {
-        for (size_t i = queues.size(); i-- > 0;)
+        while (true)
         {
-            Queue& queue = *queues[i];
-            if (queue.held.empty() || !ready(queue.held.front()))
+            std::vector<Queue*> able;
+            for (const auto& queue : queues)
             {
-                continue;
+                if (ready(*queue))
+                {
+                    able.push_back(queue.get());
+                }
             }
-            const Queue::Submission submission = std::move(queue.held.front());
-            queue.held.pop_front();
-            VkSubmitInfo2 info = {};
-            info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
-            info.waitSemaphoreInfoCount = static_cast<uint32_t>(submission.waits.size());
-            info.pWaitSemaphoreInfos = submission.waits.data();
-            info.commandBufferInfoCount = static_cast<uint32_t>(submission.commandBuffers.size());
-            info.pCommandBufferInfos = submission.commandBuffers.data();
-            info.signalSemaphoreInfoCount = static_cast<uint32_t>(submission.signals.size());
-            info.pSignalSemaphoreInfos = submission.signals.data();
-            nextDevice<PFN_vkQueueSubmit2>("vkQueueSubmit2")(driverQueue, 1, &info, VK_NULL_HANDLE);
-            for (const VkSemaphoreSubmitInfo& signal : submission.signals)
+            if (able.empty())
             {
-                signaled[signal.semaphore] = std::max(signaled[signal.semaphore], signal.value);
+                break;
             }
-            i = queues.size(); // from the last again
+            give(*able[families.mix ? random() % able.size() : able.size() - 1]);
         }
         for (const auto& queue : queues)
         {
             theLog.stuck += static_cast<uint32_t>(queue->held.size());
+        }
+    }
+
+    // Gives the driver only what it takes to get a semaphore that far, if that is submitted.
+    void runFor(const VkSemaphoreSubmitInfo& goal, uint32_t depth = 0)
+    {
+        while (true)
+        {
+            const auto signals = [&](const VkSemaphoreSubmitInfo& signal)
+            { return signal.semaphore == goal.semaphore && signal.value >= goal.value; };
+            const auto found = std::find_if(queues.begin(), queues.end(), [&](const auto& queue)
+                                            { return std::any_of(queue->held.begin(), queue->held.end(), [&](const Queue::Submission& submission)
+                                                                 { return std::any_of(submission.signals.begin(), submission.signals.end(), signals); }); });
+            if (found == queues.end() || (goal.value != 0 && reached(goal)))
+            {
+                return;
+            }
+            Queue& queue = **found;
+            const std::vector<VkSemaphoreSubmitInfo> waits = queue.held.front().waits;
+            for (const VkSemaphoreSubmitInfo& wait : waits)
+            {
+                if (!reached(wait) && depth < 1000)
+                {
+                    runFor(wait, depth + 1);
+                }
+            }
+            if (!ready(queue))
+            {
+                theLog.stuck++;
+                return;
+            }
+            give(queue);
+        }
+    }
+
+    // For threads that wait.
+    void runForWaiting()
+    {
+        for (const VkSemaphoreSubmitInfo& goal : waiting)
+        {
+            runFor(goal);
         }
     }
 
@@ -165,23 +230,40 @@ namespace
             };
             theLog.submissions.push_back({ queue->family, queue->index, info.commandBufferInfoCount, semaphores(queue->held.back().waits), semaphores(queue->held.back().signals) });
         }
-        if (waiting != 0 || fence != VK_NULL_HANDLE)
+        if (fence != VK_NULL_HANDLE || (!waiting.empty() && !families.mix))
         {
             run();
+        }
+        else
+        {
+            runForWaiting();
         }
         return fence != VK_NULL_HANDLE ? nextDevice<PFN_vkQueueSubmit2>("vkQueueSubmit2")(driverQueue, 0, nullptr, fence) : VK_SUCCESS;
     }
 
     VKAPI_ATTR VkResult VKAPI_CALL waitSemaphores(VkDevice device, const VkSemaphoreWaitInfo* info, uint64_t timeout)
     {
+        std::list<VkSemaphoreSubmitInfo> own;
+        for (uint32_t i = 0; i < info->semaphoreCount; i++)
+        {
+            own.push_back({ .semaphore = info->pSemaphores[i], .value = info->pValues[i] });
+        }
+        const auto first = own.begin();
         {
             std::lock_guard lock(mutex);
-            waiting++;
-            run();
+            waiting.splice(waiting.end(), own);
+            if (families.mix && random() % 2 == 0)
+            {
+                runForWaiting();
+            }
+            else
+            {
+                run();
+            }
         }
         const VkResult result = nextDevice<PFN_vkWaitSemaphores>("vkWaitSemaphores")(device, info, timeout);
         std::lock_guard lock(mutex);
-        waiting--;
+        own.splice(own.end(), waiting, first, std::next(first, info->semaphoreCount));
         return result;
     }
 
@@ -229,7 +311,14 @@ namespace
     VKAPI_ATTR VkResult VKAPI_CALL queuePresent(VkQueue, const VkPresentInfoKHR* info)
     {
         std::lock_guard lock(mutex);
-        run();
+        for (uint32_t i = 0; families.mix && i < info->waitSemaphoreCount; i++)
+        {
+            runFor({ .semaphore = info->pWaitSemaphores[i] });
+        }
+        if (!families.mix)
+        {
+            run();
+        }
         return nextDevice<PFN_vkQueuePresentKHR>("vkQueuePresentKHR")(driverQueue, info);
     }
 
@@ -259,6 +348,10 @@ namespace
     {
         VkCommandPoolCreateInfo changed = *info;
         changed.queueFamilyIndex = 0;
+        {
+            std::lock_guard lock(mutex);
+            theLog.commandPools++;
+        }
         return nextDevice<PFN_vkCreateCommandPool>("vkCreateCommandPool")(device, &changed, allocator, pool);
     }
 
