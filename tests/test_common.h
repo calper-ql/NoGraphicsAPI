@@ -24,6 +24,12 @@ namespace test
 
     Args parseArgs(int argc, char** argv);
 
+#ifndef _WIN32
+    // Has instances created from now on use a test layer, below the validation layer: that is
+    // the one the library talks to. In addition to what the environment has already.
+    void useLayer(const std::string& name, const std::string& directory);
+#endif
+
     struct Image
     {
         int width = 0;

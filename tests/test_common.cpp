@@ -45,6 +45,26 @@ namespace test
         return a;
     }
 
+#ifndef _WIN32
+    static void addToList(const char* variable, const std::string& entry)
+    {
+        const char* before = std::getenv(variable);
+        const std::string list = before != nullptr ? before : "";
+        if ((":" + list + ":").find(":" + entry + ":") == std::string::npos)
+        {
+            setenv(variable, (list.empty() ? entry : list + ":" + entry).c_str(), 1);
+        }
+    }
+
+    void useLayer(const std::string& name, const std::string& directory)
+    {
+        addToList("VK_INSTANCE_LAYERS", "VK_LAYER_KHRONOS_validation");
+        addToList("VK_INSTANCE_LAYERS", name);
+        // The loader ignores the second if there is the first.
+        addToList(std::getenv("VK_LAYER_PATH") != nullptr ? "VK_LAYER_PATH" : "VK_ADD_LAYER_PATH", directory);
+    }
+#endif
+
     bool writePng(const std::string& path, const Image& img)
     {
         return stbi_write_png(path.c_str(), img.width, img.height, 4, img.rgba.data(), img.width * 4) != 0;

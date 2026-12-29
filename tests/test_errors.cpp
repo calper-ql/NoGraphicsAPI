@@ -400,9 +400,7 @@ int main(int argc, char** argv)
 {
     test::Args args = test::parseArgs(argc, argv);
 
-    // In this order: the validation layer is the one the library talks to.
-    setenv("VK_INSTANCE_LAYERS", "VK_LAYER_KHRONOS_validation:VK_LAYER_NGAPI_faults_layer", 1);
-    setenv("VK_ADD_LAYER_PATH", NGAPI_TEST_LAYER_DIR, 1);
+    test::useLayer("VK_LAYER_NGAPI_faults_layer", NGAPI_TEST_LAYER_DIR);
     // The loader will find it loaded. It stays, and so do the faults, from one instance to the next.
     void* layer = dlopen(NGAPI_TEST_FAULTS_LAYER, RTLD_NOW);
     if (layer == nullptr)
