@@ -17,6 +17,7 @@
 #include <cstring>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace
@@ -598,6 +599,7 @@ namespace
         GpuDevice device;
         std::vector<void*> memory = {}; // to free afterwards
         std::string where = "";         // the last address, as the library writes it
+        VkDeviceAddress copiedHeap = 0; // what the library copies texture heaps to, on a GPU where it does
 
         char* allocate(size_t bytes, MEMORY kind, const char* name)
         {
@@ -621,7 +623,9 @@ namespace
     void lose(uint32_t deviceIndex, const std::string& what, std::string expected, How how)
     {
         Crash crash = { gpuCreateDevice(deviceIndex) };
+        faults->lastBuffer = 0;
         auto queue = gpuCreateQueue(crash.device);
+        crash.copiedHeap = faults->lastBuffer;
         auto semaphore = gpuCreateSemaphore(crash.device, 0);
         faults->addressCount = 0;
         how(crash);
@@ -708,16 +712,36 @@ namespace
                    crash.at(static_cast<char*>(gpuHostToDevicePointer(crash.device, heap)) + 32);
                    gpuFree(crash.device, heap); });
 
+        bool copiesHeaps = false;
+        lose(deviceIndex, "the device", "\n  it read 0x0: a null pointer", [&](Crash& crash)
+             {
+                 crash.at(nullptr);
+                 copiesHeaps = crash.copiedHeap != 0; });
+        if (copiesHeaps)
+        {
+            expect("the library's copy of a texture heap", "\n  it read @: in the library's copy of a texture heap", [](Crash& crash)
+                   { crash.at(reinterpret_cast<void*>(crash.copiedHeap)); });
+        }
+
         // As on a GPU, whose addresses aren't the CPU's.
         faults->addressOffset = 1ull << 40;
         for (const auto& [kind, name] : { std::pair(MEMORY_DEFAULT, "MEMORY_DEFAULT"), std::pair(MEMORY_READBACK, "MEMORY_READBACK"), std::pair(MEMORY_DESCRIPTOR, "MEMORY_DESCRIPTOR") })
         {
             const std::string particles = "\n  it read @: in \"particles\" (1024 bytes of " + std::string(name) + ")";
-            expect("the CPU's address of " + std::string(name), particles + ", but at its address for the CPU: gpuHostToDevicePointer has the GPU's", [kind](Crash& crash)
+            expect("the CPU's address of " + std::string(name), particles + ", but at the CPU's address: gpuHostToDevicePointer has the GPU's", [kind](Crash& crash)
                    { crash.at(crash.allocate(1024, kind, "particles") + 512); });
             expect("  the GPU's", particles, [kind](Crash& crash)
                    { crash.at(gpuHostToDevicePointer(crash.device, crash.allocate(1024, kind, "particles") + 512)); });
         }
+        const std::string tiny = "\"tiny\" (256 bytes of MEMORY_DEFAULT)";
+        expect("  many in the same page", "\n  it read @: in or near " + tiny + ", " + tiny + ", " + tiny + " or 13 more, but at the CPU's address: gpuHostToDevicePointer has the GPU's", [](Crash& crash)
+               {
+                   const char* first = crash.allocate(256, MEMORY_DEFAULT, "tiny");
+                   for (int i = 0; i < 40; i++)
+                   {
+                       crash.allocate(256, MEMORY_DEFAULT, "tiny");
+                   }
+                   crash.at(first + 4096, 4096); });
         faults->addressOffset = 0;
 
         const std::string unknown = "\n  the driver knows of no bad address: a shader that doesn't end can be the reason";
@@ -754,6 +778,79 @@ namespace
                    crash.at(nullptr);
                    crash.at(nullptr, 1, VK_DEVICE_FAULT_ADDRESS_TYPE_WRITE_INVALID_EXT);
                    crash.at(nullptr); });
+        faults->faultExtension = faults->faultFeature = false;
+    }
+
+    // As on a GPU that crashed and was reset, which the driver doesn't tell: work that was cut short
+    // counts as done.
+    void testCutShort(uint32_t deviceIndex, bool driverNotices, bool noticedByWait)
+    {
+        faults->faultExtension = faults->faultFeature = true;
+        faults->addressCount = 1;
+        faults->addresses[0] = { VK_DEVICE_FAULT_ADDRESS_TYPE_READ_INVALID_EXT, 0, 4096 };
+        auto device = gpuCreateDevice(deviceIndex);
+        auto queue = gpuCreateQueue(device);
+        auto transferQueue = gpuCreateQueue(device, QUEUE_TRANSFER);
+        auto semaphore = gpuCreateSemaphore(device, 0);
+        uint64_t submitted = 0;
+        const auto submit = [&](GpuQueue to, size_t count = 2, VkResult setUp = VK_SUCCESS)
+        {
+            GpuCommandBuffer commandBuffers[] = { gpuStartCommandRecording(to), count == 2 ? gpuStartCommandRecording(to) : nullptr };
+            faults->beginCommandBuffer = setUp;
+            const RESULT result = gpuSubmit(to, Span<GpuCommandBuffer>(commandBuffers, count), semaphore, ++submitted);
+            faults->beginCommandBuffer = VK_SUCCESS;
+            return result == RESULT_SUCCESS;
+        };
+
+        bool ok = true;
+        for (int i = 0; i < 10; i++) // so that the command buffers were used before
+        {
+            ok = submit(queue) && gpuWaitSemaphore(semaphore, submitted) == RESULT_SUCCESS && ok;
+        }
+        // Nor is work that never started, as setting up the texture failed. The library uses its
+        // second command buffer for that then.
+        const GpuTextureDesc desc = { .dimensions = { 4, 4 }, .format = FORMAT_RGBA8_UNORM, .usage = USAGE_TRANSFER_DST };
+        const GpuTextureSizeAlign size = gpuTextureSizeAlign(device, desc);
+        void* memory = gpuMalloc(device, size.size, size.align, MEMORY_GPU, "texture");
+        auto texture = gpuCreateTexture(device, desc, memory);
+        ok = !submit(queue, 2, VK_ERROR_OUT_OF_HOST_MEMORY) && said({ "work not submitted" }) && ok;
+        ok = submit(queue, 1) && gpuWaitSemaphore(semaphore, submitted) == RESULT_SUCCESS && ok;
+        faults->cutShort = true;
+        ok = submit(transferQueue) && gpuWaitSemaphore(semaphore, submitted) == RESULT_SUCCESS && ok; // which has no events
+        check(ok && messages.empty(), "work that isn't cut short");
+
+        ok = submit(queue);
+        faults->queueSubmit = driverNotices ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
+        if (noticedByWait)
+        {
+            check(ok && gpuWaitSemaphore(semaphore, submitted) == RESULT_FAILURE, "waiting for work that was cut short fails");
+        }
+        else
+        {
+            for (int i = 0; i < 1000 && ok; i++)
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                ok = submit(queue);
+            }
+            check(!ok, "submitting after work that was cut short fails");
+        }
+        const std::string why = driverNotices ? "\n  it read 0x0 to 0xfff: a null pointer, or close to one" : "\n  the driver didn't notice, so it can't say why";
+        check(messages == std::vector<std::string>{ "the device is lost: the GPU crashed or hung, and does no more work" + why },
+              driverNotices ? "  and then the driver says why" : "  also if the driver never notices");
+        messages.clear();
+        check(!submit(queue) && gpuWaitSemaphore(semaphore, submitted) == RESULT_FAILURE && gpuWaitSemaphore(semaphore, 1) == RESULT_FAILURE && messages.empty(),
+              "  nothing works from then on, and it isn't said again");
+        faults->cutShort = false;
+        faults->queueSubmit = VK_SUCCESS;
+
+        gpuDestroyTexture(texture);
+        gpuFree(device, memory);
+        gpuDestroySemaphore(semaphore);
+        gpuDestroyQueue(transferQueue);
+        gpuDestroyQueue(queue);
+        gpuDestroyDevice(device);
+        check(messages.empty(), "  and everything can be destroyed");
+        faults->addressCount = 0;
         faults->faultExtension = faults->faultFeature = false;
     }
 
@@ -817,6 +914,10 @@ int main(int argc, char** argv)
     test::beginValidationCapture();
     testLittleMemory(args.device);
     testWhyLost(args.device);
+    for (int part = 0; part < 4; part++)
+    {
+        testCutShort(args.device, part % 2 == 0, part < 2);
+    }
     auto window = ngapi::createWindow("NoGraphicsAPI - errors test", 64, 64);
     auto surface = ngapi::createSurface(window);
     for (int part = 0; part < 4; part++)

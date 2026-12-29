@@ -69,8 +69,9 @@ Destroy the swapchain and the surface, and make new ones.
 ## When the GPU is gone
 
 After the GPU crashed or hung, `gpuSubmit` and `gpuWaitSemaphore` return
-`RESULT_FAILURE`, and a message comes once. It says where the GPU went wrong, if
-the driver can tell (`VK_EXT_device_fault`):
+`RESULT_FAILURE`, and a message comes once. That includes waiting for the work that
+crashed, so what the GPU should have written isn't used by mistake. The message says
+where the GPU went wrong, if the driver can tell (`VK_EXT_device_fault`):
 
 ```
 NoGraphicsAPI: the device is lost: the GPU crashed or hung, and does no more work
@@ -84,11 +85,13 @@ be two: the first and the last it can be. After them comes
 | --- | --- |
 | `a null pointer, or close to one` | A pointer in the shader's data wasn't set |
 | `about 20 KB past a null pointer` | The same, with an index or a member |
-| `in or near "particles", but at its address for the CPU` | `gpuHostToDevicePointer` was forgotten |
+| `in or near "particles", but at the CPU's address` | `gpuHostToDevicePointer` was forgotten |
 | `about 64 KB past the end of "particles"` | An index is too large |
+| `past the end of the library's copy of a texture heap` | An index into the texture heap is too large. Some GPUs need their own copy of it |
 | `in or near "old heap", which was freed` | A texture heap was freed while the GPU still used it |
 | `nowhere near any memory from gpuMalloc` | The memory the pointer is in was never written, or was overwritten |
 | `the driver knows of no bad address` | A shader that doesn't end, or takes longer than the driver allows |
+| `the driver didn't notice` | Any of these: the GPU stopped before the work's end, but the driver called it done |
 
 - [Give allocations names](memory.md#allocating) to know them in the message.
 - The one it names is the nearest, which needn't be the one that was meant. An

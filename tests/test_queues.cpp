@@ -337,7 +337,7 @@ namespace
                 if (kind == QUEUE_GRAPHICS || !(same(QUEUE_COMPUTE, QUEUE_TRANSFER) || same(QUEUE_COMPUTE, QUEUE_GRAPHICS)))
                 {
                     const auto other = copyOn(kind, copied);
-                    check(other.waits.size() == 1 && other.waits[0].handle == upload.signals.back().handle,
+                    check(other.waits.size() == 1 && other.waits[0].handle == upload.signals.front().handle,
                           std::string("and the ") + kindNames[kind] + " queue waits for that");
                 }
             }

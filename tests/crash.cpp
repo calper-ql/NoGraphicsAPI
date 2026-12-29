@@ -27,9 +27,9 @@ namespace
     constexpr How hows[] = {
         { "null", "reads through a null pointer", "it read 0x0 to 0xfff: a null pointer, or close to one" },
         { "null-write", "writes through a null pointer", "it wrote to 0x0 to 0xfff: a null pointer, or close to one" },
-        { "cpu-address", "reads at an address that is the CPU's", "in or near \"particles\", but at its address for the CPU" },
+        { "cpu-address", "reads at an address that is the CPU's", "in or near ... \"particles\" ..., but at the CPU's address" },
         { "past-end", "reads past the end of a large buffer, further and further", "about ... past the end of \"large buffer\"" },
-        { "heap-index", "loads a texture at an index far outside of the heap", "about 32 MB past the end of \"texture heap\", or of the library's own memory" },
+        { "heap-index", "loads a texture at an index far outside of the heap", "about ... past the end of \"texture heap\", or of the library's copy of a texture heap" },
         { "freed-heap", "uses a texture heap that was freed", "in or near \"old texture heap\", which was freed" },
         { "loop", "runs a shader that never ends", "the driver knows of no bad address" },
     };
@@ -68,21 +68,26 @@ namespace
         {
             constexpr uint64_t SECONDS = 1'000'000'000;
             constexpr uint64_t MOST = 90;
-            // A second submission, as the driver may notice only then.
-            for (GpuCommandBuffer cb : { commandBuffer, gpuStartCommandRecording(queue) })
+            // The wait for the work that crashes should fail. More submissions, of nothing, to see
+            // whether it is noticed later if not.
+            for (int i = 0; i < 4; i++)
             {
+                GpuCommandBuffer cb = i == 0 ? commandBuffer : gpuStartCommandRecording(queue);
                 const auto start = std::chrono::steady_clock::now();
-                const bool done = gpuSubmit(queue, Span<GpuCommandBuffer>(&cb, 1), semaphore, ++submitted) == RESULT_SUCCESS &&
-                                  gpuWaitSemaphore(semaphore, submitted, MOST * SECONDS) == RESULT_SUCCESS;
+                const bool given = gpuSubmit(queue, Span<GpuCommandBuffer>(&cb, 1), semaphore, ++submitted) == RESULT_SUCCESS;
+                const bool done = given && gpuWaitSemaphore(semaphore, submitted, MOST * SECONDS) == RESULT_SUCCESS;
                 const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+                std::printf("crash: %s: %s after %.3f s\n", i == 0 ? "the work" : "an empty submission",
+                            done ? "done" : given ? "gpuWaitSemaphore failed"
+                                                  : "gpuSubmit failed",
+                            seconds);
                 if (crashed)
                 {
-                    std::printf("crash: noticed after %.1f s\n", seconds);
                     return false;
                 }
                 if (!done)
                 {
-                    std::printf("crash: the GPU is still at it after %.1f s, and the driver doesn't stop it\n", seconds);
+                    std::printf("crash: the GPU is still at it, and the driver doesn't stop it\n");
                     std::fflush(stdout);
                     std::_Exit(1); // as nothing can be destroyed
                 }

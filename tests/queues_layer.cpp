@@ -285,6 +285,15 @@ namespace
         nextDevice<PFN_vkCmdSetEvent>("vkCmdSetEvent")(commandBuffer, event, stages);
     }
 
+    VKAPI_ATTR VkResult VKAPI_CALL resetEvent(VkDevice device, VkEvent event)
+    {
+        {
+            std::lock_guard lock(mutex);
+            setEvents.erase(event);
+        }
+        return nextDevice<PFN_vkResetEvent>("vkResetEvent")(device, event);
+    }
+
     VKAPI_ATTR void VKAPI_CALL cmdResetEvent(VkCommandBuffer commandBuffer, VkEvent event, VkPipelineStageFlags stages)
     {
         {
@@ -521,6 +530,7 @@ namespace
         { "vkDestroySemaphore", any(&destroySemaphore) },
         { "vkCmdSetEvent", any(&cmdSetEvent) },
         { "vkCmdResetEvent", any(&cmdResetEvent) },
+        { "vkResetEvent", any(&resetEvent) },
         { "vkCreateCommandPool", any(&createCommandPool) },
         { "vkCreateBuffer", any(&createBuffer) },
         { "vkCreateImage", any(&createImage) },

@@ -127,6 +127,8 @@ struct CommandPool
     VkCommandBuffer commandBuffer = VK_NULL_HANDLE;
     std::vector<VkEvent> events;         // gpuSignalAfter's, one for each
     std::vector<VkQueryPool> timestamps; // gpuWriteTimestamp's, with timestampsPerPool in each
+    VkEvent end = VK_NULL_HANDLE;        // set by the last command, if `setsEnd`: see takeFinished
+    bool setsEnd = false;
 };
 static constexpr uint32_t timestampsPerPool = 64;
 
@@ -330,6 +332,11 @@ static std::string forName(const char* name)
 
 // The name of what the library allocates for itself.
 static constexpr const char* librarysOwn = "NoGraphicsAPI";
+static constexpr const char* librarysHeap = "NoGraphicsAPI texture heap"; // DeviceQueue::patchedDescriptors
+static bool isLibrarys(const std::string& name)
+{
+    return name == librarysOwn || name == librarysHeap;
+}
 
 // Why a call to Vulkan failed.
 static std::string reason(VkResult result)
@@ -1014,7 +1021,9 @@ struct VulkanDevice
     std::vector<VkSemaphore> acquires;          // of swapchain images; signaled when they can be drawn to
     std::vector<VkSemaphore> acquireFreeList;
     std::atomic<bool> lost = false;
-    bool tellsFaults = false; // the device has VK_EXT_device_fault: see whyLost
+    std::atomic<bool> saidLost = false;
+    std::atomic<bool> driverNoticed = true; // that the device is lost, if it is: see askDriver
+    bool tellsFaults = false;               // the device has VK_EXT_device_fault: see whyLost
     VkSampler defaultSampler = VK_NULL_HANDLE;
     std::map<VkPipelineBindPoint, VkPipelineLayout> layout;
     VkDescriptorSetLayout textureSetLayout = VK_NULL_HANDLE;
@@ -1459,6 +1468,7 @@ struct VulkanDevice
                 {
                     dispatchTable.destroyEvent(event, nullptr);
                 }
+                dispatchTable.destroyEvent(pool.end, nullptr);
                 for (VkQueryPool timestamps : pool.timestamps)
                 {
                     dispatchTable.destroyQueryPool(timestamps, nullptr);
@@ -1848,9 +1858,10 @@ struct VulkanDevice
         const std::vector<NamedMemory> all = everyAllocation();
         const auto called = [](const NamedMemory& memory)
         {
-            return memory.range.name == librarysOwn ? "the library's own memory"
-                                                    : (memory.range.name.empty() ? "memory without a name" : "\"" + memory.range.name + "\"") +
-                                                          " (" + std::to_string(memory.range.bytes) + " bytes of " + memory.memory + ")";
+            return memory.range.name == librarysHeap  ? "the library's copy of a texture heap"
+                   : memory.range.name == librarysOwn ? "the library's own memory"
+                                                      : (memory.range.name.empty() ? "memory without a name" : "\"" + memory.range.name + "\"") +
+                                                            " (" + std::to_string(memory.range.bytes) + " bytes of " + memory.memory + ")";
         };
         const auto overlaps = [&](uint64_t start, uint64_t bytes)
         {
@@ -1858,18 +1869,27 @@ struct VulkanDevice
         };
         const std::string in = first == last ? "in " : "in or near ";
 
-        std::string found;
-        size_t count = 0;
-        for (const NamedMemory& memory : all)
+        // All there is, as the driver may only know the page.
+        const auto list = [&](auto startOf)
         {
-            if (overlaps(memory.address, memory.range.bytes) && ++count <= 3)
+            std::string found;
+            size_t count = 0;
+            for (const NamedMemory& memory : all)
             {
-                found += (count == 1 ? in : ", ") + called(memory);
+                const uint64_t start = startOf(memory);
+                if (start != 0 && overlaps(start, memory.range.bytes) && ++count <= 3)
+                {
+                    found += (count == 1 ? in : ", ") + called(memory);
+                }
             }
-        }
-        if (count > 0)
-        {
             return found + (count > 3 ? " or " + std::to_string(count - 3) + " more" : "");
+        };
+
+        if (const std::string found = list([](const NamedMemory& memory)
+                                           { return memory.address; });
+            !found.empty())
+        {
+            return found;
         }
         {
             std::shared_lock lock(allocationsMutex);
@@ -1881,12 +1901,11 @@ struct VulkanDevice
                 }
             }
         }
-        for (const NamedMemory& memory : all)
+        if (const std::string found = list([](const NamedMemory& memory)
+                                           { return memory.ptr; });
+            !found.empty())
         {
-            if (memory.ptr != 0 && overlaps(memory.ptr, memory.range.bytes))
-            {
-                return in + called(memory) + ", but at its address for the CPU: gpuHostToDevicePointer has the GPU's";
-            }
+            return found + ", but at the CPU's address: gpuHostToDevicePointer has the GPU's";
         }
 
         // Nothing is there, so what is nearest. Null counts too: a null pointer's member, or an element of it.
@@ -1923,6 +1942,10 @@ struct VulkanDevice
     {
         constexpr uint32_t MOST = 8;
         VkDeviceFaultCountsEXT counts = { .sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT };
+        if (tellsFaults && !driverNoticed)
+        {
+            return "\n  the driver didn't notice, so it can't say why"; // and mustn't be asked
+        }
         if (!tellsFaults || dispatchTable.getDeviceFaultInfoEXT(&counts, nullptr) != VK_SUCCESS)
         {
             return "";
@@ -1983,7 +2006,7 @@ struct VulkanDevice
     {
         std::vector<NamedMemory> all = everyAllocation();
         std::erase_if(all, [](const NamedMemory& memory)
-                      { return memory.range.name == librarysOwn; });
+                      { return isLibrarys(memory.range.name); });
         if (all.empty())
         {
             return;
@@ -2332,8 +2355,13 @@ static void reportFailure(VulkanDevice* vulkanDevice, const char* what, VkResult
     {
         report("%s: %s", what, reason(result).c_str());
     }
-    else if (!vulkanDevice->lost.exchange(true))
+    else
     {
+        vulkanDevice->lost = true;
+        if (vulkanDevice->saidLost.exchange(true))
+        {
+            return;
+        }
         report("the device is lost: the GPU crashed or hung, and does no more work%s", vulkanDevice->whyLost().c_str());
     }
 }
@@ -3848,12 +3876,12 @@ GpuQueue gpuCreateQueue(GpuDevice device, QUEUE kind)
         if (queue->patchedDescriptors == nullptr)
         {
             queue->patchedDescriptors =
-                gpuMallocHidden(vulkanDevice, props.sampledImageDescriptorSize * vulkanDevice->descriptorCount, props.descriptorBufferOffsetAlignment, MEMORY_DESCRIPTOR);
+                gpuMallocHidden(vulkanDevice, props.sampledImageDescriptorSize * vulkanDevice->descriptorCount, props.descriptorBufferOffsetAlignment, MEMORY_DESCRIPTOR, librarysHeap);
         }
         if (queue->patchedDescriptors != nullptr && queue->rwPatchedDescriptors == nullptr)
         {
             queue->rwPatchedDescriptors =
-                gpuMallocHidden(vulkanDevice, props.storageImageDescriptorSize * vulkanDevice->descriptorCount, props.descriptorBufferOffsetAlignment, MEMORY_DESCRIPTOR);
+                gpuMallocHidden(vulkanDevice, props.storageImageDescriptorSize * vulkanDevice->descriptorCount, props.descriptorBufferOffsetAlignment, MEMORY_DESCRIPTOR, librarysHeap);
         }
         if (queue->rwPatchedDescriptors == nullptr)
         {
@@ -3918,9 +3946,10 @@ static void recycleCommandPools(VulkanDevice* vulkanDevice, DeviceQueue* queue, 
 {
     // Reset outside the lock, and without releasing resources: that keeps the
     // pool's memory warm.
-    for (const CommandPool& pool : pools)
+    for (CommandPool& pool : pools)
     {
         vulkanDevice->dispatchTable.resetCommandPool(pool.pool, 0);
+        pool.setsEnd = false;
     }
     std::lock_guard lock(vulkanDevice->poolFreeListMutex);
     std::move(pools.begin(), pools.end(), std::back_inserter(queue->freePools));
@@ -4020,11 +4049,17 @@ static VkSemaphoreSubmitInfo semaphoreSubmitInfo(VkSemaphore semaphore, uint64_t
     return info;
 }
 
+static void askDriver(VulkanDevice* vulkanDevice, DeviceQueue* queue);
+
 // Takes back what the queue's submissions that are done used, and returns their pools
 // (recycleCommandPools). With submitMutex held.
+//
+// Work also counts as done if the GPU crashed in it: the driver resets the GPU then, and Vulkan
+// lets it say nothing. But then the GPU never got to the command buffer's end, so the device is lost.
 static std::vector<CommandPool> takeFinished(VulkanDevice* vulkanDevice, DeviceQueue* queue)
 {
     std::vector<CommandPool> pools;
+    bool cutShort = false;
     uint64_t done = 0;
     if (queue->inUse.empty() || vulkanDevice->dispatchTable.getSemaphoreCounterValue(queue->progress, &done) != VK_SUCCESS)
     {
@@ -4035,6 +4070,7 @@ static std::vector<CommandPool> takeFinished(VulkanDevice* vulkanDevice, DeviceQ
         DeviceQueue::InUse& used = queue->inUse.front();
         if (used.pool.pool != VK_NULL_HANDLE)
         {
+            cutShort = cutShort || (used.pool.setsEnd && vulkanDevice->dispatchTable.getEventStatus(used.pool.end) == VK_EVENT_RESET);
             pools.push_back(std::move(used.pool));
         }
         if (used.acquire != VK_NULL_HANDLE)
@@ -4042,6 +4078,11 @@ static std::vector<CommandPool> takeFinished(VulkanDevice* vulkanDevice, DeviceQ
             vulkanDevice->acquireFreeList.push_back(used.acquire);
         }
         queue->inUse.pop_front();
+    }
+    if (cutShort && !vulkanDevice->lost)
+    {
+        askDriver(vulkanDevice, queue);
+        vulkanDevice->lost = true;
     }
     return pools;
 }
@@ -4108,8 +4149,9 @@ static VkResult submitToQueue(VulkanDevice* vulkanDevice, DeviceQueue* queue, Su
     {
         submission.waits.push_back(semaphoreSubmitInfo(other->progress, at));
     }
+    // First, so that who waits for one of the others finds the work done (takeFinished).
     const uint64_t progress = queue->submitted + 1;
-    submission.signals.push_back(semaphoreSubmitInfo(queue->progress, progress));
+    submission.signals.insert(submission.signals.begin(), semaphoreSubmitInfo(queue->progress, progress));
 
     std::vector<VkCommandBufferSubmitInfo> commandBufferInfos;
     commandBufferInfos.reserve(submission.commandBuffers.size());
@@ -4173,6 +4215,23 @@ static VkResult submitToQueue(VulkanDevice* vulkanDevice, DeviceQueue* queue, Su
     return VK_SUCCESS;
 }
 
+// Has the driver notice that it reset the GPU, as it only says why once it told us that the
+// device is lost. RADV tells the next submission, so this makes one, of nothing.
+static void askDriver(VulkanDevice* vulkanDevice, DeviceQueue* queue)
+{
+    CommandPool pool;
+    VkResult result = beginCommandPool(vulkanDevice, queue, &pool);
+    if (result == VK_SUCCESS)
+    {
+        vulkanDevice->dispatchTable.endCommandBuffer(pool.commandBuffer);
+        Submission nothing;
+        nothing.commandBuffers.push_back(pool.commandBuffer);
+        nothing.pools.push_back(std::move(pool));
+        result = submitToQueue(vulkanDevice, queue, std::move(nothing));
+    }
+    vulkanDevice->driverNoticed = result == VK_ERROR_DEVICE_LOST;
+}
+
 // Has the submission set up new textures, or wait until another queue has set up those
 // that it uses. The graphics queue sets up all there are, as that holds for everything
 // submitted to it later too. Another queue does so for textures it is told the names of,
@@ -4217,7 +4276,7 @@ static VkResult setUpTextures(VulkanDevice* vulkanDevice, DeviceQueue* queue, bo
 }
 
 // What comes after the last command: gpuSignalAfter's events are reset, to be used again,
-// and gpuWriteTimestamp's times written where they go.
+// gpuWriteTimestamp's times written where they go, and the event set that says the GPU got here.
 static VkResult endRecording(GpuCommandBuffer cb)
 {
     VulkanDevice* vulkanDevice = cb->device->vulkanDevice;
@@ -4235,6 +4294,18 @@ static VkResult endRecording(GpuCommandBuffer cb)
         vulkanDevice->dispatchTable.cmdCopyQueryPoolResults(
             cb->commandBuffer, cb->pool.timestamps[i / timestampsPerPool], i % timestampsPerPool, 1,
             to.buffer, address - to.address, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+    }
+    if (cb->kind != QUEUE_TRANSFER) // which has no events
+    {
+        CommandPool& pool = cb->pool;
+        VkEventCreateInfo eventInfo = {};
+        eventInfo.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO;
+        pool.setsEnd = pool.end != VK_NULL_HANDLE ? vulkanDevice->dispatchTable.resetEvent(pool.end) == VK_SUCCESS
+                                                  : vulkanDevice->dispatchTable.createEvent(&eventInfo, nullptr, &pool.end) == VK_SUCCESS;
+        if (pool.setsEnd)
+        {
+            vulkanDevice->dispatchTable.cmdSetEvent(cb->commandBuffer, pool.end, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+        }
     }
     // Running out of memory while recording is only told here.
     return vulkanDevice->dispatchTable.endCommandBuffer(cb->commandBuffer);
@@ -4342,7 +4413,8 @@ RESULT gpuWaitSemaphore(GpuSemaphore sema, uint64_t value, uint64_t timeout)
     waitInfo.pSemaphores = &sema->semaphore;
     waitInfo.pValues = &value;
 
-    const VkResult result = vulkanDevice->dispatchTable.waitSemaphores(&waitInfo, timeout);
+    // A lost device gets nothing to do, so there may be nothing that ever gets the semaphore there.
+    const VkResult result = vulkanDevice->lost ? VK_ERROR_DEVICE_LOST : vulkanDevice->dispatchTable.waitSemaphores(&waitInfo, timeout);
     if (result != VK_SUCCESS)
     {
         if (result != VK_TIMEOUT)
@@ -4361,6 +4433,11 @@ RESULT gpuWaitSemaphore(GpuSemaphore sema, uint64_t value, uint64_t timeout)
             pools = takeFinished(vulkanDevice, &queue);
         }
         recycleCommandPools(vulkanDevice, &queue, std::move(pools));
+    }
+    if (vulkanDevice->lost)
+    {
+        reportFailure(vulkanDevice, "not waited", VK_ERROR_DEVICE_LOST); // so what it waited for isn't there
+        return RESULT_FAILURE;
     }
     return RESULT_SUCCESS;
 }

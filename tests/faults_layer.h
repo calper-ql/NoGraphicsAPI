@@ -26,6 +26,7 @@ struct Faults
     uint32_t minimizedAfter = UINT32_MAX;   // or have no more, once their size was asked for this often
     VkExtent2D size = { 0, 0 };             // what windows report as theirs, unless 0; UINT32_MAX: none, as on Wayland
     const char* missingExtension = nullptr; // that no device has
+    bool cutShort = false;                  // commands to set events don't, as when the GPU is reset before it gets there
 
     // What the driver tells about a crash of the GPU, if it has VK_EXT_device_fault.
     bool faultExtension = false;
@@ -44,7 +45,8 @@ struct Faults
     uint32_t swapchainsCreated = 0;
     uint32_t presents = 0;
     uint32_t idleWaits = 0;
-    char objectName[64] = {}; // the last one given
+    char objectName[64] = {};       // the last one given
+    VkDeviceAddress lastBuffer = 0; // the address of the last one that was asked for
 };
 
 // Exported by the layer, by this name.

@@ -151,7 +151,8 @@ namespace
 
     VKAPI_ATTR VkDeviceAddress VKAPI_CALL bufferAddress(VkDevice device, const VkBufferDeviceAddressInfo* info)
     {
-        return nextDevice<PFN_vkGetBufferDeviceAddress>("vkGetBufferDeviceAddress")(device, info) + faults.addressOffset;
+        faults.lastBuffer = nextDevice<PFN_vkGetBufferDeviceAddress>("vkGetBufferDeviceAddress")(device, info) + faults.addressOffset;
+        return faults.lastBuffer;
     }
 
     VKAPI_ATTR VkResult VKAPI_CALL deviceExtensions(VkPhysicalDevice device, const char* layer, uint32_t* count, VkExtensionProperties* properties)
@@ -343,6 +344,14 @@ namespace
         return faults.waitSemaphores != VK_SUCCESS ? faults.waitSemaphores : nextDevice<PFN_vkWaitSemaphores>("vkWaitSemaphores")(device, info, timeout);
     }
 
+    VKAPI_ATTR void VKAPI_CALL cmdSetEvent(VkCommandBuffer commandBuffer, VkEvent event, VkPipelineStageFlags stages)
+    {
+        if (!faults.cutShort)
+        {
+            nextDevice<PFN_vkCmdSetEvent>("vkCmdSetEvent")(commandBuffer, event, stages);
+        }
+    }
+
     VKAPI_ATTR VkResult VKAPI_CALL deviceWaitIdle(VkDevice device)
     {
         faults.idleWaits++;
@@ -398,6 +407,7 @@ namespace
         { "vkQueuePresentKHR", any(&queuePresent) },
         { "vkWaitSemaphores", any(&waitSemaphores) },
         { "vkWaitSemaphoresKHR", any(&waitSemaphores) },
+        { "vkCmdSetEvent", any(&cmdSetEvent) },
         { "vkDeviceWaitIdle", any(&deviceWaitIdle) },
         { "vkSetDebugUtilsObjectNameEXT", any(&setObjectName) },
         { "vkGetBufferDeviceAddress", any(&bufferAddress) },
