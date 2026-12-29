@@ -69,11 +69,31 @@ Destroy the swapchain and the surface, and make new ones.
 ## When the GPU is gone
 
 After the GPU crashed or hung, `gpuSubmit` and `gpuWaitSemaphore` return
-`RESULT_FAILURE`, and this comes once:
+`RESULT_FAILURE`, and a message comes once. It says where the GPU went wrong, if
+the driver can tell (`VK_EXT_device_fault`):
 
 ```
 NoGraphicsAPI: the device is lost: the GPU crashed or hung, and does no more work
+  it read 0x0 to 0xfff: a null pointer, or close to one
 ```
+
+Drivers may only know roughly where the address is, on AMD's to 4 KB, so there can
+be two: the first and the last it can be. After them comes
+
+| Message | What it can be |
+| --- | --- |
+| `a null pointer, or close to one` | A pointer in the shader's data wasn't set |
+| `about 20 KB past a null pointer` | The same, with an index or a member |
+| `in or near "particles", but at its address for the CPU` | `gpuHostToDevicePointer` was forgotten |
+| `about 64 KB past the end of "particles"` | An index is too large |
+| `in or near "old heap", which was freed` | A texture heap was freed while the GPU still used it |
+| `nowhere near any memory from gpuMalloc` | The memory the pointer is in was never written, or was overwritten |
+| `the driver knows of no bad address` | A shader that doesn't end, or takes longer than the driver allows |
+
+- [Give allocations names](memory.md#allocating) to know them in the message.
+- The one it names is the nearest, which needn't be the one that was meant. An
+  index that is only a bit too large seldom crashes the GPU: it reads the next
+  allocation, as they come from large blocks.
 
 To go on, destroy everything that was made with the device, and the device, and
 create it all again.

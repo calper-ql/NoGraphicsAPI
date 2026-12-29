@@ -200,6 +200,9 @@ if(NGAPI_BUILD_TESTS)
     compile_shader(SOURCE tests/shaders/Stress.slang STAGE compute OUTPUT tests/Stress.spv
         ENTRY simulate paint post
         EXTRA_DEPENDS ${COMMON_SHADER_DEPS} "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/Stress.h")
+    compile_shader(SOURCE tests/shaders/Crash.slang STAGE compute OUTPUT tests/Crash.spv
+        ENTRY readPointer writePointer neverEnds
+        EXTRA_DEPENDS ${COMMON_SHADER_DEPS} "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/Crash.h")
     compile_shader(SOURCE tests/shaders/StressPixel.slang STAGE fragment OUTPUT tests/StressPixel.spv
         EXTRA_DEPENDS ${COMMANDS_SHADER_DEPS} "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/Stress.h")
 endif()

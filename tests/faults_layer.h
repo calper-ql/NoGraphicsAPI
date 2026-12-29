@@ -27,6 +27,17 @@ struct Faults
     VkExtent2D size = { 0, 0 };             // what windows report as theirs, unless 0; UINT32_MAX: none, as on Wayland
     const char* missingExtension = nullptr; // that no device has
 
+    // What the driver tells about a crash of the GPU, if it has VK_EXT_device_fault.
+    bool faultExtension = false;
+    bool faultFeature = false;
+    VkResult getFaultInfo = VK_SUCCESS;
+    uint32_t addressCount = 0;
+    VkDeviceFaultAddressInfoEXT addresses[12] = {};
+    const char* description = "";
+    const char* vendorDescription = nullptr;
+    VkDeviceSize dumpSize = 0;  // of the vendor's own data, which RADV writes even if there is nowhere to
+    uint64_t addressOffset = 0; // added to the GPU's address of buffers, which on lavapipe is the CPU's
+
     bool validation = false; // whether the library asked for the validation layer
 
     // How often these were called.

@@ -36,6 +36,9 @@ add_render_test(test_commands   test_commands.cpp   samples/common) # no golden;
 add_render_test(test_raytracing test_raytracing.cpp samples/raytracing)
 add_render_test(test_msdf       test_msdf.cpp       samples/common)
 
+# Crashes the GPU when told to. Not a test: ci-run.sh doesn't run it.
+add_render_test(crash crash.cpp samples/common)
+
 # API contract checks: no golden image and no shaders.
 add_executable(test_api test_api.cpp)
 target_link_libraries(test_api PRIVATE test-common)

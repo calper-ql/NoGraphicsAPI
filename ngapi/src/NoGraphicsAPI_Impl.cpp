@@ -775,6 +775,13 @@ struct NamedBytes
     uint64_t bytes = 0;
     std::string name; // gpuMalloc's, if it was given one
 };
+struct NamedMemory
+{
+    const char* memory = ""; // its MEMORY
+    VkDeviceAddress address = 0;
+    uintptr_t ptr = 0; // for the CPU, if it has an address there
+    NamedBytes range;
+};
 struct MemoryBlock
 {
     Allocation alloc;
@@ -1007,6 +1014,7 @@ struct VulkanDevice
     std::vector<VkSemaphore> acquires;          // of swapchain images; signaled when they can be drawn to
     std::vector<VkSemaphore> acquireFreeList;
     std::atomic<bool> lost = false;
+    bool tellsFaults = false; // the device has VK_EXT_device_fault: see whyLost
     VkSampler defaultSampler = VK_NULL_HANDLE;
     std::map<VkPipelineBindPoint, VkPipelineLayout> layout;
     VkDescriptorSetLayout textureSetLayout = VK_NULL_HANDLE;
@@ -1043,6 +1051,7 @@ struct VulkanDevice
     std::map<VkDeviceAddress, Allocation> allocationsByAddress;
     std::map<uintptr_t, Allocation> allocationsByPtr;
     std::map<VkDeviceAddress, NamedBytes> liveDescriptors; // MEMORY_DESCRIPTOR allocations, which have no pool
+    std::deque<NamedMemory> freedDescriptors;              // the last few that were: the GPU can crash there, as it can't in a pool
     Allocation samplerDescriptors;
     // gpuMalloc's pools, by MEMORY: DEFAULT, GPU, READBACK (MEMORY_DESCRIPTOR: allocations of their own).
     MemoryPool pools[3];
@@ -1247,6 +1256,10 @@ struct VulkanDevice
         // For gpuSetBlendState. Optional too.
         VkPhysicalDeviceExtendedDynamicState3FeaturesEXT supportedState3 = {};
         supportedState3.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT;
+        // For whyLost. Optional too.
+        VkPhysicalDeviceFaultFeaturesEXT supportedFaults = {};
+        supportedFaults.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT;
+        supportedState3.pNext = &supportedFaults;
         supported.pNext = &supportedState3;
         VkPhysicalDeviceFeatures2 supported2 = {};
         supported2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
@@ -1264,6 +1277,11 @@ struct VulkanDevice
                                      supportedState3.extendedDynamicState3ColorBlendEquation &&
                                      supportedState3.extendedDynamicState3ColorWriteMask &&
                                      vulkanDevice->physicalDevice.enable_extension_if_present(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
+
+        VkPhysicalDeviceFaultFeaturesEXT faultFeatures = {};
+        faultFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT;
+        faultFeatures.deviceFault = VK_TRUE;
+        vulkanDevice->tellsFaults = supportedFaults.deviceFault && vulkanDevice->physicalDevice.enable_extension_if_present(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
 
         vulkanDevice->physicalDevice.features.shaderInt64 = VK_TRUE;
         vulkanDevice->physicalDevice.features.samplerAnisotropy = VK_TRUE; // static samplers can request anisotropy
@@ -1347,6 +1365,10 @@ struct VulkanDevice
         if (vulkanDevice->dynamicBlend)
         {
             deviceBuilder.add_pNext(&dynamicState3Features);
+        }
+        if (vulkanDevice->tellsFaults)
+        {
+            deviceBuilder.add_pNext(&faultFeatures);
         }
 #ifdef GPU_RAY_TRACING_EXTENSION
         deviceBuilder
@@ -1536,7 +1558,12 @@ struct VulkanDevice
     {
         {
             std::unique_lock lock(allocationsMutex);
-            liveDescriptors.erase(alloc.address);
+            if (const auto descriptors = liveDescriptors.find(alloc.address); descriptors != liveDescriptors.end())
+            {
+                freedDescriptors.push_front({ "MEMORY_DESCRIPTOR", alloc.address, 0, std::move(descriptors->second) });
+                freedDescriptors.resize(std::min<size_t>(freedDescriptors.size(), 16));
+                liveDescriptors.erase(descriptors);
+            }
             allocationsByAddress.erase(alloc.address);
             if (alloc.ptr)
             {
@@ -1791,42 +1818,184 @@ struct VulkanDevice
         return address - alloc.address < after->first + after->second.bytes ? after->second.name : "";
     }
 
-    // Says what the app didn't free, the largest first.
-    void reportNeverFreed()
+    // What there is now, the library's own included.
+    std::vector<NamedMemory> everyAllocation()
     {
-        std::vector<std::pair<const char*, NamedBytes>> all;
+        std::vector<NamedMemory> all;
         for (MemoryPool& pool : pools)
         {
             std::scoped_lock lock(pool.mutex);
             for (const auto& block : pool.blocks)
             {
+                const auto ptr = reinterpret_cast<uintptr_t>(block->alloc.ptr);
                 for (const auto& [offset, range] : block->live)
                 {
-                    all.push_back({ pool.name, range });
+                    all.push_back({ pool.name, block->alloc.address + offset, ptr != 0 ? ptr + offset : 0, range });
                 }
             }
         }
+        std::shared_lock lock(allocationsMutex);
+        for (const auto& [address, range] : liveDescriptors)
         {
-            std::shared_lock lock(allocationsMutex);
-            for (const auto& [address, range] : liveDescriptors)
+            all.push_back({ "MEMORY_DESCRIPTOR", address, reinterpret_cast<uintptr_t>(allocationsByAddress.at(address).ptr), range });
+        }
+        return all;
+    }
+
+    // Where the GPU went wrong, for a message: at one of the addresses from `first` to `last`.
+    std::string placeOf(VkDeviceAddress first, VkDeviceAddress last)
+    {
+        const std::vector<NamedMemory> all = everyAllocation();
+        const auto called = [](const NamedMemory& memory)
+        {
+            return memory.range.name == librarysOwn ? "the library's own memory"
+                                                    : (memory.range.name.empty() ? "memory without a name" : "\"" + memory.range.name + "\"") +
+                                                          " (" + std::to_string(memory.range.bytes) + " bytes of " + memory.memory + ")";
+        };
+        const auto overlaps = [&](uint64_t start, uint64_t bytes)
+        {
+            return start <= last && first < start + bytes;
+        };
+        const std::string in = first == last ? "in " : "in or near ";
+
+        std::string found;
+        size_t count = 0;
+        for (const NamedMemory& memory : all)
+        {
+            if (overlaps(memory.address, memory.range.bytes) && ++count <= 3)
             {
-                all.push_back({ "MEMORY_DESCRIPTOR", range });
+                found += (count == 1 ? in : ", ") + called(memory);
             }
         }
-        std::erase_if(all, [](const auto& range)
-                      { return range.second.name == librarysOwn; });
+        if (count > 0)
+        {
+            return found + (count > 3 ? " or " + std::to_string(count - 3) + " more" : "");
+        }
+        {
+            std::shared_lock lock(allocationsMutex);
+            for (const NamedMemory& memory : freedDescriptors)
+            {
+                if (overlaps(memory.address, memory.range.bytes))
+                {
+                    return in + called(memory) + ", which was freed";
+                }
+            }
+        }
+        for (const NamedMemory& memory : all)
+        {
+            if (memory.ptr != 0 && overlaps(memory.ptr, memory.range.bytes))
+            {
+                return in + called(memory) + ", but at its address for the CPU: gpuHostToDevicePointer has the GPU's";
+            }
+        }
+
+        // Nothing is there, so what is nearest. Null counts too: a null pointer's member, or an element of it.
+        uint64_t distance = first;
+        std::string nearest = "past a null pointer";
+        for (const NamedMemory& memory : all)
+        {
+            const VkDeviceAddress end = memory.address + memory.range.bytes;
+            const bool past = end <= first;
+            const uint64_t away = past ? first - end : memory.address - last;
+            if (away < distance)
+            {
+                distance = away;
+                nearest = (past ? "past the end of " : "before ") + called(memory);
+            }
+        }
+        if (distance == 0 && first == 0)
+        {
+            return first == last ? "a null pointer" : "a null pointer, or close to one";
+        }
+        if (distance >= 4ull << 30)
+        {
+            return "nowhere near any memory from gpuMalloc";
+        }
+        const bool few = distance < 10ull << 10;
+        const std::string amount = few                      ? std::to_string(distance) + (distance == 1 ? " byte " : " bytes ")
+                                   : distance < 10ull << 20 ? std::to_string(distance >> 10) + " KB "
+                                                            : std::to_string(distance >> 20) + " MB ";
+        return (first == last && few ? "" : "about ") + amount + nearest;
+    }
+
+    // What the driver knows about why the device was lost: lines to go with that message.
+    std::string whyLost()
+    {
+        constexpr uint32_t MOST = 8;
+        VkDeviceFaultCountsEXT counts = { .sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT };
+        if (!tellsFaults || dispatchTable.getDeviceFaultInfoEXT(&counts, nullptr) != VK_SUCCESS)
+        {
+            return "";
+        }
+        counts.addressInfoCount = std::min(counts.addressInfoCount, MOST);
+        counts.vendorInfoCount = std::min(counts.vendorInfoCount, MOST);
+        std::vector<VkDeviceFaultAddressInfoEXT> addresses(counts.addressInfoCount);
+        std::vector<VkDeviceFaultVendorInfoEXT> details(counts.vendorInfoCount);
+        std::vector<uint8_t> dump(counts.vendorBinarySize); // unused, but RADV_DEBUG=hang makes RADV write it unasked
+        VkDeviceFaultInfoEXT info = { .sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT };
+        info.pAddressInfos = addresses.data();
+        info.pVendorInfos = details.data();
+        info.pVendorBinaryData = dump.data();
+        const VkResult result = dispatchTable.getDeviceFaultInfoEXT(&counts, &info);
+        if (result != VK_SUCCESS && result != VK_INCOMPLETE)
+        {
+            return "";
+        }
+
+        std::string lines;
+        for (uint32_t i = 0; i < counts.addressInfoCount; i++)
+        {
+            // An instruction's address says nothing to the app. RADV has type NONE for GPUs that don't tell reads from writes.
+            static constexpr const char* did[] = { "used", "read", "wrote to", "ran" };
+            const VkDeviceFaultAddressInfoEXT& address = addresses[i];
+            const bool isAccess = address.addressType != VK_DEVICE_FAULT_ADDRESS_TYPE_NONE_EXT || address.addressPrecision != 0;
+            if (address.addressType >= std::size(did) || !isAccess)
+            {
+                continue;
+            }
+            const VkDeviceSize rest = std::max<VkDeviceSize>(address.addressPrecision, 1) - 1; // a power of two, less one
+            const VkDeviceAddress first = address.reportedAddress & ~rest;
+            char where[64];
+            std::snprintf(where, sizeof(where), rest == 0 ? "0x%llx" : "0x%llx to 0x%llx", static_cast<unsigned long long>(first), static_cast<unsigned long long>(first + rest));
+            const std::string line = "\n  it " + std::string(did[address.addressType]) + " " + where + ": " + placeOf(first, first + rest);
+            lines += lines.find(line) == std::string::npos ? line : "";
+        }
+        if (!lines.empty())
+        {
+            return lines;
+        }
+
+        lines = "\n  the driver knows of no bad address: a shader that doesn't end can be the reason";
+        const auto add = [&](const char* description)
+        {
+            lines += description[0] != '\0' ? "\n  the driver says: " + std::string(description) : "";
+        };
+        add(info.description);
+        for (uint32_t i = 0; i < counts.vendorInfoCount; i++)
+        {
+            add(details[i].description);
+        }
+        return lines;
+    }
+
+    // Says what the app didn't free, the largest first.
+    void reportNeverFreed()
+    {
+        std::vector<NamedMemory> all = everyAllocation();
+        std::erase_if(all, [](const NamedMemory& memory)
+                      { return memory.range.name == librarysOwn; });
         if (all.empty())
         {
             return;
         }
-        std::stable_sort(all.begin(), all.end(), [](const auto& a, const auto& b)
-                         { return a.second.bytes > b.second.bytes; });
+        std::stable_sort(all.begin(), all.end(), [](const NamedMemory& a, const NamedMemory& b)
+                         { return a.range.bytes > b.range.bytes; });
         constexpr size_t MOST = 10;
         std::string list;
         for (size_t i = 0; i < std::min(all.size(), MOST); i++)
         {
-            const auto& [memory, range] = all[i];
-            list += "\n  " + (range.name.empty() ? "without a name" : "\"" + range.name + "\"") + ", " + std::to_string(range.bytes) + " bytes of " + memory;
+            const NamedBytes& range = all[i].range;
+            list += "\n  " + (range.name.empty() ? "without a name" : "\"" + range.name + "\"") + ", " + std::to_string(range.bytes) + " bytes of " + all[i].memory;
         }
         if (all.size() > MOST)
         {
@@ -2165,7 +2334,7 @@ static void reportFailure(VulkanDevice* vulkanDevice, const char* what, VkResult
     }
     else if (!vulkanDevice->lost.exchange(true))
     {
-        report("the device is lost: the GPU crashed or hung, and does no more work");
+        report("the device is lost: the GPU crashed or hung, and does no more work%s", vulkanDevice->whyLost().c_str());
     }
 }
 

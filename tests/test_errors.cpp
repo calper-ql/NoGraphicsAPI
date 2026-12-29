@@ -11,6 +11,7 @@
 #include <dlfcn.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -591,6 +592,171 @@ namespace
         gpuDestroyQueue(queue);
     }
 
+    // A GPU that crashed, as the driver tells it.
+    struct Crash
+    {
+        GpuDevice device;
+        std::vector<void*> memory = {}; // to free afterwards
+        std::string where = "";         // the last address, as the library writes it
+
+        char* allocate(size_t bytes, MEMORY kind, const char* name)
+        {
+            memory.push_back(gpuMalloc(device, bytes, kind, name));
+            return static_cast<char*>(memory.back());
+        }
+
+        void at(const void* address, VkDeviceSize precision = 1, VkDeviceFaultAddressTypeEXT type = VK_DEVICE_FAULT_ADDRESS_TYPE_READ_INVALID_EXT)
+        {
+            const auto value = reinterpret_cast<unsigned long long>(address);
+            faults->addresses[faults->addressCount++] = { type, value, precision };
+            precision = std::max<VkDeviceSize>(precision, 1);
+            char text[64];
+            std::snprintf(text, sizeof(text), precision > 1 ? "0x%llx to 0x%llx" : "0x%llx", value / precision * precision, value / precision * precision + precision - 1);
+            where = text;
+        }
+    };
+
+    // Loses a device after `crash`, and compares what is said about the reason. @ is where it was.
+    template <typename How>
+    void lose(uint32_t deviceIndex, const std::string& what, std::string expected, How how)
+    {
+        Crash crash = { gpuCreateDevice(deviceIndex) };
+        auto queue = gpuCreateQueue(crash.device);
+        auto semaphore = gpuCreateSemaphore(crash.device, 0);
+        faults->addressCount = 0;
+        how(crash);
+        faults->queueSubmit = VK_ERROR_DEVICE_LOST;
+        auto commandBuffer = gpuStartCommandRecording(queue);
+        gpuSubmit(queue, Span<GpuCommandBuffer>(&commandBuffer, 1), semaphore, 1);
+        faults->queueSubmit = VK_SUCCESS;
+
+        if (const size_t at = expected.find('@'); at != std::string::npos)
+        {
+            expected.replace(at, 1, crash.where);
+        }
+        expected = "the device is lost: the GPU crashed or hung, and does no more work" + expected;
+        const std::vector<std::string> said = std::move(messages);
+        messages.clear();
+        for (void* allocation : crash.memory)
+        {
+            gpuFree(crash.device, allocation);
+        }
+        gpuDestroySemaphore(semaphore);
+        gpuDestroyQueue(queue);
+        gpuDestroyDevice(crash.device);
+        const bool ok = said.size() == 1 && said[0] == expected && messages.empty();
+        messages.insert(messages.begin(), said.begin(), said.end());
+        check(ok, what);
+        if (!ok)
+        {
+            std::cout << "       expected: " << expected << "\n";
+        }
+        messages.clear();
+    }
+
+    void testWhyLost(uint32_t deviceIndex)
+    {
+        const auto expect = [&](const std::string& what, const std::string& expected, auto how)
+        { lose(deviceIndex, what, expected, how); };
+        const auto null = [](Crash& crash)
+        { crash.at(nullptr); };
+
+        expect("a device that doesn't tell why it is lost", "", null);
+        faults->faultExtension = true;
+        expect("one with only the extension for it", "", null);
+        faults->faultFeature = true;
+        faults->getFaultInfo = VK_ERROR_OUT_OF_HOST_MEMORY;
+        expect("one that fails to", "", null);
+        faults->getFaultInfo = VK_SUCCESS;
+
+        // Some know the address, and some only the page that it is in.
+        expect("a null pointer", "\n  it read 0x0: a null pointer", null);
+        expect("  a member", "\n  it read 0x18: 24 bytes past a null pointer", [](Crash& crash)
+               { crash.at(reinterpret_cast<void*>(0x18)); });
+        expect("  its page", "\n  it read 0x0 to 0xfff: a null pointer, or close to one", [](Crash& crash)
+               { crash.at(reinterpret_cast<void*>(0x18), 4096); });
+        expect("  an element", "\n  it wrote to 0x5000 to 0x5fff: about 20 KB past a null pointer", [](Crash& crash)
+               { crash.at(reinterpret_cast<void*>(0x5123), 4096, VK_DEVICE_FAULT_ADDRESS_TYPE_WRITE_INVALID_EXT); });
+
+        const auto shadowMap = [](ptrdiff_t offset, VkDeviceFaultAddressTypeEXT type = VK_DEVICE_FAULT_ADDRESS_TYPE_READ_INVALID_EXT)
+        {
+            return [offset, type](Crash& crash)
+            { crash.at(crash.allocate(1 << 20, MEMORY_GPU, "shadow map") + offset, 1, type); };
+        };
+        const std::string itsName = "\"shadow map\" (1048576 bytes of MEMORY_GPU)";
+        expect("the start of an allocation", "\n  it read @: in " + itsName, shadowMap(0));
+        expect("  its last byte", "\n  it wrote to @: in " + itsName, shadowMap((1 << 20) - 1, VK_DEVICE_FAULT_ADDRESS_TYPE_WRITE_INVALID_EXT));
+        expect("  past it", "\n  it ran @: 512 bytes past the end of " + itsName, shadowMap((1 << 20) + 512, VK_DEVICE_FAULT_ADDRESS_TYPE_EXECUTE_INVALID_EXT));
+        expect("  far past it", "\n  it read @: about 33 MB past the end of " + itsName, shadowMap(34 << 20));
+        expect("  before it", "\n  it read @: 1 byte before " + itsName, shadowMap(-1));
+        expect("nowhere", "\n  it read @: nowhere near any memory from gpuMalloc", [](Crash& crash)
+               { crash.at(reinterpret_cast<void*>(0x4141414141414141)); });
+        expect("memory without a name", "\n  it read @: in memory without a name (256 bytes of MEMORY_GPU)", [](Crash& crash)
+               { crash.at(crash.allocate(100, MEMORY_GPU, nullptr)); });
+        const std::string small = "\"small\" (256 bytes of MEMORY_GPU)";
+        expect("many in the same page", "\n  it read @: in or near " + small + ", " + small + ", " + small + " or 13 more", [](Crash& crash)
+               {
+                   const char* first = crash.allocate(256, MEMORY_GPU, "small");
+                   for (int i = 0; i < 40; i++)
+                   {
+                       crash.allocate(256, MEMORY_GPU, "small");
+                   }
+                   crash.at(first + 4096, 4096); });
+        expect("freed memory", "\n  it read @: in \"old heap\" (32768 bytes of MEMORY_DESCRIPTOR), which was freed", [](Crash& crash)
+               {
+                   void* heap = gpuMalloc(crash.device, 32768, MEMORY_DESCRIPTOR, "old heap");
+                   crash.at(static_cast<char*>(gpuHostToDevicePointer(crash.device, heap)) + 32);
+                   gpuFree(crash.device, heap); });
+
+        // As on a GPU, whose addresses aren't the CPU's.
+        faults->addressOffset = 1ull << 40;
+        for (const auto& [kind, name] : { std::pair(MEMORY_DEFAULT, "MEMORY_DEFAULT"), std::pair(MEMORY_READBACK, "MEMORY_READBACK"), std::pair(MEMORY_DESCRIPTOR, "MEMORY_DESCRIPTOR") })
+        {
+            const std::string particles = "\n  it read @: in \"particles\" (1024 bytes of " + std::string(name) + ")";
+            expect("the CPU's address of " + std::string(name), particles + ", but at its address for the CPU: gpuHostToDevicePointer has the GPU's", [kind](Crash& crash)
+                   { crash.at(crash.allocate(1024, kind, "particles") + 512); });
+            expect("  the GPU's", particles, [kind](Crash& crash)
+                   { crash.at(gpuHostToDevicePointer(crash.device, crash.allocate(1024, kind, "particles") + 512)); });
+        }
+        faults->addressOffset = 0;
+
+        const std::string unknown = "\n  the driver knows of no bad address: a shader that doesn't end can be the reason";
+        const auto nothing = [](Crash&) {};
+        expect("no address", unknown, nothing);
+        expect("  only an instruction's", unknown, [](Crash& crash)
+               {
+                   crash.at(nullptr, 1, VK_DEVICE_FAULT_ADDRESS_TYPE_INSTRUCTION_POINTER_UNKNOWN_EXT);
+                   crash.at(nullptr, 1, VK_DEVICE_FAULT_ADDRESS_TYPE_INSTRUCTION_POINTER_FAULT_EXT);
+                   crash.at(nullptr, 0, VK_DEVICE_FAULT_ADDRESS_TYPE_NONE_EXT); });
+        faults->description = "it was too hot";
+        faults->vendorDescription = "a fan stopped";
+        faults->dumpSize = 100000;
+        expect("  the driver's own words", unknown + "\n  the driver says: it was too hot\n  the driver says: a fan stopped", nothing);
+        expect("  which an address is better than", "\n  it used 0x0 to 0xfff: a null pointer, or close to one", [](Crash& crash)
+               { crash.at(nullptr, 4096, VK_DEVICE_FAULT_ADDRESS_TYPE_NONE_EXT); });
+        faults->description = "";
+        faults->vendorDescription = nullptr;
+        faults->dumpSize = 0;
+
+        std::string eight;
+        for (int i = 2; i <= 9; i++)
+        {
+            eight += "\n  it read 0x" + std::to_string(i) + ": " + std::to_string(i) + " bytes past a null pointer";
+        }
+        expect("many addresses", eight, [](Crash& crash)
+               {
+                   for (uintptr_t i = 2; i <= 13; i++)
+                   {
+                       crash.at(reinterpret_cast<void*>(i));
+                   } });
+        expect("the same one again", "\n  it read 0x0: a null pointer\n  it wrote to 0x0: a null pointer", [](Crash& crash)
+               {
+                   crash.at(nullptr);
+                   crash.at(nullptr, 1, VK_DEVICE_FAULT_ADDRESS_TYPE_WRITE_INVALID_EXT);
+                   crash.at(nullptr); });
+        faults->faultExtension = faults->faultFeature = false;
+    }
+
     enum class Notices
     {
         Submit,
@@ -650,6 +816,7 @@ int main(int argc, char** argv)
     gpuCreateInstance();
     test::beginValidationCapture();
     testLittleMemory(args.device);
+    testWhyLost(args.device);
     auto window = ngapi::createWindow("NoGraphicsAPI - errors test", 64, 64);
     auto surface = ngapi::createSurface(window);
     for (int part = 0; part < 4; part++)
