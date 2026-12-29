@@ -26,7 +26,8 @@ works for a pointer into the middle of an allocation too.
 
 - `gpuFree` takes the pointer that `gpuMalloc` returned. The GPU must be done
   with the memory: see [waiting](synchronization.md#submitting-and-waiting).
-- `gpuMalloc` returns `nullptr` when there is no memory left.
+- `gpuMalloc` returns `nullptr` when there is no memory left, or when that is
+  more than the device allows at once.
 - Memory isn't cleared, except `MEMORY_DESCRIPTOR`.
 - Allocations are cheap. They come from large blocks, and start at a multiple of
   at least 256 bytes. `gpuReserveMemory` makes the blocks up front, and

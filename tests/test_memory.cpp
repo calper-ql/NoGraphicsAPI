@@ -169,6 +169,50 @@ namespace
         gpuReserveMemory(device, MEMORY_DESCRIPTOR, MB);
         check(none.reserved == 0 && gpuMemoryStats(device, MEMORY_DESCRIPTOR).reserved == 0, "MEMORY_DESCRIPTOR has no pool");
     }
+
+    int messages = 0;
+
+    // More than there can be: refused with a message, and without asking Vulkan for what it doesn't allow.
+    void testTooMuch(GpuDevice device)
+    {
+        gpuSetMessageHook([](const char*)
+                          { messages++; });
+        const std::pair<MEMORY, const char*> kinds[] = { { MEMORY_DEFAULT, "MEMORY_DEFAULT" }, { MEMORY_GPU, "MEMORY_GPU" }, { MEMORY_READBACK, "MEMORY_READBACK" }, { MEMORY_DESCRIPTOR, "MEMORY_DESCRIPTOR" } };
+        for (const auto& [memory, name] : kinds)
+        {
+            const GpuMemoryStats before = gpuMemoryStats(device, memory);
+            bool refused = true;
+            messages = 0;
+            const size_t sizes[] = { size_t(1) << 50, SIZE_MAX / 2, SIZE_MAX - 300, SIZE_MAX };
+            for (size_t bytes : sizes)
+            {
+                refused = refused && gpuMalloc(device, bytes, memory) == nullptr;
+            }
+            check(refused && messages == 4, std::string(name) + ": more than there can be is refused, with a message");
+            messages = 0;
+            check(gpuMalloc(device, 256, size_t(1) << 50, memory) == nullptr && messages == 1, std::string(name) + ": and so is such an alignment");
+
+            // About what some devices allow at once: there is memory, or a message.
+            bool either = true;
+            std::string which;
+            const size_t large[] = { (size_t(2) << 30) - 1000, size_t(2) << 30, size_t(3) << 30 };
+            for (size_t bytes : large)
+            {
+                messages = 0;
+                void* ptr = gpuMalloc(device, bytes, memory);
+                either = either && messages == (ptr != nullptr ? 0 : 1);
+                which += ptr != nullptr ? " yes" : " no";
+                gpuFree(device, ptr);
+            }
+            check(either, std::string(name) + ": just under 2 GB, 2 GB and 3 GB at once:" + which);
+            void* small = gpuMalloc(device, 1000, memory);
+            check(small != nullptr && !test::validationFailed(), std::string(name) + ": there is memory after that, and nothing invalid was asked for");
+            gpuFree(device, small);
+            const GpuMemoryStats after = gpuMemoryStats(device, memory);
+            check(after.used == before.used && after.allocations == before.allocations, std::string(name) + ": and none of it is left in use");
+        }
+        gpuSetMessageHook(nullptr);
+    }
 } // namespace
 
 int main(int argc, char** argv)
@@ -187,6 +231,7 @@ int main(int argc, char** argv)
         return 1;
     }
     testPools(device);
+    testTooMuch(device);
     gpuDestroyDevice(device);
     test::endValidationCapture();
     gpuDestroyInstance();

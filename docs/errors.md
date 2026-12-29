@@ -31,7 +31,7 @@ gpuCreateInstance();
 | --- | --- |
 | `gpuCreateInstance` | There is no Vulkan 1.4 |
 | `gpuCreateDevice` | No GPU has what the library needs. The message names what each one lacks |
-| `gpuMalloc` | There is no memory left |
+| `gpuMalloc` | There is no memory left, or the device doesn't allow that much at once |
 | `gpuCreateTexture` | The device doesn't have [such a texture](textures.md#when-something-isnt-possible), or its memory isn't at a multiple of `gpuTextureSizeAlign`'s `align` |
 | `gpuCreateComputePipeline`, `gpuCreateGraphicsPipeline`, `gpuCreateGraphicsMeshletPipeline` | A shader is empty, isn't compiled, or has no such entry point |
 | `gpuCreateSwapchain` | There is no surface, or the device can't draw to it |

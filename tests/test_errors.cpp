@@ -139,7 +139,7 @@ namespace
 
     void testObjects(GpuDevice device)
     {
-        check(gpuMalloc(device, size_t(1) << 50, MEMORY_GPU) == nullptr && said({ "no 1073741825 MB block" }), "too much memory");
+        check(gpuMalloc(device, size_t(1) << 50, MEMORY_GPU) == nullptr && said({ "MEMORY_GPU: no 1073741824 MB" }), "too much memory");
 
         faults->createSemaphore = VK_ERROR_OUT_OF_HOST_MEMORY;
         check(gpuCreateSemaphore(device, 0) == nullptr && said({ "semaphore", "out of memory" }), "a semaphore");

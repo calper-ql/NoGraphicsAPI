@@ -1013,6 +1013,8 @@ struct VulkanDevice
     // Subgroup-size limits; cooperative-matrix pipelines pin a required,
     // fully-populated subgroup size and must stay within [min, max].
     VkPhysicalDeviceSubgroupSizeControlProperties subgroupSizeControlProperties = {};
+    VkPhysicalDeviceMaintenance3Properties allocationProperties = {};
+    VkPhysicalDeviceMaintenance4Properties bufferProperties = {};
 #ifdef GPU_RAY_TRACING_EXTENSION
     VkPhysicalDeviceAccelerationStructurePropertiesKHR accelerationStructureProperties = {};
 #endif // GPU_RAY_TRACING_EXTENSION
@@ -1270,9 +1272,13 @@ struct VulkanDevice
         vulkanDevice->descriptorBufferProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT;
         vulkanDevice->subgroupSizeControlProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES;
         vulkanDevice->descriptorBufferProperties.pNext = &vulkanDevice->subgroupSizeControlProperties;
+        vulkanDevice->allocationProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES;
+        vulkanDevice->bufferProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES;
+        vulkanDevice->allocationProperties.pNext = &vulkanDevice->bufferProperties;
+        vulkanDevice->subgroupSizeControlProperties.pNext = &vulkanDevice->allocationProperties;
 #ifdef GPU_RAY_TRACING_EXTENSION
         vulkanDevice->accelerationStructureProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR;
-        vulkanDevice->subgroupSizeControlProperties.pNext = &vulkanDevice->accelerationStructureProperties;
+        vulkanDevice->bufferProperties.pNext = &vulkanDevice->accelerationStructureProperties;
 #endif // GPU_RAY_TRACING_EXTENSION
         vulkanDevice->physicalDeviceProperties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
         vulkanDevice->physicalDeviceProperties2.pNext = &vulkanDevice->descriptorBufferProperties;
@@ -1541,10 +1547,24 @@ struct VulkanDevice
         dispatchTable.freeMemory(alloc.memory, nullptr);
     }
 
-    // A buffer over memory of its own. `shift` (when asked for) is how far past its start the first
+    // The most bytes there can be in one allocation, if there is that much memory.
+    VkDeviceSize mostBytes(VkBufferUsageFlags usage) const
+    {
+        const VkDeviceSize most = std::min(allocationProperties.maxMemoryAllocationSize, bufferProperties.maxBufferSize);
+        return usage & VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT ? std::min(most, descriptorBufferProperties.resourceDescriptorBufferAddressSpaceSize) : most;
+    }
+
+    // A buffer over memory of its own; none if there isn't that much. `shift` (when asked for) is how far past its start the first
     // byte at `alignment` is; the buffer is that much longer.
     Allocation createAllocation(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties, VkDeviceSize alignment, VkDeviceSize* shift = nullptr)
     {
+        // Compared before they are added, which could wrap around.
+        const VkDeviceSize most = mostBytes(usage);
+        if (size > most || alignment > most - size + 1)
+        {
+            return {};
+        }
+
         // (Room for the shift: the buffer's start is aligned to its own requirement only.)
         const VkDeviceSize room = size + (alignment > 1 ? alignment - 1 : 0);
         Allocation alloc = { .size = room, .usage = usage };
@@ -1574,7 +1594,12 @@ struct VulkanDevice
         allocInfo.allocationSize = memRequirements.size;
         allocInfo.memoryTypeIndex = findMemoryType(memRequirements.memoryTypeBits, properties);
 
-        if (allocInfo.memoryTypeIndex == UINT32_MAX || dispatchTable.allocateMemory(&allocInfo, nullptr, &alloc.memory) != VK_SUCCESS)
+        const auto fits = [&]
+        {
+            const VkDeviceSize heap = memoryProperties.memoryHeaps[memoryProperties.memoryTypes[allocInfo.memoryTypeIndex].heapIndex].size;
+            return allocInfo.allocationSize <= std::min(heap, allocationProperties.maxMemoryAllocationSize);
+        };
+        if (allocInfo.memoryTypeIndex == UINT32_MAX || !fits() || dispatchTable.allocateMemory(&allocInfo, nullptr, &alloc.memory) != VK_SUCCESS)
         {
             dispatchTable.destroyBuffer(alloc.buffer, nullptr);
             return {};
@@ -1646,6 +1671,13 @@ struct VulkanDevice
     bool poolAllocate(MemoryPool& pool, VkDeviceSize bytes, VkDeviceSize align, Allocation* out, VkDeviceSize* offset)
     {
         const VkDeviceSize grain = std::max<VkDeviceSize>(256, physicalDeviceProperties2.properties.limits.bufferImageGranularity);
+        const VkDeviceSize most = mostBytes(pool.usage) & ~(grain - 1);
+        if (bytes > most || align > most)
+        {
+            report("%s: no %llu MB aligned to %llu bytes: the device allows %llu MB at once", pool.name, static_cast<unsigned long long>(bytes >> 20),
+                   static_cast<unsigned long long>(align), static_cast<unsigned long long>(most >> 20));
+            return false;
+        }
         align = std::max(align, grain);
         bytes = (std::max<VkDeviceSize>(bytes, 1) + grain - 1) & ~(grain - 1);
         std::scoped_lock lock(pool.mutex);
@@ -1661,7 +1693,7 @@ struct VulkanDevice
                 return poolTake(pool, *block, at, bytes, out, offset);
             }
         }
-        MemoryBlock* block = addBlock(pool, std::max<VkDeviceSize>(pool.blockSize, (bytes + align + (1ull << 20) - 1) & ~((1ull << 20) - 1)));
+        MemoryBlock* block = addBlock(pool, std::clamp<VkDeviceSize>((bytes + align + (1ull << 20) - 1) & ~((1ull << 20) - 1), pool.blockSize, most));
         if (block == nullptr)
         {
             return false;
@@ -1690,7 +1722,7 @@ struct VulkanDevice
         block->alloc = createAllocation(bytes, pool.usage, pool.properties, 1);
         if (block->alloc.buffer == VK_NULL_HANDLE)
         {
-            report("%s pool: no %llu MB block from the driver (%llu MB in %zu blocks)", pool.name,
+            report("%s: there is no memory left for another %llu MB (%llu MB in %zu blocks)", pool.name,
                    static_cast<unsigned long long>(bytes >> 20), static_cast<unsigned long long>(pool.stats.reserved >> 20), pool.blocks.size());
             return nullptr;
         }
@@ -2268,6 +2300,7 @@ void* gpuMallocHidden(VulkanDevice* vulkanDevice, size_t bytes, size_t align, ME
             auto alloc = vulkanDevice->createAllocation(bytes, usage, properties, align, &shift);
             if (alloc.ptr == nullptr)
             {
+                report("MEMORY_DESCRIPTOR: there is no memory left for another %llu MB, or the device doesn't allow that much", static_cast<unsigned long long>(bytes >> 20));
                 return nullptr;
             }
             // Vulkan doesn't clear memory, and on descriptor-patching devices
