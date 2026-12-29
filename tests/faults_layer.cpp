@@ -108,11 +108,12 @@ namespace
         {
             capabilities->currentExtent = capabilities->minImageExtent = capabilities->maxImageExtent = { 0, 0 };
         }
-        else if (faults.sizeUnknown)
+        else if (faults.size.width != 0)
         {
-            capabilities->currentExtent = { UINT32_MAX, UINT32_MAX };
-            capabilities->minImageExtent = { 1, 1 };
-            capabilities->maxImageExtent = { 16384, 16384 };
+            const bool known = faults.size.width != UINT32_MAX;
+            capabilities->currentExtent = faults.size;
+            capabilities->minImageExtent = known ? faults.size : VkExtent2D{ 1, 1 };
+            capabilities->maxImageExtent = known ? faults.size : VkExtent2D{ 16384, 16384 };
         }
         return result;
     }

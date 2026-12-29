@@ -287,6 +287,12 @@ namespace
 
         Frames frames = { window, queue, create(), gpuCreateSemaphore(device, 0) };
         const GpuTextureDesc desc = gpuSwapchainDesc(frames.swapchain);
+        // A window manager can give the window another size than was asked for, some time later.
+        const auto size = [&]
+        {
+            const uint3 dimensions = gpuSwapchainDesc(frames.swapchain).dimensions;
+            return std::to_string(dimensions.x) + " x " + std::to_string(dimensions.y);
+        };
         frames.draw(5);
         check(frames.images == 5 && messages.empty(), "it can be created after that");
 
@@ -370,6 +376,7 @@ namespace
         faults->queuePresent = VK_ERROR_OUT_OF_DATE_KHR;
         frames.draw(1);
         faults->queuePresent = VK_SUCCESS;
+        std::string last = size();
         const uint32_t created = faults->swapchainsCreated;
         const uint32_t presents = faults->presents;
         const uint32_t idleWaits = faults->idleWaits;
@@ -380,7 +387,7 @@ namespace
         check(faults->swapchainsCreated == created && faults->presents == presents, "  nothing is made or presented meanwhile");
         check(faults->idleWaits == idleWaits, "  no frame waits for the GPU");
         check(ms >= 190 && ms < 5000, "  20 frames take a bit of time (" + std::to_string(static_cast<int>(ms)) + " ms), but not long");
-        check(gpuSwapchainDesc(frames.swapchain).dimensions.x == desc.dimensions.x, "  its size is still the last one");
+        check(size() == last, "  its size is still the last one");
         faults->minimized = false;
         frames.draw(5);
         check(frames.images == 5 && messages.empty(), "  and works again after that");
@@ -406,6 +413,7 @@ namespace
         frames.draw(5);
         check(frames.images == 5 && messages.empty(), "  and a new swapchain works");
         gpuWaitSemaphore(frames.semaphore, frames.frame);
+        last = size();
         gpuDestroySwapchain(frames.swapchain);
 
         faults->minimized = true;
@@ -416,7 +424,7 @@ namespace
         check(frames.images == 0 && messages.empty(), "  no image");
         faults->minimized = false;
         frames.draw(5);
-        check(frames.images == 5 && gpuSwapchainDesc(frames.swapchain).dimensions.x == desc.dimensions.x && messages.empty(), "  and works after that, with its size");
+        check(frames.images == 5 && size() == last && messages.empty(), "  and works after that, with its size");
 
         faults->minimized = true;
         auto unused = create();
@@ -428,14 +436,9 @@ namespace
         gpuDestroySwapchain(frames.swapchain);
 
         // Where only the window knows its size, and nothing gets OUT_OF_DATE when it changes.
-        const auto size = [&]
-        {
-            const uint3 dimensions = gpuSwapchainDesc(frames.swapchain).dimensions;
-            return std::to_string(dimensions.x) + " x " + std::to_string(dimensions.y);
-        };
-        faults->sizeUnknown = true;
+        faults->size = { UINT32_MAX, UINT32_MAX };
         frames.swapchain = create();
-        check(size() == "64 x 64", "a surface that doesn't report its size has the window's");
+        check(size() == last, "a surface that doesn't report its size has the window's");
         bool followed = true;
         for (int width : { 100, 40, 64 })
         {
@@ -456,7 +459,7 @@ namespace
         gpuSetSurfaceSize(surface, 0, 0);
         check(gpuSwapchainImage(frames.swapchain) != nullptr && size() == "50 x 30", "  and keeps it while there is no other");
         gpuPresent(frames.swapchain, frames.semaphore, frames.frame);
-        faults->sizeUnknown = false;
+        faults->size = { 64, 64 };
         gpuSetSurfaceSize(nullptr, 1, 1);
         gpuWaitSemaphore(frames.semaphore, frames.frame);
         gpuDestroySwapchain(frames.swapchain);
@@ -465,6 +468,7 @@ namespace
         gpuSetSurfaceSize(surface, 50, 30);
         frames.draw(5);
         check(size() == "64 x 64" && faults->swapchainsCreated == before, "a surface that reports its size has that one");
+        faults->size = { 0, 0 };
         gpuWaitSemaphore(frames.semaphore, frames.frame);
         gpuDestroySwapchain(frames.swapchain);
         gpuDestroySemaphore(frames.semaphore);

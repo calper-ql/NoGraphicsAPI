@@ -23,7 +23,7 @@ struct Faults
     uint32_t outOfDate = 0;                 // acquiring an image fails with that this often, and then works
     bool minimized = false;                 // windows have no size, as on Windows
     uint32_t minimizedAfter = UINT32_MAX;   // or have no more, once their size was asked for this often
-    bool sizeUnknown = false;               // windows don't report their size, as on Wayland
+    VkExtent2D size = { 0, 0 };             // what windows report as theirs, unless 0; UINT32_MAX: none, as on Wayland
     const char* missingExtension = nullptr; // that no device has
 
     // How often these were called.
