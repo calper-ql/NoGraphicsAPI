@@ -89,7 +89,9 @@ fi
 # made the validation layer report anything.
 echo "==> Windowed (Xvfb)"
 if command -v Xvfb > /dev/null; then
-    Xvfb -displayfd 3 -screen 0 1280x800x24 -nolisten tcp 3> xvfb_display.log 2> xvfb.log &
+    # -noreset: or it starts anew when the last window closes, and refuses the next one if that
+    # opens at the same moment.
+    Xvfb -displayfd 3 -screen 0 1280x800x24 -nolisten tcp -noreset 3> xvfb_display.log 2> xvfb.log &
     xvfb=$!
     trap 'kill "$xvfb" 2> /dev/null || true' EXIT
     for _ in $(seq 100); do
