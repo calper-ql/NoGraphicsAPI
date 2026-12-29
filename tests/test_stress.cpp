@@ -12,7 +12,9 @@
 //     --device N
 //
 // On lavapipe the process grows by 20 MB or so a second: for each different size of a texture, it
-// keeps a table of 128 KB with the functions that sample it, until the device is destroyed.
+// keeps a table of 128 KB with the functions that sample it, until the device is destroyed. The
+// validation layer makes it grow too, by 1 MB or so a second on a GPU. To measure without it, set
+// NGAPI_TEST_ALLOW_NO_VALIDATION=1 and VK_LOADER_LAYERS_DISABLE=VK_LAYER_KHRONOS_validation.
 #include "test_common.h"
 
 #include "Utilities.h" // loadIR

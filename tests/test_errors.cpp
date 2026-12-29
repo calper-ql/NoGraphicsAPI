@@ -82,6 +82,14 @@ namespace
         gpuDestroyInstance();
         faults->missingExtension = nullptr;
 
+        for (const char* value : { "0", "", "1" })
+        {
+            setenv("NGAPI_VALIDATION", value, 1);
+            gpuCreateInstance();
+            check(faults->validation == (*value == '1'), "NGAPI_VALIDATION=" + std::string(value) + (*value == '1' ? " turns validation on" : " doesn't turn validation on"));
+            gpuDestroyInstance();
+        }
+
         gpuCreateInstance();
         check(gpuCreateDevice(1000) == nullptr && said({ "device 1000" }), "a device that isn't there");
         faults->createDevice = VK_ERROR_INITIALIZATION_FAILED;

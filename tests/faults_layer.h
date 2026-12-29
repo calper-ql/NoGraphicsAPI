@@ -27,6 +27,8 @@ struct Faults
     VkExtent2D size = { 0, 0 };             // what windows report as theirs, unless 0; UINT32_MAX: none, as on Wayland
     const char* missingExtension = nullptr; // that no device has
 
+    bool validation = false; // whether the library asked for the validation layer
+
     // How often these were called.
     uint32_t swapchainsCreated = 0;
     uint32_t presents = 0;

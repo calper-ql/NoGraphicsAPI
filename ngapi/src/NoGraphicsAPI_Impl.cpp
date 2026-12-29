@@ -20,6 +20,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <mutex>
 #include <optional>
@@ -312,6 +313,13 @@ static void report(const char* format, ...)
     {
         std::fprintf(stderr, "NoGraphicsAPI: %s\n", message.c_str());
     }
+}
+
+// Whether an environment variable turns something on: it is set, and not to 0 or to nothing.
+static bool isOn(const char* variable)
+{
+    const char* value = std::getenv(variable);
+    return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
 }
 
 // Memory's name in a message: gpuMalloc's, or none.
@@ -917,7 +925,7 @@ struct VulkanInstance
         // the validation layer wraps every command with a global lock and adds
         // ~10us per recorded command, which both serializes multithreaded
         // recording and dominates single-threaded recording time.
-        const bool enableValidation = std::getenv("NGAPI_VALIDATION") != nullptr;
+        const bool enableValidation = isOn("NGAPI_VALIDATION");
 
         auto instanceRet = instanceBuilder
                                .request_validation_layers(enableValidation)
@@ -1359,7 +1367,7 @@ struct VulkanDevice
         // functions are device-dispatchable. Load them lazily only when the user
         // opts in via NGAPI_MARKERS; if the extension wasn't enabled the loader
         // returns null and every marker call short-circuits.
-        if (std::getenv("NGAPI_MARKERS") != nullptr)
+        if (isOn("NGAPI_MARKERS"))
         {
             VkDevice vkDevice = vulkanDevice->device.device;
             PFN_vkGetDeviceProcAddr getDeviceProcAddr = vulkanDevice->device.fp_vkGetDeviceProcAddr;
@@ -1367,7 +1375,7 @@ struct VulkanDevice
             vulkanDevice->cmdEndDebugUtilsLabel = reinterpret_cast<PFN_vkCmdEndDebugUtilsLabelEXT>(getDeviceProcAddr(vkDevice, "vkCmdEndDebugUtilsLabelEXT"));
             vulkanDevice->cmdInsertDebugUtilsLabel = reinterpret_cast<PFN_vkCmdInsertDebugUtilsLabelEXT>(getDeviceProcAddr(vkDevice, "vkCmdInsertDebugUtilsLabelEXT"));
         }
-        if (std::getenv("NGAPI_MARKERS") != nullptr || std::getenv("NGAPI_VALIDATION") != nullptr)
+        if (isOn("NGAPI_MARKERS") || isOn("NGAPI_VALIDATION"))
         {
             vulkanDevice->setDebugUtilsObjectName = reinterpret_cast<PFN_vkSetDebugUtilsObjectNameEXT>(
                 vulkanDevice->device.fp_vkGetDeviceProcAddr(vulkanDevice->device.device, "vkSetDebugUtilsObjectNameEXT"));

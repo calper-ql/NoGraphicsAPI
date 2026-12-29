@@ -47,6 +47,8 @@ namespace
 
     VKAPI_ATTR VkResult VKAPI_CALL createInstance(const VkInstanceCreateInfo* info, const VkAllocationCallbacks* allocator, VkInstance* instance)
     {
+        faults.validation = std::any_of(info->ppEnabledLayerNames, info->ppEnabledLayerNames + info->enabledLayerCount, [](const char* layer)
+                                        { return std::strcmp(layer, "VK_LAYER_KHRONOS_validation") == 0; });
         if (faults.createInstance != VK_SUCCESS)
         {
             return faults.createInstance;
