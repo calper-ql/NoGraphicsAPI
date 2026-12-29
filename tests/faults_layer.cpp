@@ -212,6 +212,13 @@ namespace
         return nextDevice<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(device);
     }
 
+    VKAPI_ATTR VkResult VKAPI_CALL setObjectName(VkDevice device, const VkDebugUtilsObjectNameInfoEXT* info)
+    {
+        std::strncpy(faults.objectName, info->pObjectName, sizeof(faults.objectName) - 1);
+        const auto next = nextDevice<PFN_vkSetDebugUtilsObjectNameEXT>("vkSetDebugUtilsObjectNameEXT");
+        return next != nullptr ? next(device, info) : VK_SUCCESS;
+    }
+
     VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL getInstanceProcAddr(VkInstance instance, const char* name);
     VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL getDeviceProcAddr(VkDevice device, const char* name);
 
@@ -245,6 +252,7 @@ namespace
         { "vkWaitSemaphores", any(&waitSemaphores) },
         { "vkWaitSemaphoresKHR", any(&waitSemaphores) },
         { "vkDeviceWaitIdle", any(&deviceWaitIdle) },
+        { "vkSetDebugUtilsObjectNameEXT", any(&setObjectName) },
     };
 
     PFN_vkVoidFunction find(const std::map<std::string, PFN_vkVoidFunction>& functions, const char* name)

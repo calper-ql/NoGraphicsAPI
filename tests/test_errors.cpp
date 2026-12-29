@@ -155,6 +155,20 @@ namespace
         faults->createAccelerationStructure = VK_SUCCESS;
         gpuFree(device, memory);
 
+        // Debuggers see the name of a texture's memory.
+        const GpuTextureDesc texture = { .dimensions = { 4, 4 }, .format = FORMAT_RGBA8_UNORM };
+        const auto size = gpuTextureSizeAlign(device, texture);
+        for (const char* name : { "a texture", static_cast<const char*>(nullptr) })
+        {
+            std::memset(faults->objectName, 0, sizeof(faults->objectName));
+            void* named = gpuMalloc(device, 3 * size.align + size.size, size.align, MEMORY_GPU, name);
+            void* others = gpuMalloc(device, 100, MEMORY_GPU, "another");
+            gpuDestroyTexture(gpuCreateTexture(device, texture, static_cast<char*>(named) + 3 * size.align));
+            check(std::string(faults->objectName) == (name != nullptr ? name : ""), name != nullptr ? "a texture has the name of the memory it is in" : "  and none if that has none");
+            gpuFree(device, named);
+            gpuFree(device, others);
+        }
+
         // Without a hook, messages go to stderr.
         std::fflush(stderr);
         const int screen = dup(STDERR_FILENO);

@@ -29,6 +29,14 @@ works for a pointer into the middle of an allocation too.
 - `gpuMalloc` returns `nullptr` when there is no memory left, or when that is
   more than the device allows at once.
 - Memory isn't cleared, except `MEMORY_DESCRIPTOR`.
+- An allocation can have a name, as the last argument. Messages have it, and
+  debuggers show it for the textures in that memory (with `NGAPI_MARKERS=1`):
+
+  ```cpp
+  void* memory = gpuMalloc(device, size.size, size.align, MEMORY_GPU, "shadow map");
+  ```
+
+- What was never freed is listed when the device is destroyed, with those names.
 - Allocations are cheap. They come from large blocks, and start at a multiple of
   at least 256 bytes. `gpuReserveMemory` makes the blocks up front, and
   `gpuMemoryStats` tells how full they are.

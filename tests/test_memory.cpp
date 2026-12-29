@@ -171,12 +171,18 @@ namespace
     }
 
     int messages = 0;
+    std::string lastMessage;
+
+    void onMessage(const char* message)
+    {
+        messages++;
+        lastMessage = message;
+    }
 
     // More than there can be: refused with a message, and without asking Vulkan for what it doesn't allow.
     void testTooMuch(GpuDevice device)
     {
-        gpuSetMessageHook([](const char*)
-                          { messages++; });
+        gpuSetMessageHook(onMessage);
         const std::pair<MEMORY, const char*> kinds[] = { { MEMORY_DEFAULT, "MEMORY_DEFAULT" }, { MEMORY_GPU, "MEMORY_GPU" }, { MEMORY_READBACK, "MEMORY_READBACK" }, { MEMORY_DESCRIPTOR, "MEMORY_DESCRIPTOR" } };
         for (const auto& [memory, name] : kinds)
         {
@@ -213,6 +219,61 @@ namespace
         }
         gpuSetMessageHook(nullptr);
     }
+
+    // gpuMalloc's names: in messages, and in the list of what was never freed.
+    void testNames(uint32_t deviceIndex)
+    {
+        gpuSetMessageHook(onMessage);
+        const auto has = [](const std::string& part)
+        { return lastMessage.find(part) != std::string::npos; };
+
+        auto device = gpuCreateDevice(deviceIndex);
+        messages = 0;
+        {
+            std::string name = "shadow map"; // which doesn't live as long
+            gpuMalloc(device, 5000, MEMORY_GPU, name.c_str());
+            name = "overwritten";
+        }
+        check(gpuMalloc(device, size_t(1) << 50, MEMORY_GPU, "too large") == nullptr && messages == 1 && has("\"too large\""), "names: in the message about too much memory");
+        check(gpuMalloc(device, size_t(1) << 50, MEMORY_DESCRIPTOR, "too many") == nullptr && messages == 2 && has("\"too many\""), "names: and that of MEMORY_DESCRIPTOR");
+
+        const GpuTextureDesc desc = { .dimensions = { 64, 64 }, .format = FORMAT_RGBA8_UNORM };
+        const auto [size, align] = gpuTextureSizeAlign(device, desc);
+        char* memory = static_cast<char*>(gpuMalloc(device, size + align, align, MEMORY_GPU, "a texture's"));
+        check(gpuCreateTexture(device, desc, memory + align / 2) == nullptr && messages == 3 && has("\"a texture's\""), "names: in the message about a texture's alignment");
+        gpuFree(device, memory);
+
+        gpuMalloc(device, 300000, 4096, MEMORY_DEFAULT, "vertices");
+        gpuMalloc(device, 100, MEMORY_READBACK);
+        gpuMalloc(device, 700000, MEMORY_DESCRIPTOR, "texture heap");
+        gpuFree(device, gpuMalloc(device, 100000, MEMORY_DEFAULT, "freed"));
+        gpuFree(device, gpuMalloc(device, 100000, MEMORY_DESCRIPTOR, "freed"));
+        gpuDestroyDevice(device);
+        check(messages == 4 && lastMessage == "never freed: 4 allocations"
+                                              "\n  \"texture heap\", 700000 bytes of MEMORY_DESCRIPTOR"
+                                              "\n  \"vertices\", 300032 bytes of MEMORY_DEFAULT"
+                                              "\n  \"shadow map\", 5120 bytes of MEMORY_GPU"
+                                              "\n  without a name, 256 bytes of MEMORY_READBACK",
+              "names: what was never freed is listed, the largest first");
+
+        device = gpuCreateDevice(deviceIndex);
+        for (int i = 0; i < 12; i++)
+        {
+            gpuMalloc(device, 1000);
+        }
+        gpuDestroyDevice(device);
+        check(messages == 5 && has("never freed: 12 allocations") && has("and 2 more"), "names: a long list is cut short");
+
+        // All queues have the library's own memory by then.
+        device = gpuCreateDevice(deviceIndex);
+        for (QUEUE kind : { QUEUE_GRAPHICS, QUEUE_COMPUTE, QUEUE_TRANSFER })
+        {
+            gpuDestroyQueue(gpuCreateQueue(device, kind));
+        }
+        gpuDestroyDevice(device);
+        check(messages == 5, "names: there is no message if all was freed, as for what the library allocates itself");
+        gpuSetMessageHook(nullptr);
+    }
 } // namespace
 
 int main(int argc, char** argv)
@@ -233,6 +294,7 @@ int main(int argc, char** argv)
     testPools(device);
     testTooMuch(device);
     gpuDestroyDevice(device);
+    testNames(args.device);
     test::endValidationCapture();
     gpuDestroyInstance();
 

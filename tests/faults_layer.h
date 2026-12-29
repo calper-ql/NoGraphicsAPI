@@ -30,6 +30,7 @@ struct Faults
     uint32_t swapchainsCreated = 0;
     uint32_t presents = 0;
     uint32_t idleWaits = 0;
+    char objectName[64] = {}; // the last one given
 };
 
 // Exported by the layer, by this name.

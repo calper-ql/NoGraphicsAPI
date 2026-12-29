@@ -617,8 +617,11 @@ GpuDevice gpuCreateDevice(uint32_t deviceIndex, GpuDeviceOptions options = {});
 void gpuDestroyDevice(GpuDevice device);
 
 // Memory
-void* gpuMalloc(GpuDevice device, size_t bytes, MEMORY memory = MEMORY_DEFAULT);
-void* gpuMalloc(GpuDevice device, size_t bytes, size_t align, MEMORY memory = MEMORY_DEFAULT);
+//
+// The name is for messages, as about what was never freed, and for debuggers, which show it for the
+// textures there. It is copied.
+void* gpuMalloc(GpuDevice device, size_t bytes, MEMORY memory = MEMORY_DEFAULT, const char* name = nullptr);
+void* gpuMalloc(GpuDevice device, size_t bytes, size_t align, MEMORY memory = MEMORY_DEFAULT, const char* name = nullptr);
 void gpuFree(GpuDevice device, void* ptr);
 void* gpuHostToDevicePointer(GpuDevice device, void* ptr);
 
