@@ -93,6 +93,100 @@ namespace
         gpuDestroyInstance();
     }
 
+    // Calls `create` with memory for nothing, then for one object, for two, and so on until
+    // it works. Before that it has to return nullptr, and say each time that memory ran out.
+    template <typename Create>
+    auto createWithLittleMemory(const std::string& what, Create create)
+    {
+        decltype(create()) result = nullptr;
+        bool ok = true;
+        uint32_t objects = 0;
+        for (; result == nullptr && ok && objects < 100; objects++)
+        {
+            faults->creations = objects;
+            result = create();
+            faults->creations = UINT32_MAX;
+            ok = result != nullptr ? messages.empty() : said({ "memory" });
+        }
+        check(ok && result != nullptr, what + " without the memory for it (" + std::to_string(objects - 1) + " objects)");
+        return result;
+    }
+
+    // The shader with other static samplers: `lod` is the lowest mip that they read, times 16,
+    // and what they add to it (see Sampler.h).
+    std::vector<uint8_t> withSamplers(std::vector<uint8_t> ir, uint64_t lod)
+    {
+        std::vector<uint32_t> words(ir.size() / sizeof(uint32_t));
+        std::memcpy(words.data(), ir.data(), ir.size());
+        for (size_t at = 5; at < words.size() && words[at] >> 16 != 0; at += words[at] >> 16)
+        {
+            constexpr uint32_t specConstantOf64Bits = 5 << 16 | 50;
+            if (words[at] == specConstantOf64Bits && words[at + 4] >> 16 == 0x4E47)
+            {
+                const uint64_t state = (uint64_t(words[at + 4]) << 32 | words[at + 3]) ^ lod << 23;
+                words[at + 3] = static_cast<uint32_t>(state);
+                words[at + 4] = static_cast<uint32_t>(state >> 32);
+            }
+        }
+        std::memcpy(ir.data(), words.data(), ir.size());
+        return ir;
+    }
+
+    void testLittleMemory(uint32_t deviceIndex)
+    {
+        auto device = createWithLittleMemory("a device", [&]
+                                             { return gpuCreateDevice(deviceIndex); });
+        if (device == nullptr)
+        {
+            return;
+        }
+        auto queue = createWithLittleMemory("a queue", [&]
+                                            { return gpuCreateQueue(device); });
+        auto heap = createWithLittleMemory("a texture heap", [&]
+                                           { return gpuMalloc(device, 1024 * sizeof(GpuTextureDescriptor), MEMORY_DESCRIPTOR); });
+        auto memory = createWithLittleMemory("memory", [&]
+                                             { return gpuMalloc(device, 1024 * sizeof(GpuTextureDescriptor)); });
+        auto sampling = shader("tests/Textures");
+        gpuFreePipeline(createWithLittleMemory("a pipeline with samplers", [&]
+                                               { return gpuCreateComputePipeline(device, sampling, "sampleTexture"); }));
+
+        auto commandBuffer = gpuStartCommandRecording(queue);
+        gpuSetActiveTextureHeapPtr(commandBuffer, gpuHostToDevicePointer(device, memory));
+        check(said({ "gpuSetActiveTextureHeapPtr", "MEMORY_DESCRIPTOR" }), "a texture heap in other memory");
+        gpuSetActiveTextureHeapPtr(commandBuffer, static_cast<char*>(gpuHostToDevicePointer(device, heap)) + 1);
+        check(said({ "gpuSetActiveTextureHeapPtr", "multiple of" }), "a texture heap that starts anywhere");
+        gpuSetActiveTextureHeapPtr(commandBuffer, nullptr);
+        check(said({ "gpuSetActiveTextureHeapPtr", "MEMORY_DESCRIPTOR" }), "no texture heap");
+        gpuSetActiveTextureHeapPtr(commandBuffer, gpuHostToDevicePointer(device, heap));
+        check(messages.empty(), "one as it should be");
+        auto semaphore = gpuCreateSemaphore(device, 0);
+        gpuSubmit(queue, Span<GpuCommandBuffer>(&commandBuffer, 1), semaphore, 1);
+        gpuWaitSemaphore(semaphore, 1);
+        gpuDestroySemaphore(semaphore);
+
+        // The samplers are made before the pipeline, which would take longer.
+        uint32_t shaders = 1;
+        faults->createPipelines = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        do
+        {
+            messages.clear();
+            auto other = withSamplers(sampling, shaders++);
+            gpuCreateComputePipeline(device, other, "sampleTexture");
+        } while (shaders < 1100 && messages.size() == 1 && messages[0].find("samplers") == std::string::npos);
+        faults->createPipelines = VK_SUCCESS;
+        check(said({ "samplers", "1023" }), "too many different samplers (in " + std::to_string(shaders) + " shaders)");
+        auto another = withSamplers(sampling, shaders);
+        check(gpuCreateComputePipeline(device, another, "sampleTexture") == nullptr && said({ "samplers" }), "  and still too many");
+        auto pipeline = gpuCreateComputePipeline(device, sampling, "sampleTexture");
+        check(pipeline != nullptr && messages.empty(), "  but those there are can be used");
+
+        gpuFreePipeline(pipeline);
+        gpuFree(device, memory);
+        gpuFree(device, heap);
+        gpuDestroyQueue(queue);
+        gpuDestroyDevice(device);
+    }
+
     void testPipelines(GpuDevice device)
     {
         auto compute = shader("compute/Compute");
@@ -547,6 +641,7 @@ int main(int argc, char** argv)
 
     gpuCreateInstance();
     test::beginValidationCapture();
+    testLittleMemory(args.device);
     auto window = ngapi::createWindow("NoGraphicsAPI - errors test", 64, 64);
     auto surface = ngapi::createSurface(window);
     for (int part = 0; part < 4; part++)

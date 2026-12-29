@@ -1001,9 +1001,9 @@ struct VulkanDevice
     std::atomic<bool> lost = false;
     VkSampler defaultSampler = VK_NULL_HANDLE;
     std::map<VkPipelineBindPoint, VkPipelineLayout> layout;
-    VkDescriptorSetLayout textureSetLayout;
-    VkDescriptorSetLayout rwTextureSetLayout;
-    VkDescriptorSetLayout samplerSetLayout;
+    VkDescriptorSetLayout textureSetLayout = VK_NULL_HANDLE;
+    VkDescriptorSetLayout rwTextureSetLayout = VK_NULL_HANDLE;
+    VkDescriptorSetLayout samplerSetLayout = VK_NULL_HANDLE;
 
     // Thread safety. submitMutex serializes the externally-synchronized
     // VkQueues (submits, presents) and what DeviceQueue has for them;
@@ -1379,10 +1379,11 @@ struct VulkanDevice
         VkSemaphoreCreateInfo progressInfo = {};
         progressInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
         progressInfo.pNext = &timelineInfo;
+        VkResult result = VK_SUCCESS;
         for (DeviceQueue& queue : vulkanDevice->queues)
         {
             vulkanDevice->dispatchTable.getDeviceQueue(queue.family, queue.index, &queue.queue);
-            vulkanDevice->dispatchTable.createSemaphore(&progressInfo, nullptr, &queue.progress);
+            result = result == VK_SUCCESS ? vulkanDevice->dispatchTable.createSemaphore(&progressInfo, nullptr, &queue.progress) : result;
         }
 
         VkSamplerCreateInfo samplerInfo{};
@@ -1394,9 +1395,14 @@ struct VulkanDevice
         samplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
         samplerInfo.borderColor = VK_BORDER_COLOR_INT_OPAQUE_BLACK;
         samplerInfo.unnormalizedCoordinates = VK_FALSE;
-        vulkanDevice->dispatchTable.createSampler(&samplerInfo, nullptr, &vulkanDevice->defaultSampler);
-
-        vulkanDevice->createPipelineLayout();
+        result = result == VK_SUCCESS ? vulkanDevice->dispatchTable.createSampler(&samplerInfo, nullptr, &vulkanDevice->defaultSampler) : result;
+        result = result == VK_SUCCESS ? vulkanDevice->createPipelineLayout() : result;
+        if (result != VK_SUCCESS)
+        {
+            report("can't create device %u: %s", deviceIndex, reason(result).c_str());
+            delete vulkanDevice;
+            return nullptr;
+        }
 
         return vulkanDevice;
     }
@@ -1596,17 +1602,19 @@ struct VulkanDevice
             dispatchTable.destroyBuffer(alloc.buffer, nullptr);
             return {};
         }
-        dispatchTable.bindBufferMemory(alloc.buffer, alloc.memory, 0);
+        if (dispatchTable.bindBufferMemory(alloc.buffer, alloc.memory, 0) != VK_SUCCESS ||
+            ((properties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && dispatchTable.mapMemory(alloc.memory, 0, VK_WHOLE_SIZE, 0, &alloc.ptr) != VK_SUCCESS))
+        {
+            dispatchTable.destroyBuffer(alloc.buffer, nullptr);
+            dispatchTable.freeMemory(alloc.memory, nullptr);
+            return {};
+        }
 
         VkBufferDeviceAddressInfo addressInfo = {};
         addressInfo.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
         addressInfo.buffer = alloc.buffer;
         alloc.address = dispatchTable.getBufferDeviceAddress(&addressInfo);
 
-        if (properties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
-        {
-            dispatchTable.mapMemory(alloc.memory, 0, VK_WHOLE_SIZE, 0, &alloc.ptr);
-        }
         if (shift != nullptr)
         {
             *shift = alignment > 1 ? (alignment - (alloc.address % alignment)) % alignment : 0;
@@ -2016,7 +2024,7 @@ struct VulkanDevice
         return dispatchTable.createImageView(&viewInfo, nullptr, &view) == VK_SUCCESS ? view : VK_NULL_HANDLE;
     }
 
-    void createPipelineLayout()
+    VkResult createPipelineLayout()
     {
         VkDescriptorSetLayoutBinding textureBinding = {};
         textureBinding.binding = 0;
@@ -2038,7 +2046,11 @@ struct VulkanDevice
         descriptorSetLayoutCreateInfo.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
         descriptorSetLayoutCreateInfo.bindingCount = 1;
         descriptorSetLayoutCreateInfo.pBindings = &textureBinding;
-        dispatchTable.createDescriptorSetLayout(&descriptorSetLayoutCreateInfo, nullptr, &textureSetLayout);
+        VkResult result = dispatchTable.createDescriptorSetLayout(&descriptorSetLayoutCreateInfo, nullptr, &textureSetLayout);
+        if (result != VK_SUCCESS)
+        {
+            return result;
+        }
 
         VkDescriptorSetLayoutBinding rwTextureBinding = {};
         rwTextureBinding.binding = 0;
@@ -2052,7 +2064,11 @@ struct VulkanDevice
         rwDescriptorSetLayoutCreateInfo.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
         rwDescriptorSetLayoutCreateInfo.bindingCount = 1;
         rwDescriptorSetLayoutCreateInfo.pBindings = &rwTextureBinding;
-        dispatchTable.createDescriptorSetLayout(&rwDescriptorSetLayoutCreateInfo, nullptr, &rwTextureSetLayout);
+        result = dispatchTable.createDescriptorSetLayout(&rwDescriptorSetLayoutCreateInfo, nullptr, &rwTextureSetLayout);
+        if (result != VK_SUCCESS)
+        {
+            return result;
+        }
 
         VkDescriptorSetLayoutBinding samplerBinding = {};
         samplerBinding.binding = 0;
@@ -2065,7 +2081,11 @@ struct VulkanDevice
         samplerDescriptorSetLayoutCreateInfo.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
         samplerDescriptorSetLayoutCreateInfo.bindingCount = 1;
         samplerDescriptorSetLayoutCreateInfo.pBindings = &samplerBinding;
-        dispatchTable.createDescriptorSetLayout(&samplerDescriptorSetLayoutCreateInfo, nullptr, &samplerSetLayout);
+        result = dispatchTable.createDescriptorSetLayout(&samplerDescriptorSetLayoutCreateInfo, nullptr, &samplerSetLayout);
+        if (result != VK_SUCCESS)
+        {
+            return result;
+        }
 
         dispatchTable.getDescriptorSetLayoutSizeEXT(textureSetLayout, &descriptorSetLayoutSize);
         dispatchTable.getDescriptorSetLayoutBindingOffsetEXT(textureSetLayout, 0, &descriptorSetLayoutOffset);
@@ -2094,10 +2114,11 @@ struct VulkanDevice
             pipelineLayoutCreateInfo.pushConstantRangeCount = 1;
             pipelineLayoutCreateInfo.pPushConstantRanges = &pushConstantRange;
 
-            VkPipelineLayout pipelineLayout;
-            dispatchTable.createPipelineLayout(&pipelineLayoutCreateInfo, nullptr, &pipelineLayout);
-
-            layout[VK_PIPELINE_BIND_POINT_GRAPHICS] = pipelineLayout;
+            result = dispatchTable.createPipelineLayout(&pipelineLayoutCreateInfo, nullptr, &layout[VK_PIPELINE_BIND_POINT_GRAPHICS]);
+            if (result != VK_SUCCESS)
+            {
+                return result;
+            }
         }
 
         // Compute
@@ -2119,13 +2140,11 @@ struct VulkanDevice
             pipelineLayoutCreateInfo.pushConstantRangeCount = 1;
             pipelineLayoutCreateInfo.pPushConstantRanges = &pushConstantRange;
 
-            VkPipelineLayout pipelineLayout;
-            dispatchTable.createPipelineLayout(&pipelineLayoutCreateInfo, nullptr, &pipelineLayout);
-
-            layout[VK_PIPELINE_BIND_POINT_COMPUTE] = pipelineLayout;
+            result = dispatchTable.createPipelineLayout(&pipelineLayoutCreateInfo, nullptr, &layout[VK_PIPELINE_BIND_POINT_COMPUTE]);
         }
 
         // Ray tracing ignored for now
+        return result;
     }
 };
 
@@ -2282,7 +2301,7 @@ GpuDeviceDesc gpuDeviceDesc(uint32_t index)
 
 // Defined after pipeline creation below; creates everything that used to be
 // lazily initialized so no first-use initialization races command recording.
-void initDeviceResources(GpuDevice device);
+bool initDeviceResources(GpuDevice device);
 
 GpuDevice gpuCreateDevice(uint32_t deviceIndex, GpuDeviceOptions options)
 {
@@ -2299,7 +2318,12 @@ GpuDevice gpuCreateDevice(uint32_t deviceIndex, GpuDeviceOptions options)
     }
 
     GpuDevice device = new GpuDevice_T{ vulkanDevice };
-    initDeviceResources(device);
+    if (!initDeviceResources(device)) // which said why
+    {
+        delete vulkanDevice;
+        delete device;
+        return nullptr;
+    }
     return device;
 }
 
@@ -2925,11 +2949,11 @@ GpuTextureDescriptor gpuRWTextureViewDescriptor(GpuTexture texture, GpuViewDesc 
 
 // Lazily creates the internal sampler descriptor heap (set 2) with the
 // default sampler at slot 0; static samplers fill the slots above it.
-void ensureSamplerHeap(VulkanDevice* vulkanDevice)
+bool ensureSamplerHeap(VulkanDevice* vulkanDevice)
 {
     if (vulkanDevice->samplerDescriptors.buffer != VK_NULL_HANDLE)
     {
-        return;
+        return true;
     }
 
     auto cpu = gpuMallocHidden(vulkanDevice,
@@ -2939,6 +2963,10 @@ void ensureSamplerHeap(VulkanDevice* vulkanDevice)
                                librarysOwn,
                                true // sampler
     );
+    if (cpu == nullptr)
+    {
+        return false;
+    }
 
     vulkanDevice->samplerDescriptors = vulkanDevice->findAllocation(cpu);
 
@@ -2947,6 +2975,7 @@ void ensureSamplerHeap(VulkanDevice* vulkanDevice)
     samplerDescriptorGetInfo.type = VK_DESCRIPTOR_TYPE_SAMPLER;
     samplerDescriptorGetInfo.data.pSampler = &vulkanDevice->defaultSampler;
     vulkanDevice->dispatchTable.getDescriptorEXT(&samplerDescriptorGetInfo, vulkanDevice->descriptorBufferProperties.samplerDescriptorSize, vulkanDevice->samplerDescriptors.ptr);
+    return true;
 }
 
 // Scans SPIR-V for sampler declarations (see Sampler.h): 64-bit specialization
@@ -3015,8 +3044,8 @@ StaticSamplerRequests findStaticSamplerRequests(ByteSpan ir)
 }
 
 // Returns the sampler heap slot for a packed 48-bit sampler state, creating
-// and deduplicating the VkSampler on first use.
-uint32_t staticSamplerSlot(VulkanDevice* vulkanDevice, uint64_t packedState)
+// and deduplicating the VkSampler on first use. None if it can't be created.
+std::optional<uint32_t> staticSamplerSlot(VulkanDevice* vulkanDevice, uint64_t packedState)
 {
     // Pipelines may be created from any thread; the lock covers the dedup
     // lookup, slot allocation and the descriptor write.
@@ -3028,7 +3057,12 @@ uint32_t staticSamplerSlot(VulkanDevice* vulkanDevice, uint64_t packedState)
         return existing->second;
     }
 
-    ensureSamplerHeap(vulkanDevice);
+    const uint32_t slot = vulkanDevice->nextSamplerSlot;
+    if (slot == VulkanDevice::samplerCount)
+    {
+        report("can't create a pipeline: there are %u different static samplers already, and can't be more", slot - 1); // without the default one
+        return std::nullopt;
+    }
 
     constexpr VkFilter filters[] = { VK_FILTER_NEAREST, VK_FILTER_LINEAR };
     constexpr VkSamplerMipmapMode mipModes[] = { VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SAMPLER_MIPMAP_MODE_LINEAR };
@@ -3070,11 +3104,14 @@ uint32_t staticSamplerSlot(VulkanDevice* vulkanDevice, uint64_t packedState)
     const uint32_t maxLodBits = (packedState >> 39) & 255;
     samplerInfo.maxLod = maxLodBits == 255 ? VK_LOD_CLAMP_NONE : static_cast<float>(maxLodBits) / 16.0f;
 
-    const uint32_t slot = vulkanDevice->nextSamplerSlot++;
-    assert(slot < VulkanDevice::samplerCount);
-
-    VkSampler sampler;
-    vulkanDevice->dispatchTable.createSampler(&samplerInfo, nullptr, &sampler);
+    VkSampler sampler = VK_NULL_HANDLE;
+    const VkResult result = vulkanDevice->dispatchTable.createSampler(&samplerInfo, nullptr, &sampler);
+    if (result != VK_SUCCESS)
+    {
+        reportFailure(vulkanDevice, "can't create a pipeline's static sampler", result);
+        return std::nullopt;
+    }
+    vulkanDevice->nextSamplerSlot++;
     vulkanDevice->staticSamplers.push_back(sampler);
 
     VkDescriptorGetInfoEXT getInfo = {};
@@ -3103,15 +3140,20 @@ struct StaticSamplerStage
     std::vector<uint8_t> patchedIR;
 
     // Returns the IR to create the shader module from and sets *specInfo for
-    // the stage (or nullptr).
+    // the stage (or nullptr). No IR if a sampler can't be created.
     ByteSpan prepare(VulkanDevice* vulkanDevice, ByteSpan ir, const VkSpecializationInfo** specInfo)
     {
         auto requests = findStaticSamplerRequests(ir);
 
         for (auto& [specId, packedState] : requests.spec)
         {
+            const auto slot = staticSamplerSlot(vulkanDevice, packedState);
+            if (!slot)
+            {
+                return {};
+            }
             entries.push_back({ specId, static_cast<uint32_t>(slots.size() * sizeof(uint64_t)), sizeof(uint64_t) });
-            slots.push_back(staticSamplerSlot(vulkanDevice, packedState));
+            slots.push_back(*slot);
         }
         *specInfo = nullptr;
         if (!entries.empty())
@@ -3131,7 +3173,12 @@ struct StaticSamplerStage
         uint32_t* words = reinterpret_cast<uint32_t*>(patchedIR.data());
         for (auto& [wordIndex, packedState] : requests.inlineLiterals)
         {
-            words[wordIndex] = staticSamplerSlot(vulkanDevice, packedState);
+            const auto slot = staticSamplerSlot(vulkanDevice, packedState);
+            if (!slot)
+            {
+                return {};
+            }
+            words[wordIndex] = *slot;
         }
         return ByteSpan(patchedIR.data(), patchedIR.size());
     }
@@ -3222,6 +3269,10 @@ GpuPipeline gpuCreateComputePipeline(GpuDevice device, ByteSpan computeIR, const
     StaticSamplerStage samplerStage;
     const VkSpecializationInfo* samplerSpecInfo = nullptr;
     ByteSpan moduleIR = samplerStage.prepare(vulkanDevice, computeIR, &samplerSpecInfo);
+    if (moduleIR.empty())
+    {
+        return nullptr;
+    }
 
     shaderModuleCreateInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
     shaderModuleCreateInfo.codeSize = moduleIR.size();
@@ -3276,26 +3327,39 @@ GpuPipeline gpuCreateComputePipeline(GpuDevice device, ByteSpan computeIR, const
 // command recording. Creating it all at device creation removes that whole
 // class of cross-thread first-use races; the sizes are bounded by
 // descriptorCount, so eager creation costs a few fixed buffers. (What each queue
-// has of its own is up to gpuCreateQueue.)
-void initDeviceResources(GpuDevice device)
+// has of its own is up to gpuCreateQueue.) False if there is no memory for it.
+bool initDeviceResources(GpuDevice device)
 {
     VulkanDevice* vulkanDevice = device->vulkanDevice;
 
-    ensureSamplerHeap(vulkanDevice);
+    if (!ensureSamplerHeap(vulkanDevice))
+    {
+        return false;
+    }
 
     if (vulkanDevice->descriptorsNeedPatching())
     {
         const auto& props = vulkanDevice->descriptorBufferProperties;
         vulkanDevice->descriptorDataCpu =
             gpuMallocHidden(vulkanDevice, props.sampledImageDescriptorSize * vulkanDevice->descriptorCount, GPU_DEFAULT_ALIGNMENT, MEMORY_DEFAULT);
+        if (vulkanDevice->descriptorDataCpu == nullptr)
+        {
+            return false;
+        }
         vulkanDevice->rwDescriptorDataCpu =
             gpuMallocHidden(vulkanDevice, props.storageImageDescriptorSize * vulkanDevice->descriptorCount, GPU_DEFAULT_ALIGNMENT, MEMORY_DEFAULT);
+        if (vulkanDevice->rwDescriptorDataCpu == nullptr)
+        {
+            return false;
+        }
 
         // Embedded at build time (PatchDescriptorsSpv.h) so the library works
         // without a .spv file on disk; copied because ByteSpan is non-const.
         std::vector<uint8_t> patchDescriptorsSpv(std::begin(NgapiPatchDescriptorsSpv), std::end(NgapiPatchDescriptorsSpv));
         vulkanDevice->patchDescriptorsPipeline = gpuCreateComputePipeline(device, patchDescriptorsSpv);
+        return vulkanDevice->patchDescriptorsPipeline != nullptr;
     }
+    return true;
 }
 
 // How a target is blended to: by `blend`, or not at all when there is none or
@@ -3358,6 +3422,10 @@ VkPipeline gpuCreateGraphicsPipelineInternal(VulkanDevice* vulkanDevice, ByteSpa
     StaticSamplerStage pixelSamplerStage;
     const VkSpecializationInfo* pixelSamplerSpecInfo = nullptr;
     ByteSpan pixelModuleIR = pixelIR.empty() ? pixelIR : pixelSamplerStage.prepare(vulkanDevice, pixelIR, &pixelSamplerSpecInfo);
+    if (vertexModuleIR.empty() || (pixelModuleIR.empty() && !pixelIR.empty()))
+    {
+        return VK_NULL_HANDLE;
+    }
 
     VkShaderModuleCreateInfo vertexShaderModuleCreateInfo = {};
     vertexShaderModuleCreateInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
@@ -3594,13 +3662,20 @@ GpuQueue gpuCreateQueue(GpuDevice device, QUEUE kind)
     if (kind != QUEUE_TRANSFER && vulkanDevice->descriptorsNeedPatching())
     {
         std::lock_guard lock(vulkanDevice->submitMutex);
+        const auto& props = vulkanDevice->descriptorBufferProperties;
         if (queue->patchedDescriptors == nullptr)
         {
-            const auto& props = vulkanDevice->descriptorBufferProperties;
             queue->patchedDescriptors =
                 gpuMallocHidden(vulkanDevice, props.sampledImageDescriptorSize * vulkanDevice->descriptorCount, props.descriptorBufferOffsetAlignment, MEMORY_DESCRIPTOR);
+        }
+        if (queue->patchedDescriptors != nullptr && queue->rwPatchedDescriptors == nullptr)
+        {
             queue->rwPatchedDescriptors =
                 gpuMallocHidden(vulkanDevice, props.storageImageDescriptorSize * vulkanDevice->descriptorCount, props.descriptorBufferOffsetAlignment, MEMORY_DESCRIPTOR);
+        }
+        if (queue->rwPatchedDescriptors == nullptr)
+        {
+            return nullptr; // which gpuMallocHidden explained
         }
     }
     return new GpuQueue_T{ queue, device, kind };
@@ -4346,6 +4421,20 @@ void gpuSetActiveTextureHeapPtr(GpuCommandBuffer cb, void* ptrGpu)
     GpuDevice device = cb->device;
     VulkanDevice* vulkanDevice = device->vulkanDevice;
     auto alloc = vulkanDevice->findAllocation(reinterpret_cast<VkDeviceAddress>(ptrGpu));
+    // Where the heap is bound as it is, the GPU would hang otherwise, or read something
+    // else, and nothing would say why. Also checked where it isn't, so that what works on
+    // one GPU does on others.
+    const VkDeviceSize alignment = vulkanDevice->descriptorBufferProperties.descriptorBufferOffsetAlignment;
+    if (!(alloc.usage & VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT))
+    {
+        report("gpuSetActiveTextureHeapPtr does nothing: that isn't a device address in MEMORY_DESCRIPTOR");
+        return;
+    }
+    if (reinterpret_cast<VkDeviceAddress>(ptrGpu) % alignment != 0)
+    {
+        report("gpuSetActiveTextureHeapPtr does nothing: the heap has to start at a multiple of %llu bytes", static_cast<unsigned long long>(alignment));
+        return;
+    }
     // Of the device's queue: draws on it may be using the patched heaps too, also
     // where this is a compute queue to the app.
     const bool draws = cb->queue == vulkanDevice->queueOf[QUEUE_GRAPHICS];
@@ -4414,21 +4503,6 @@ void gpuSetActiveTextureHeapPtr(GpuCommandBuffer cb, void* ptrGpu)
         // Use patched descriptors instead of the ptrGpu
         address = reinterpret_cast<VkDeviceAddress>(patchedDescriptorDataGpu);
         rwAddress = reinterpret_cast<VkDeviceAddress>(rwPatchedDescriptorDataGpu);
-    }
-    else
-    {
-        // Direct-bind path: the user's heap is bound as a Vulkan descriptor
-        // buffer, so it must have been allocated with descriptor-buffer usage and
-        // alignment (i.e. with MEMORY_DESCRIPTOR). A plain MEMORY_DEFAULT heap
-        // mis-derives the descriptor-buffer base address and causes a GPUVM fault
-        // / device-lost with no validation message. MEMORY_DESCRIPTOR guarantees
-        // both the usage bit and descriptorBufferOffsetAlignment.
-        assert((alloc.usage & VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT) &&
-               "texture heap passed to gpuSetActiveTextureHeapPtr was not allocated "
-               "with MEMORY_DESCRIPTOR");
-        assert((address % vulkanDevice->descriptorBufferProperties.descriptorBufferOffsetAlignment) == 0 &&
-               "texture heap address does not meet descriptorBufferOffsetAlignment "
-               "(allocate with MEMORY_DESCRIPTOR)");
     }
 
     VkDescriptorBufferBindingInfoEXT bufferBindingInfo[3] = {};

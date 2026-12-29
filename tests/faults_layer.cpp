@@ -118,12 +118,62 @@ namespace
         return result;
     }
 
+    // Counts what is created, for `faults.creations`.
+    bool outOfMemory()
+    {
+        if (faults.creations == UINT32_MAX)
+        {
+            return false;
+        }
+        return faults.creations == 0 || faults.creations-- == 0;
+    }
+
+    VKAPI_ATTR VkResult VKAPI_CALL createSampler(VkDevice device, const VkSamplerCreateInfo* info, const VkAllocationCallbacks* allocator, VkSampler* result)
+    {
+        return outOfMemory() ? VK_ERROR_OUT_OF_DEVICE_MEMORY : nextDevice<PFN_vkCreateSampler>("vkCreateSampler")(device, info, allocator, result);
+    }
+
+    VKAPI_ATTR VkResult VKAPI_CALL createDescriptorSetLayout(VkDevice device, const VkDescriptorSetLayoutCreateInfo* info, const VkAllocationCallbacks* allocator, VkDescriptorSetLayout* result)
+    {
+        return outOfMemory() ? VK_ERROR_OUT_OF_DEVICE_MEMORY : nextDevice<PFN_vkCreateDescriptorSetLayout>("vkCreateDescriptorSetLayout")(device, info, allocator, result);
+    }
+
+    VKAPI_ATTR VkResult VKAPI_CALL createPipelineLayout(VkDevice device, const VkPipelineLayoutCreateInfo* info, const VkAllocationCallbacks* allocator, VkPipelineLayout* result)
+    {
+        return outOfMemory() ? VK_ERROR_OUT_OF_DEVICE_MEMORY : nextDevice<PFN_vkCreatePipelineLayout>("vkCreatePipelineLayout")(device, info, allocator, result);
+    }
+
+    VKAPI_ATTR VkResult VKAPI_CALL createShaderModule(VkDevice device, const VkShaderModuleCreateInfo* info, const VkAllocationCallbacks* allocator, VkShaderModule* result)
+    {
+        return outOfMemory() ? VK_ERROR_OUT_OF_DEVICE_MEMORY : nextDevice<PFN_vkCreateShaderModule>("vkCreateShaderModule")(device, info, allocator, result);
+    }
+
+    VKAPI_ATTR VkResult VKAPI_CALL createBuffer(VkDevice device, const VkBufferCreateInfo* info, const VkAllocationCallbacks* allocator, VkBuffer* result)
+    {
+        return outOfMemory() ? VK_ERROR_OUT_OF_DEVICE_MEMORY : nextDevice<PFN_vkCreateBuffer>("vkCreateBuffer")(device, info, allocator, result);
+    }
+
+    VKAPI_ATTR VkResult VKAPI_CALL allocateMemory(VkDevice device, const VkMemoryAllocateInfo* info, const VkAllocationCallbacks* allocator, VkDeviceMemory* result)
+    {
+        return outOfMemory() ? VK_ERROR_OUT_OF_DEVICE_MEMORY : nextDevice<PFN_vkAllocateMemory>("vkAllocateMemory")(device, info, allocator, result);
+    }
+
+    VKAPI_ATTR VkResult VKAPI_CALL bindBufferMemory(VkDevice device, VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize offset)
+    {
+        return outOfMemory() ? VK_ERROR_OUT_OF_DEVICE_MEMORY : nextDevice<PFN_vkBindBufferMemory>("vkBindBufferMemory")(device, buffer, memory, offset);
+    }
+
+    VKAPI_ATTR VkResult VKAPI_CALL mapMemory(VkDevice device, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize size, VkMemoryMapFlags flags, void** result)
+    {
+        return outOfMemory() ? VK_ERROR_OUT_OF_DEVICE_MEMORY : nextDevice<PFN_vkMapMemory>("vkMapMemory")(device, memory, offset, size, flags, result);
+    }
+
     VKAPI_ATTR VkResult VKAPI_CALL createComputePipelines(VkDevice device, VkPipelineCache cache, uint32_t count, const VkComputePipelineCreateInfo* infos, const VkAllocationCallbacks* allocator, VkPipeline* pipelines)
     {
-        if (faults.createPipelines != VK_SUCCESS)
+        if (faults.createPipelines != VK_SUCCESS || outOfMemory())
         {
             std::fill_n(pipelines, count, VkPipeline(VK_NULL_HANDLE));
-            return faults.createPipelines;
+            return faults.createPipelines != VK_SUCCESS ? faults.createPipelines : VK_ERROR_OUT_OF_DEVICE_MEMORY;
         }
         return nextDevice<PFN_vkCreateComputePipelines>("vkCreateComputePipelines")(device, cache, count, infos, allocator, pipelines);
     }
@@ -140,7 +190,11 @@ namespace
 
     VKAPI_ATTR VkResult VKAPI_CALL createSemaphore(VkDevice device, const VkSemaphoreCreateInfo* info, const VkAllocationCallbacks* allocator, VkSemaphore* semaphore)
     {
-        return faults.createSemaphore != VK_SUCCESS ? faults.createSemaphore : nextDevice<PFN_vkCreateSemaphore>("vkCreateSemaphore")(device, info, allocator, semaphore);
+        if (faults.createSemaphore != VK_SUCCESS || outOfMemory())
+        {
+            return faults.createSemaphore != VK_SUCCESS ? faults.createSemaphore : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+        return nextDevice<PFN_vkCreateSemaphore>("vkCreateSemaphore")(device, info, allocator, semaphore);
     }
 
     VKAPI_ATTR VkResult VKAPI_CALL createAccelerationStructure(VkDevice device, const VkAccelerationStructureCreateInfoKHR* info, const VkAllocationCallbacks* allocator, VkAccelerationStructureKHR* structure)
@@ -237,6 +291,14 @@ namespace
     };
     const std::map<std::string, PFN_vkVoidFunction> deviceFunctions = {
         { "vkGetDeviceProcAddr", any(&getDeviceProcAddr) },
+        { "vkCreateSampler", any(&createSampler) },
+        { "vkCreateDescriptorSetLayout", any(&createDescriptorSetLayout) },
+        { "vkCreatePipelineLayout", any(&createPipelineLayout) },
+        { "vkCreateShaderModule", any(&createShaderModule) },
+        { "vkCreateBuffer", any(&createBuffer) },
+        { "vkAllocateMemory", any(&allocateMemory) },
+        { "vkBindBufferMemory", any(&bindBufferMemory) },
+        { "vkMapMemory", any(&mapMemory) },
         { "vkCreateComputePipelines", any(&createComputePipelines) },
         { "vkCreateGraphicsPipelines", any(&createGraphicsPipelines) },
         { "vkCreateSemaphore", any(&createSemaphore) },
