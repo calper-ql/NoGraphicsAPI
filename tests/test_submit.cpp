@@ -295,7 +295,15 @@ namespace
         check(worker.works(kept, 2), "a texture created before a failed submission is set up by the next");
         check(waited && submitWaits == 1 && worker.submitNothing() == RESULT_SUCCESS && submitWaits == 0, "which also waits for what the failed one would have waited for");
 
-        // As with a GPU that crashed: said once, returned every time.
+        // As with a GPU that crashed: said once, returned every time. What was submitted before is
+        // done then, however long it takes, or validation complains about what is destroyed below.
+        auto slow = worker.roundTrip(kept, 3);
+        for (int i = 0; i < 20000; i++)
+        {
+            gpuBarrier(slow, STAGE_TRANSFER, STAGE_TRANSFER);
+            gpuCopyFromTexture(slow, gpuHostToDevicePointer(device, worker.readback), kept);
+        }
+        check(worker.submit(slow) == RESULT_SUCCESS, "a submission that takes a while");
         submitResult = VK_ERROR_DEVICE_LOST;
         check(worker.submitNothing() == RESULT_FAILURE && worker.submitNothing() == RESULT_FAILURE, "and when the device is lost");
         submitResult = VK_SUCCESS;

@@ -2349,6 +2349,7 @@ struct VulkanDevice
 };
 
 // Says what failed, and why. That the device is lost only once, as everything fails then.
+// Without submitMutex held.
 static void reportFailure(VulkanDevice* vulkanDevice, const char* what, VkResult result)
 {
     if (result != VK_ERROR_DEVICE_LOST)
@@ -2357,7 +2358,16 @@ static void reportFailure(VulkanDevice* vulkanDevice, const char* what, VkResult
     }
     else
     {
-        vulkanDevice->lost = true;
+        {
+            // The app destroys things once it is told, so nothing may run any more then, also on
+            // another queue that is fine. That ends, as the driver resets what hangs.
+            std::lock_guard lock(vulkanDevice->submitMutex);
+            if (!vulkanDevice->lost)
+            {
+                vulkanDevice->dispatchTable.deviceWaitIdle();
+                vulkanDevice->lost = true;
+            }
+        }
         if (vulkanDevice->saidLost.exchange(true))
         {
             return;
@@ -4081,6 +4091,8 @@ static std::vector<CommandPool> takeFinished(VulkanDevice* vulkanDevice, DeviceQ
     }
     if (cutShort && !vulkanDevice->lost)
     {
+        // As in reportFailure. Before the driver is asked: one that knows of the loss doesn't wait.
+        vulkanDevice->dispatchTable.deviceWaitIdle();
         askDriver(vulkanDevice, queue);
         vulkanDevice->lost = true;
     }

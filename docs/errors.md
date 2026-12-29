@@ -98,5 +98,5 @@ be two: the first and the last it can be. After them comes
   index that is only a bit too large seldom crashes the GPU: it reads the next
   allocation, as they come from large blocks.
 
-To go on, destroy everything that was made with the device, and the device, and
-create it all again.
+Nothing runs on the GPU any more by then, also on other queues. To go on, destroy
+everything that was made with the device, and the device, and create it all again.

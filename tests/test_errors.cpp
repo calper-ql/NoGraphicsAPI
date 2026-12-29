@@ -820,6 +820,7 @@ namespace
         check(ok && messages.empty(), "work that isn't cut short");
 
         ok = submit(queue);
+        const uint32_t idleWaits = faults->idleWaits;
         faults->queueSubmit = driverNotices ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
         if (noticedByWait)
         {
@@ -834,6 +835,7 @@ namespace
             }
             check(!ok, "submitting after work that was cut short fails");
         }
+        check(faults->idleWaits == idleWaits + 1, "  once nothing runs any more");
         const std::string why = driverNotices ? "\n  it read 0x0 to 0xfff: a null pointer, or close to one" : "\n  the driver didn't notice, so it can't say why";
         check(messages == std::vector<std::string>{ "the device is lost: the GPU crashed or hung, and does no more work" + why },
               driverNotices ? "  and then the driver says why" : "  also if the driver never notices");
