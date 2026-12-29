@@ -12,6 +12,10 @@ int main()
 {
     gpuCreateInstance();
     auto device = gpuCreateDevice(0);
+    if (!device)
+    {
+        return 1; // no GPU here has what the library needs: it says what is missing
+    }
 
     const uint FRAMES_IN_FLIGHT = 2;
 
@@ -22,6 +26,10 @@ int main()
     LinearAllocator<MEMORY_DESCRIPTOR> descriptorAllocator(device);
 
     auto swapchain = gpuCreateSwapchain(device, surface, FRAMES_IN_FLIGHT);
+    if (!swapchain)
+    {
+        return 1;
+    }
     auto swapchainDesc = gpuSwapchainDesc(swapchain);
 
     auto queue = gpuCreateQueue(device);
@@ -112,9 +120,15 @@ int main()
 
         commandBuffer = gpuStartCommandRecording(queue);
 
-        auto image = gpuSwapchainImage(swapchain);
-        gpuBlitTexture(commandBuffer, image, outputTexture);
-        gpuSubmit(queue, Span<GpuCommandBuffer>(&commandBuffer, 1), semaphore, nextFrame);
+        // None while the window is minimized
+        if (auto image = gpuSwapchainImage(swapchain))
+        {
+            gpuBlitTexture(commandBuffer, image, outputTexture);
+        }
+        if (gpuSubmit(queue, Span<GpuCommandBuffer>(&commandBuffer, 1), semaphore, nextFrame) == RESULT_FAILURE)
+        {
+            break; // the GPU is gone, or out of memory
+        }
         gpuPresent(swapchain, semaphore, nextFrame++);
     }
 

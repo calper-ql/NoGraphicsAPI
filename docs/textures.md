@@ -254,7 +254,8 @@ takes memory: about 16 MB for 65,536.
 If not, `gpuCreateTexture` returns `nullptr`.
 
 The texture calls check what they are given. A mistake, such as a view of a mip
-that isn't there or a region outside the texture, is explained on `stderr`:
+that isn't there or a region outside the texture, is explained in
+[a message](errors.md#messages):
 
 ```
 NoGraphicsAPI: can't create the cube texture (RGBA8_UNORM, 8 x 4 x 1, 1 mips, 6 layers): a cube's faces are square

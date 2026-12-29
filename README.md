@@ -179,11 +179,13 @@ int main()
             gpuWaitSemaphore(semaphore, nextFrame - FRAMES_IN_FLIGHT);
 
         auto commandBuffer = gpuStartCommandRecording(queue);
-        auto image = gpuSwapchainImage(swapchain);
+        if (auto image = gpuSwapchainImage(swapchain)) // none while the window is minimized
+        {
+            // Render/copy to swapchain image...
+        }
 
-        // Render/copy to swapchain image...
-
-        gpuSubmit(queue, Span<GpuCommandBuffer>(&commandBuffer, 1), semaphore, nextFrame);
+        if (gpuSubmit(queue, Span<GpuCommandBuffer>(&commandBuffer, 1), semaphore, nextFrame) == RESULT_FAILURE)
+            break; // the GPU is gone, or out of memory
         gpuPresent(swapchain, semaphore, nextFrame++);
     }
 

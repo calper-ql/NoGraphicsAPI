@@ -16,6 +16,10 @@ int main()
 {
     gpuCreateInstance();
     auto device = gpuCreateDevice(0);
+    if (!device)
+    {
+        return 1; // no GPU here has what the library needs: it says what is missing
+    }
 
     const uint FRAMES_IN_FLIGHT = 2;
 
@@ -40,6 +44,10 @@ int main()
     };
 
     auto swapchain = gpuCreateSwapchain(device, surface, FRAMES_IN_FLIGHT);
+    if (!swapchain)
+    {
+        return 1;
+    }
     auto swapchainDesc = gpuSwapchainDesc(swapchain);
 
     GpuTextureSizeAlign textureSizeAlign = gpuTextureSizeAlign(device, textureDesc);
@@ -273,7 +281,7 @@ int main()
             gpuBarrier(commandBuffer, STAGE_TRANSFER, STAGE_PIXEL_SHADER);
         }
 
-        auto image = gpuSwapchainImage(swapchain);
+        auto image = gpuSwapchainImage(swapchain); // none while the window is minimized
 
         // Raster pass
         gpuSetPipeline(commandBuffer, pipeline);
@@ -292,10 +300,16 @@ int main()
 
         // Blit taa output to swapchain and copy to history texture
         gpuBarrier(commandBuffer, STAGE_COMPUTE, STAGE_TRANSFER);
-        gpuBlitTexture(commandBuffer, image, taaOutputGpu);
+        if (image)
+        {
+            gpuBlitTexture(commandBuffer, image, taaOutputGpu);
+        }
         gpuBlitTexture(commandBuffer, historyTextureGpu, taaOutputGpu);
 
-        gpuSubmit(queue, Span<GpuCommandBuffer>(&commandBuffer, 1), semaphore, nextFrame);
+        if (gpuSubmit(queue, Span<GpuCommandBuffer>(&commandBuffer, 1), semaphore, nextFrame) == RESULT_FAILURE)
+        {
+            break; // the GPU is gone, or out of memory
+        }
         gpuPresent(swapchain, semaphore, nextFrame++);
 
         xRotation += 0.0001f;

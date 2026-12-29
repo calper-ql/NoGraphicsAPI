@@ -1,0 +1,460 @@
+// What the library does when something fails: it says why, returns nullptr or
+// RESULT_FAILURE, and works again once it can. Never does it end the program. A Vulkan
+// layer (faults_layer.cpp) makes the calls fail. Needs a window system, as test_swapchain.
+#define GPU_EXPOSE_INTERNAL // gpuCreateSurface
+#include "test_common.h"
+
+#include "Utilities.h" // loadIR
+#include "faults_layer.h"
+#include "window.h"
+
+#include <dlfcn.h>
+#include <unistd.h>
+
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace
+{
+    int failures = 0;
+    Faults* faults = nullptr;
+    std::vector<std::string> messages;
+
+    void check(bool ok, const std::string& what)
+    {
+        std::cout << (ok ? "  ok   " : "  FAIL ") << what << "\n";
+        if (!ok)
+        {
+            failures++;
+            for (const std::string& message : messages)
+            {
+                std::cout << "       message: " << message << "\n";
+            }
+        }
+    }
+
+    void onMessage(const char* message)
+    {
+        messages.push_back(message);
+    }
+
+    // Whether there was that one message since the last time, with all of `parts` in it.
+    bool said(const std::vector<std::string>& parts)
+    {
+        bool ok = messages.size() == 1;
+        for (const std::string& part : parts)
+        {
+            ok = ok && messages[0].find(part) != std::string::npos;
+        }
+        if (ok)
+        {
+            messages.clear();
+        }
+        return ok;
+    }
+
+    std::vector<uint8_t> shader(const std::string& name)
+    {
+        return loadIR(std::string(NGAPI_TEST_SHADER_DIR) + "/" + name + ".spv");
+    }
+
+    void testInstanceAndDevice(uint32_t deviceIndex)
+    {
+        check(gpuCreateDevice(deviceIndex) == nullptr && said({ "gpuCreateInstance" }), "a device without an instance");
+
+        faults->createInstance = VK_ERROR_INITIALIZATION_FAILED;
+        check(gpuCreateInstance() == RESULT_FAILURE && said({ "can't create the instance" }), "no instance");
+        check(gpuCreateDevice(deviceIndex) == nullptr && gpuDeviceCount() == 0, "no device either then");
+        messages.clear();
+        faults->createInstance = VK_SUCCESS;
+
+        faults->missingExtension = "VK_EXT_mesh_shader";
+        check(gpuCreateInstance() == RESULT_SUCCESS, "it can be created after that");
+        check(gpuDeviceCount() == 0 && said({ "no GPU here can be used", "VK_EXT_mesh_shader" }), "no GPU with what the library needs: the message says what it lacks");
+        check(gpuDeviceCount() == 0 && gpuCreateDevice(0) == nullptr && messages.empty(), "which is said once");
+        gpuDestroyInstance();
+        gpuCreateInstance();
+        check(gpuCreateDevice(0) == nullptr && said({ "no GPU here can be used", "VK_EXT_mesh_shader" }), "the same without asking how many there are");
+        gpuDestroyInstance();
+        faults->missingExtension = nullptr;
+
+        gpuCreateInstance();
+        check(gpuCreateDevice(1000) == nullptr && said({ "device 1000" }), "a device that isn't there");
+        faults->createDevice = VK_ERROR_INITIALIZATION_FAILED;
+        check(gpuCreateDevice(deviceIndex) == nullptr && said({ "can't create device" }), "a device that can't be created");
+        faults->createDevice = VK_SUCCESS;
+        auto device = gpuCreateDevice(deviceIndex);
+        check(device != nullptr && messages.empty(), "it can be created after that");
+        gpuDestroyDevice(device);
+        gpuDestroyInstance();
+    }
+
+    void testPipelines(GpuDevice device)
+    {
+        auto compute = shader("compute/Compute");
+        auto vertex = shader("tests/RectVertex");
+        auto pixel = shader("tests/RectPixel");
+        auto mesh = shader("tests/RectMesh");
+        std::string source = "[shader(\"compute\")] void computeMain() {} // not compiled....";
+        source.resize(source.size() / 4 * 4);
+        std::vector<uint8_t> text(source.begin(), source.end());
+        ColorTarget target = { .format = FORMAT_RGBA8_UNORM };
+        const GpuRasterDesc desc = { .colorTargets = Span<ColorTarget>(&target, 1) };
+
+        check(gpuCreateComputePipeline(device, {}) == nullptr && said({ "compute shader is empty" }), "an empty shader");
+        check(gpuCreateComputePipeline(device, text) == nullptr && said({ "compute shader isn't SPIR-V" }), "a shader that isn't compiled");
+        check(gpuCreateComputePipeline(device, ByteSpan(compute.data(), 12)) == nullptr && said({ "isn't SPIR-V" }), "the first few bytes of a shader");
+        check(gpuCreateComputePipeline(device, compute, "mian") == nullptr && said({ "no compute entry point \"mian\", only \"main\" (compute)" }), "another entry point");
+        const std::string longName(3000, 'x');
+        check(gpuCreateComputePipeline(device, compute, longName.c_str()) == nullptr && said({ longName + "\", only \"main\" (compute)" }), "messages can be long");
+        check(gpuCreateComputePipeline(device, pixel) == nullptr && said({ "no compute entry point \"main\", only \"main\" (pixel)" }), "a pixel shader to compute with");
+        check(gpuCreateGraphicsPipeline(device, pixel, vertex, desc) == nullptr && said({ "no vertex entry point \"main\", only \"main\" (pixel)" }), "vertex and pixel shader swapped");
+        check(gpuCreateGraphicsPipeline(device, vertex, vertex, desc) == nullptr && said({ "no pixel entry point \"main\", only \"main\" (vertex)" }), "a vertex shader for the pixels");
+        check(gpuCreateGraphicsPipeline(device, vertex, text, desc) == nullptr && said({ "pixel shader isn't SPIR-V" }), "a pixel shader that isn't compiled");
+        check(gpuCreateGraphicsMeshletPipeline(device, vertex, pixel, desc) == nullptr && said({ "no mesh entry point \"main\", only \"main\" (vertex)" }), "a vertex shader for the meshlets");
+
+        faults->createPipelines = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        check(gpuCreateComputePipeline(device, compute) == nullptr && said({ "compute pipeline", "out of memory" }), "a compute pipeline the driver can't create");
+        faults->createPipelines = VK_ERROR_UNKNOWN;
+        check(gpuCreateGraphicsPipeline(device, vertex, pixel, desc) == nullptr && said({ "graphics pipeline", "-13" }), "a graphics pipeline the driver can't create");
+        faults->createPipelines = VK_SUCCESS;
+
+        const GpuPipeline pipelines[] = {
+            gpuCreateComputePipeline(device, compute),
+            gpuCreateGraphicsPipeline(device, vertex, pixel, desc),
+            gpuCreateGraphicsMeshletPipeline(device, mesh, pixel, desc)
+        };
+        bool all = true;
+        for (GpuPipeline pipeline : pipelines)
+        {
+            all = all && pipeline != nullptr;
+            gpuFreePipeline(pipeline);
+        }
+        check(all && messages.empty(), "all three kinds can be created after that");
+    }
+
+    void testObjects(GpuDevice device)
+    {
+        check(gpuMalloc(device, size_t(1) << 50, MEMORY_GPU) == nullptr && said({ "no 1073741825 MB block" }), "too much memory");
+
+        faults->createSemaphore = VK_ERROR_OUT_OF_HOST_MEMORY;
+        check(gpuCreateSemaphore(device, 0) == nullptr && said({ "semaphore", "out of memory" }), "a semaphore");
+        faults->createSemaphore = VK_SUCCESS;
+
+        GpuAccelerationStructureTrianglesDesc triangles = {};
+        GpuAccelerationStructureBuildRange range = { .primitiveCount = 1 };
+        GpuAccelerationStructureBlasDesc blas = { .type = GEOMETRY_TYPE_TRIANGLES, .triangles = Span<GpuAccelerationStructureTrianglesDesc>(&triangles, 1) };
+        GpuAccelerationStructureDesc desc = { .type = TYPE_BOTTOM_LEVEL, .blasDesc = blas, .buildRanges = Span<GpuAccelerationStructureBuildRange>(&range, 1) };
+        void* memory = gpuMalloc(device, 65536, MEMORY_GPU);
+        faults->createAccelerationStructure = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        check(gpuCreateAccelerationStructure(device, desc, memory, 65536) == nullptr && said({ "acceleration structure", "out of memory" }), "an acceleration structure");
+        faults->createAccelerationStructure = VK_SUCCESS;
+        gpuFree(device, memory);
+
+        // Without a hook, messages go to stderr.
+        std::fflush(stderr);
+        const int screen = dup(STDERR_FILENO);
+        std::FILE* file = std::tmpfile();
+        dup2(fileno(file), STDERR_FILENO);
+        gpuSetMessageHook(nullptr);
+        gpuCreateComputePipeline(device, {});
+        std::fflush(stderr);
+        gpuSetMessageHook(onMessage);
+        dup2(screen, STDERR_FILENO);
+        close(screen);
+        char text[256] = {};
+        std::rewind(file);
+        const size_t length = std::fread(text, 1, sizeof(text) - 1, file);
+        std::fclose(file);
+        check(messages.empty() && std::string(text, length) == "NoGraphicsAPI: can't create a pipeline: the compute shader is empty\n", "messages go to stderr without a hook");
+    }
+
+    // An app's frames, that go on drawing when there is no image.
+    struct Frames
+    {
+        ngapi::Window* window;
+        GpuQueue queue;
+        GpuSwapchain swapchain;
+        GpuSemaphore semaphore;
+        uint64_t frame = 0;
+        int images = 0; // of the last draw()
+        RESULT submitted = RESULT_SUCCESS;
+
+        void draw(int count)
+        {
+            images = 0;
+            for (int i = 0; i < count && submitted == RESULT_SUCCESS; i++)
+            {
+                ngapi::pollEvents(window);
+                auto cb = gpuStartCommandRecording(queue);
+                if (GpuTexture image = gpuSwapchainImage(swapchain))
+                {
+                    images++;
+                    gpuBeginRenderPass(cb, { .color = { { image } } });
+                    gpuEndRenderPass(cb);
+                }
+                submitted = gpuSubmit(queue, Span<GpuCommandBuffer>(&cb, 1), semaphore, frame + 1);
+                if (submitted == RESULT_SUCCESS)
+                {
+                    gpuPresent(swapchain, semaphore, ++frame);
+                }
+                if (frame > 2)
+                {
+                    gpuWaitSemaphore(semaphore, frame - 2);
+                }
+            }
+        }
+    };
+
+    void testSwapchain(GpuDevice device, ngapi::Window* window, GpuSurface surface)
+    {
+        auto queue = gpuCreateQueue(device);
+        const auto create = [&]()
+        { return gpuCreateSwapchain(device, surface, 2, PRESENT_MODE_FIFO); };
+
+        check(gpuCreateSwapchain(device, nullptr, 2) == nullptr && said({ "can't create a swapchain", "no surface" }), "a swapchain without a surface");
+        auto noSurface = gpuCreateSurface(nullptr); // as when the window system couldn't make one
+        check(gpuCreateSwapchain(device, noSurface, 2) == nullptr && said({ "can't create a swapchain", "no surface" }), "  or with an empty one");
+        gpuDestroySurface(noSurface);
+        faults->createSwapchain = VK_ERROR_SURFACE_LOST_KHR;
+        check(create() == nullptr && said({ "can't create a swapchain", "surface is lost" }), "a swapchain that can't be created");
+        faults->createSwapchain = VK_SUCCESS;
+
+        Frames frames = { window, queue, create(), gpuCreateSemaphore(device, 0) };
+        const GpuTextureDesc desc = gpuSwapchainDesc(frames.swapchain);
+        frames.draw(5);
+        check(frames.images == 5 && messages.empty(), "it can be created after that");
+
+        // Each of these for a few frames, and then no more.
+        struct Failure
+        {
+            const char* name;
+            VkResult Faults::* call;
+            VkResult result;
+            int images; // of the 5
+            const char* message;
+        };
+        const Failure swapchainFailures[] = {
+            { "the surface is lost while acquiring", &Faults::acquireNextImage, VK_ERROR_SURFACE_LOST_KHR, 0, "no image to draw to: the window's surface is lost" },
+            { "out of memory while acquiring", &Faults::acquireNextImage, VK_ERROR_OUT_OF_DEVICE_MEMORY, 0, "no image to draw to: the driver is out of memory" },
+            { "the window changes all the time", &Faults::acquireNextImage, VK_ERROR_OUT_OF_DATE_KHR, 0, "no image to draw to: the window keeps changing" },
+            { "it can't be presented", &Faults::queuePresent, VK_ERROR_SURFACE_LOST_KHR, 5, "image not presented: the window's surface is lost" },
+            { "each present finds it out of date", &Faults::queuePresent, VK_ERROR_OUT_OF_DATE_KHR, 5, nullptr },
+        };
+        for (const Failure& failure : swapchainFailures)
+        {
+            faults->*failure.call = failure.result;
+            frames.draw(5);
+            faults->*failure.call = VK_SUCCESS;
+            const int images = frames.images;
+            // Every present says so, but no image only once.
+            bool ok = failure.message == nullptr ? messages.empty() : messages.size() == (images == 0 ? 1 : 5);
+            for (const std::string& message : messages)
+            {
+                ok = ok && message.find(failure.message) == 0;
+            }
+            check(images == failure.images && ok, failure.name);
+            messages.clear();
+            frames.draw(5);
+            check(frames.images == 5 && frames.submitted == RESULT_SUCCESS && messages.empty(), "  and works again after that");
+        }
+
+        uint32_t before = faults->swapchainsCreated;
+        faults->outOfDate = 2;
+        frames.draw(5);
+        check(frames.images == 5 && messages.empty() && faults->swapchainsCreated == before + 2, "out of date now and then: rebuilt without missing a frame");
+
+        before = faults->swapchainsCreated;
+        faults->queuePresent = VK_ERROR_SURFACE_LOST_KHR;
+        frames.draw(1);
+        faults->queuePresent = VK_SUCCESS;
+        messages.clear();
+        frames.draw(5);
+        check(frames.images == 5 && faults->swapchainsCreated == before + 1, "it is rebuilt after it couldn't be presented");
+
+        before = faults->presents;
+        gpuPresent(frames.swapchain, frames.semaphore, frames.frame);
+        check(faults->presents == before && messages.empty(), "an image is presented once");
+
+        // It has to be rebuilt, which can't be done.
+        faults->queuePresent = VK_ERROR_OUT_OF_DATE_KHR;
+        faults->createSwapchain = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        frames.draw(1);
+        faults->queuePresent = VK_SUCCESS;
+        check(frames.images == 1 && messages.empty(), "it can't be rebuilt");
+        frames.draw(5);
+        faults->createSwapchain = VK_SUCCESS;
+        check(frames.images == 0 && said({ "no image to draw to", "out of memory" }), "  so there is no image");
+        frames.draw(5);
+        check(frames.images == 5 && messages.empty(), "  and works again after that");
+
+        // Minimized: the window's events and the rest of the frame go on.
+        faults->minimized = true;
+        faults->queuePresent = VK_ERROR_OUT_OF_DATE_KHR;
+        frames.draw(1);
+        faults->queuePresent = VK_SUCCESS;
+        const uint32_t created = faults->swapchainsCreated;
+        const uint32_t presents = faults->presents;
+        const uint32_t idleWaits = faults->idleWaits;
+        const auto start = std::chrono::steady_clock::now();
+        frames.draw(20);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        check(frames.images == 0 && frames.submitted == RESULT_SUCCESS && messages.empty(), "minimized: no image, and no message");
+        check(faults->swapchainsCreated == created && faults->presents == presents, "  nothing is made or presented meanwhile");
+        check(faults->idleWaits == idleWaits, "  no frame waits for the GPU");
+        check(ms >= 190 && ms < 5000, "  20 frames take a bit of time (" + std::to_string(static_cast<int>(ms)) + " ms), but not long");
+        check(gpuSwapchainDesc(frames.swapchain).dimensions.x == desc.dimensions.x, "  its size is still the last one");
+        faults->minimized = false;
+        frames.draw(5);
+        check(frames.images == 5 && messages.empty(), "  and works again after that");
+
+        // Minimized while it is being rebuilt, after the library looked.
+        faults->minimizedAfter = 1;
+        faults->queuePresent = VK_ERROR_OUT_OF_DATE_KHR;
+        frames.draw(1);
+        faults->queuePresent = VK_SUCCESS;
+        frames.draw(2);
+        check(frames.images == 0 && messages.empty(), "minimized while it is rebuilt");
+        faults->minimizedAfter = UINT32_MAX;
+        frames.draw(5);
+        check(frames.images == 5 && messages.empty(), "  and works again after that");
+
+        // Lost for good: a swapchain for another surface takes over.
+        faults->createSwapchain = faults->acquireNextImage = VK_ERROR_SURFACE_LOST_KHR;
+        frames.draw(2);
+        check(frames.images == 0 && said({ "surface is lost" }), "the surface is lost");
+        gpuDestroySwapchain(frames.swapchain);
+        faults->createSwapchain = faults->acquireNextImage = VK_SUCCESS;
+        frames.swapchain = create();
+        frames.draw(5);
+        check(frames.images == 5 && messages.empty(), "  and a new swapchain works");
+        gpuWaitSemaphore(frames.semaphore, frames.frame);
+        gpuDestroySwapchain(frames.swapchain);
+
+        faults->minimized = true;
+        frames.swapchain = create();
+        const GpuTextureDesc none = frames.swapchain != nullptr ? gpuSwapchainDesc(frames.swapchain) : GpuTextureDesc{};
+        check(frames.swapchain != nullptr && none.format == desc.format && none.dimensions.x == 0 && none.dimensions.y == 0, "created minimized: the format is known, and the size 0");
+        frames.draw(2);
+        check(frames.images == 0 && messages.empty(), "  no image");
+        faults->minimized = false;
+        frames.draw(5);
+        check(frames.images == 5 && gpuSwapchainDesc(frames.swapchain).dimensions.x == desc.dimensions.x && messages.empty(), "  and works after that, with its size");
+
+        faults->minimized = true;
+        auto unused = create();
+        gpuDestroySwapchain(unused);
+        faults->minimized = false;
+        check(messages.empty(), "a swapchain that never was can be destroyed");
+
+        gpuWaitSemaphore(frames.semaphore, frames.frame);
+        gpuDestroySwapchain(frames.swapchain);
+        gpuDestroySemaphore(frames.semaphore);
+        gpuDestroyQueue(queue);
+    }
+
+    enum class Notices
+    {
+        Submit,
+        Swapchain,
+        Wait
+    };
+
+    // Everything fails from some frame on, as when the GPU hangs.
+    void testLost(GpuDevice device, ngapi::Window* window, GpuSurface surface, Notices first)
+    {
+        auto queue = gpuCreateQueue(device);
+        Frames frames = { window, queue, gpuCreateSwapchain(device, surface, 2, PRESENT_MODE_FIFO), gpuCreateSemaphore(device, 0) };
+        frames.draw(5);
+        faults->queueSubmit = faults->waitSemaphores = faults->createSwapchain = VK_ERROR_DEVICE_LOST;
+        if (first == Notices::Swapchain)
+        {
+            faults->acquireNextImage = faults->queuePresent = VK_ERROR_DEVICE_LOST;
+        }
+        if (first == Notices::Wait)
+        {
+            check(gpuWaitSemaphore(frames.semaphore, frames.frame) == RESULT_FAILURE && messages.size() == 1, "gpuWaitSemaphore notices that the device is lost");
+        }
+        frames.draw(5);
+        check(frames.submitted == RESULT_FAILURE && said({ "the device is lost" }),
+              first == Notices::Submit ? "gpuSubmit notices that the device is lost" : first == Notices::Swapchain ? "the swapchain notices that the device is lost"
+                                                                                                                   : "  which is said once, and gpuSubmit fails");
+        check(gpuWaitSemaphore(frames.semaphore, frames.frame + 1) == RESULT_FAILURE && messages.empty(), "  waiting fails, and it isn't said again");
+        faults->acquireNextImage = VK_ERROR_DEVICE_LOST;
+        check(gpuSwapchainImage(frames.swapchain) == nullptr && gpuSwapchainImage(frames.swapchain) == nullptr && messages.empty(), "  there is no image");
+        gpuPresent(frames.swapchain, frames.semaphore, frames.frame + 1);
+
+        gpuDestroySwapchain(frames.swapchain);
+        gpuDestroySemaphore(frames.semaphore);
+        gpuDestroyQueue(queue);
+        faults->queueSubmit = faults->waitSemaphores = faults->createSwapchain = faults->acquireNextImage = faults->queuePresent = VK_SUCCESS;
+        check(messages.empty(), "  and everything can be destroyed");
+    }
+} // namespace
+
+int main(int argc, char** argv)
+{
+    test::Args args = test::parseArgs(argc, argv);
+
+    // In this order: the validation layer is the one the library talks to.
+    setenv("VK_INSTANCE_LAYERS", "VK_LAYER_KHRONOS_validation:VK_LAYER_NGAPI_faults_layer", 1);
+    setenv("VK_ADD_LAYER_PATH", NGAPI_TEST_LAYER_DIR, 1);
+    // The loader will find it loaded. It stays, and so do the faults, from one instance to the next.
+    void* layer = dlopen(NGAPI_TEST_FAULTS_LAYER, RTLD_NOW);
+    if (layer == nullptr)
+    {
+        std::cerr << "FAIL [errors]: no layer to make calls fail: " << dlerror() << "\n";
+        return 1;
+    }
+    faults = reinterpret_cast<FaultsLayerFunction>(dlsym(layer, NGAPI_TEST_FAULTS_LAYER_FAULTS))();
+    gpuSetMessageHook(onMessage);
+
+    testInstanceAndDevice(args.device);
+
+    gpuCreateInstance();
+    test::beginValidationCapture();
+    auto window = ngapi::createWindow("NoGraphicsAPI - errors test", 64, 64);
+    auto surface = ngapi::createSurface(window);
+    for (int part = 0; part < 4; part++)
+    {
+        auto device = gpuCreateDevice(args.device);
+        if (!device)
+        {
+            std::cerr << "FAIL [errors]: no suitable device at index " << args.device << "\n";
+            return 1;
+        }
+        if (part == 0)
+        {
+            testPipelines(device);
+            testObjects(device);
+            testSwapchain(device, window, surface);
+        }
+        else
+        {
+            testLost(device, window, surface, part == 1 ? Notices::Submit : part == 2 ? Notices::Swapchain
+                                                                                      : Notices::Wait);
+        }
+        gpuDestroyDevice(device);
+    }
+    ngapi::destroySurface(window, surface);
+    test::endValidationCapture();
+    ngapi::destroyWindow(window);
+    gpuDestroyInstance();
+
+    if (test::validationFailed())
+    {
+        std::cerr << "FAIL [errors]: Vulkan validation messages were emitted\n";
+        return 1;
+    }
+    if (failures > 0)
+    {
+        std::cerr << "FAIL [errors]: " << failures << " check(s) failed\n";
+        return 1;
+    }
+    std::cout << "PASS [errors]\n";
+    return 0;
+}

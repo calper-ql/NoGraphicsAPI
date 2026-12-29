@@ -1,0 +1,252 @@
+// A Vulkan layer that makes calls fail when a test says so (Faults), as they seldom do by
+// themselves. Below the validation layer, which then checks what the library does next.
+// For one instance and one device at a time.
+#include "faults_layer.h"
+
+#include <vulkan/vk_layer.h>
+
+#include <algorithm>
+#include <cstring>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace
+{
+    Faults faults;
+    PFN_vkGetInstanceProcAddr nextInstanceProcAddr = nullptr;
+    PFN_vkGetDeviceProcAddr nextDeviceProcAddr = nullptr;
+    VkInstance theInstance = VK_NULL_HANDLE;
+    VkDevice theDevice = VK_NULL_HANDLE;
+
+    template <typename Function>
+    Function nextInstance(const char* name)
+    {
+        return reinterpret_cast<Function>(nextInstanceProcAddr(theInstance, name));
+    }
+
+    template <typename Function>
+    Function nextDevice(const char* name)
+    {
+        return reinterpret_cast<Function>(nextDeviceProcAddr(theDevice, name));
+    }
+
+    // The loader's link to what comes after this layer.
+    template <typename Link>
+    Link* findLink(const void* next, VkStructureType type)
+    {
+        for (auto link = static_cast<const Link*>(next); link != nullptr; link = static_cast<const Link*>(link->pNext))
+        {
+            if (link->sType == type && link->function == VK_LAYER_LINK_INFO)
+            {
+                return const_cast<Link*>(link);
+            }
+        }
+        return nullptr;
+    }
+
+    VKAPI_ATTR VkResult VKAPI_CALL createInstance(const VkInstanceCreateInfo* info, const VkAllocationCallbacks* allocator, VkInstance* instance)
+    {
+        if (faults.createInstance != VK_SUCCESS)
+        {
+            return faults.createInstance;
+        }
+        auto link = findLink<VkLayerInstanceCreateInfo>(info->pNext, VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO);
+        nextInstanceProcAddr = link->u.pLayerInfo->pfnNextGetInstanceProcAddr;
+        link->u.pLayerInfo = link->u.pLayerInfo->pNext;
+        const auto next = reinterpret_cast<PFN_vkCreateInstance>(nextInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance"));
+        const VkResult result = next(info, allocator, instance);
+        theInstance = *instance;
+        return result;
+    }
+
+    VKAPI_ATTR VkResult VKAPI_CALL createDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo* info, const VkAllocationCallbacks* allocator, VkDevice* device)
+    {
+        if (faults.createDevice != VK_SUCCESS)
+        {
+            return faults.createDevice;
+        }
+        auto link = findLink<VkLayerDeviceCreateInfo>(info->pNext, VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO);
+        const PFN_vkGetInstanceProcAddr instanceProcAddr = link->u.pLayerInfo->pfnNextGetInstanceProcAddr;
+        nextDeviceProcAddr = link->u.pLayerInfo->pfnNextGetDeviceProcAddr;
+        link->u.pLayerInfo = link->u.pLayerInfo->pNext;
+        const VkResult result = reinterpret_cast<PFN_vkCreateDevice>(instanceProcAddr(theInstance, "vkCreateDevice"))(physicalDevice, info, allocator, device);
+        theDevice = *device;
+        return result;
+    }
+
+    VKAPI_ATTR VkResult VKAPI_CALL deviceExtensions(VkPhysicalDevice device, const char* layer, uint32_t* count, VkExtensionProperties* properties)
+    {
+        const auto next = nextInstance<PFN_vkEnumerateDeviceExtensionProperties>("vkEnumerateDeviceExtensionProperties");
+        if (layer != nullptr || faults.missingExtension == nullptr)
+        {
+            return next(device, layer, count, properties);
+        }
+        uint32_t total = 0;
+        next(device, nullptr, &total, nullptr);
+        std::vector<VkExtensionProperties> all(total);
+        next(device, nullptr, &total, all.data());
+        std::erase_if(all, [](const VkExtensionProperties& extension)
+                      { return std::strcmp(extension.extensionName, faults.missingExtension) == 0; });
+        const uint32_t kept = static_cast<uint32_t>(all.size());
+        *count = properties != nullptr ? std::min(*count, kept) : kept;
+        if (properties != nullptr)
+        {
+            std::copy_n(all.begin(), *count, properties);
+        }
+        return *count < kept ? VK_INCOMPLETE : VK_SUCCESS;
+    }
+
+    VKAPI_ATTR VkResult VKAPI_CALL surfaceCapabilities(VkPhysicalDevice device, VkSurfaceKHR surface, VkSurfaceCapabilitiesKHR* capabilities)
+    {
+        const VkResult result = nextInstance<PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR>("vkGetPhysicalDeviceSurfaceCapabilitiesKHR")(device, surface, capabilities);
+        if (faults.minimizedAfter != UINT32_MAX && faults.minimizedAfter > 0)
+        {
+            faults.minimizedAfter--;
+        }
+        else if (faults.minimized || faults.minimizedAfter == 0)
+        {
+            capabilities->currentExtent = capabilities->minImageExtent = capabilities->maxImageExtent = { 0, 0 };
+        }
+        return result;
+    }
+
+    VKAPI_ATTR VkResult VKAPI_CALL createComputePipelines(VkDevice device, VkPipelineCache cache, uint32_t count, const VkComputePipelineCreateInfo* infos, const VkAllocationCallbacks* allocator, VkPipeline* pipelines)
+    {
+        if (faults.createPipelines != VK_SUCCESS)
+        {
+            std::fill_n(pipelines, count, VkPipeline(VK_NULL_HANDLE));
+            return faults.createPipelines;
+        }
+        return nextDevice<PFN_vkCreateComputePipelines>("vkCreateComputePipelines")(device, cache, count, infos, allocator, pipelines);
+    }
+
+    VKAPI_ATTR VkResult VKAPI_CALL createGraphicsPipelines(VkDevice device, VkPipelineCache cache, uint32_t count, const VkGraphicsPipelineCreateInfo* infos, const VkAllocationCallbacks* allocator, VkPipeline* pipelines)
+    {
+        if (faults.createPipelines != VK_SUCCESS)
+        {
+            std::fill_n(pipelines, count, VkPipeline(VK_NULL_HANDLE));
+            return faults.createPipelines;
+        }
+        return nextDevice<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(device, cache, count, infos, allocator, pipelines);
+    }
+
+    VKAPI_ATTR VkResult VKAPI_CALL createSemaphore(VkDevice device, const VkSemaphoreCreateInfo* info, const VkAllocationCallbacks* allocator, VkSemaphore* semaphore)
+    {
+        return faults.createSemaphore != VK_SUCCESS ? faults.createSemaphore : nextDevice<PFN_vkCreateSemaphore>("vkCreateSemaphore")(device, info, allocator, semaphore);
+    }
+
+    VKAPI_ATTR VkResult VKAPI_CALL createAccelerationStructure(VkDevice device, const VkAccelerationStructureCreateInfoKHR* info, const VkAllocationCallbacks* allocator, VkAccelerationStructureKHR* structure)
+    {
+        return faults.createAccelerationStructure != VK_SUCCESS ? faults.createAccelerationStructure : nextDevice<PFN_vkCreateAccelerationStructureKHR>("vkCreateAccelerationStructureKHR")(device, info, allocator, structure);
+    }
+
+    VKAPI_ATTR VkResult VKAPI_CALL createSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR* info, const VkAllocationCallbacks* allocator, VkSwapchainKHR* swapchain)
+    {
+        faults.swapchainsCreated++;
+        return faults.createSwapchain != VK_SUCCESS ? faults.createSwapchain : nextDevice<PFN_vkCreateSwapchainKHR>("vkCreateSwapchainKHR")(device, info, allocator, swapchain);
+    }
+
+    VKAPI_ATTR VkResult VKAPI_CALL acquireNextImage(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout, VkSemaphore semaphore, VkFence fence, uint32_t* index)
+    {
+        if (faults.outOfDate > 0)
+        {
+            faults.outOfDate--;
+            return VK_ERROR_OUT_OF_DATE_KHR;
+        }
+        if (faults.acquireNextImage != VK_SUCCESS)
+        {
+            *index = 12345; // which isn't one: it is undefined then
+            return faults.acquireNextImage;
+        }
+        return nextDevice<PFN_vkAcquireNextImageKHR>("vkAcquireNextImageKHR")(device, swapchain, timeout, semaphore, fence, index);
+    }
+
+    VKAPI_ATTR VkResult VKAPI_CALL queueSubmit2(VkQueue queue, uint32_t count, const VkSubmitInfo2* infos, VkFence fence)
+    {
+        return faults.queueSubmit != VK_SUCCESS ? faults.queueSubmit : nextDevice<PFN_vkQueueSubmit2>("vkQueueSubmit2")(queue, count, infos, fence);
+    }
+
+    VKAPI_ATTR VkResult VKAPI_CALL queuePresent(VkQueue queue, const VkPresentInfoKHR* info)
+    {
+        faults.presents++;
+        const VkResult result = nextDevice<PFN_vkQueuePresentKHR>("vkQueuePresentKHR")(queue, info);
+        return faults.queuePresent != VK_SUCCESS ? faults.queuePresent : result;
+    }
+
+    VKAPI_ATTR VkResult VKAPI_CALL waitSemaphores(VkDevice device, const VkSemaphoreWaitInfo* info, uint64_t timeout)
+    {
+        return faults.waitSemaphores != VK_SUCCESS ? faults.waitSemaphores : nextDevice<PFN_vkWaitSemaphores>("vkWaitSemaphores")(device, info, timeout);
+    }
+
+    VKAPI_ATTR VkResult VKAPI_CALL deviceWaitIdle(VkDevice device)
+    {
+        faults.idleWaits++;
+        return nextDevice<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(device);
+    }
+
+    VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL getInstanceProcAddr(VkInstance instance, const char* name);
+    VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL getDeviceProcAddr(VkDevice device, const char* name);
+
+    template <typename Function>
+    PFN_vkVoidFunction any(Function* function)
+    {
+        return reinterpret_cast<PFN_vkVoidFunction>(function);
+    }
+
+    const std::map<std::string, PFN_vkVoidFunction> instanceFunctions = {
+        { "vkGetInstanceProcAddr", any(&getInstanceProcAddr) },
+        { "vkCreateInstance", any(&createInstance) },
+        { "vkCreateDevice", any(&createDevice) },
+        { "vkEnumerateDeviceExtensionProperties", any(&deviceExtensions) },
+        { "vkGetPhysicalDeviceSurfaceCapabilitiesKHR", any(&surfaceCapabilities) },
+    };
+    const std::map<std::string, PFN_vkVoidFunction> deviceFunctions = {
+        { "vkGetDeviceProcAddr", any(&getDeviceProcAddr) },
+        { "vkCreateComputePipelines", any(&createComputePipelines) },
+        { "vkCreateGraphicsPipelines", any(&createGraphicsPipelines) },
+        { "vkCreateSemaphore", any(&createSemaphore) },
+        { "vkCreateAccelerationStructureKHR", any(&createAccelerationStructure) },
+        { "vkCreateSwapchainKHR", any(&createSwapchain) },
+        { "vkAcquireNextImageKHR", any(&acquireNextImage) },
+        { "vkQueueSubmit2", any(&queueSubmit2) },
+        { "vkQueueSubmit2KHR", any(&queueSubmit2) },
+        { "vkQueuePresentKHR", any(&queuePresent) },
+        { "vkWaitSemaphores", any(&waitSemaphores) },
+        { "vkWaitSemaphoresKHR", any(&waitSemaphores) },
+        { "vkDeviceWaitIdle", any(&deviceWaitIdle) },
+    };
+
+    PFN_vkVoidFunction find(const std::map<std::string, PFN_vkVoidFunction>& functions, const char* name)
+    {
+        const auto found = functions.find(name);
+        return found != functions.end() ? found->second : nullptr;
+    }
+
+    VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL getInstanceProcAddr(VkInstance instance, const char* name)
+    {
+        PFN_vkVoidFunction function = find(instanceFunctions, name);
+        function = function != nullptr ? function : find(deviceFunctions, name);
+        return function != nullptr ? function : nextInstanceProcAddr(instance, name);
+    }
+
+    VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL getDeviceProcAddr(VkDevice device, const char* name)
+    {
+        const PFN_vkVoidFunction function = find(deviceFunctions, name);
+        return function != nullptr ? function : nextDeviceProcAddr(device, name);
+    }
+} // namespace
+
+extern "C" __attribute__((visibility("default"))) Faults* faultsLayerFaults()
+{
+    return &faults;
+}
+
+extern "C" __attribute__((visibility("default"))) VKAPI_ATTR VkResult VKAPI_CALL vkNegotiateLoaderLayerInterfaceVersion(VkNegotiateLayerInterface* interface)
+{
+    interface->loaderLayerInterfaceVersion = 2;
+    interface->pfnGetInstanceProcAddr = &getInstanceProcAddr;
+    interface->pfnGetDeviceProcAddr = &getDeviceProcAddr;
+    interface->pfnGetPhysicalDeviceProcAddr = nullptr;
+    return VK_SUCCESS;
+}

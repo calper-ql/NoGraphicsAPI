@@ -227,7 +227,10 @@ struct GpuSwapchain_T
     VkSurfaceKHR surface = VK_NULL_HANDLE;
     VkQueue presentQueue = VK_NULL_HANDLE;
     uint32_t presentFamily = 0;
-    uint32_t imageIndex = 0;
+    static constexpr uint32_t noImage = UINT32_MAX;
+    uint32_t imageIndex = noImage; // the one gpuSwapchainImage returned, until gpuPresent
+    bool rebuild = false;          // it has to be, before there can be another image
+    bool saidWhy = false;          // there is no image; again after the next one
     GpuTextureDesc desc = {};
     std::vector<GpuTexture> images;
     std::vector<VkSemaphore> presentSemaphores;
@@ -283,15 +286,52 @@ VkPipelineStageFlags gpuStageToVkStage(STAGE stage)
     }
 }
 
-// Something the caller got wrong, or the device can't do.
+static std::atomic<GpuMessageHook> g_messageHook = nullptr;
+
+void gpuSetMessageHook(GpuMessageHook hook)
+{
+    g_messageHook = hook;
+}
+
+// Something the caller got wrong, that the device can't do, or that failed.
 static void report(const char* format, ...)
 {
-    std::fputs("NoGraphicsAPI: ", stderr);
     va_list args;
     va_start(args, format);
-    std::vfprintf(stderr, format, args);
+    va_list again;
+    va_copy(again, args);
+    std::string message(std::max(std::vsnprintf(nullptr, 0, format, args), 0), '\0');
+    std::vsnprintf(message.data(), message.size() + 1, format, again);
+    va_end(again);
     va_end(args);
-    std::fputc('\n', stderr);
+
+    if (const GpuMessageHook hook = g_messageHook)
+    {
+        hook(message.c_str());
+    }
+    else
+    {
+        std::fprintf(stderr, "NoGraphicsAPI: %s\n", message.c_str());
+    }
+}
+
+// Why a call to Vulkan failed.
+static std::string reason(VkResult result)
+{
+    switch (result)
+    {
+    case VK_ERROR_OUT_OF_HOST_MEMORY:
+    case VK_ERROR_OUT_OF_DEVICE_MEMORY:
+        return "the driver is out of memory";
+    case VK_ERROR_DEVICE_LOST:
+        return "the device is lost";
+    case VK_ERROR_SURFACE_LOST_KHR:
+        return "the window's surface is lost. Make a new one, and a new swapchain";
+    case VK_ERROR_OUT_OF_DATE_KHR:
+        return "the window keeps changing";
+    default:
+        return "the driver refused it (VkResult " + std::to_string(result) + ")";
+    }
 }
 
 struct FormatInfo
@@ -741,6 +781,7 @@ struct VulkanInstance
     std::vector<const char*> requiredDeviceExtensions;
     std::vector<GpuDeviceDesc> deviceDescs;
     bool windowing = false; // has the surface extensions; false on a headless host
+    bool saidNoDevices = false;
 
     // The devices the API can run on, in gpuCreateDevice's index order.
     auto selectDevices() const
@@ -754,6 +795,22 @@ struct VulkanInstance
             selector.defer_surface_initialization();
         }
         return selector.select_devices();
+    }
+
+    // Says, once, why selectDevices found none.
+    void reportNoDevices(const vkb::Result<std::vector<vkb::PhysicalDevice>>& devices)
+    {
+        if (saidNoDevices)
+        {
+            return;
+        }
+        saidNoDevices = true;
+        std::string why;
+        for (const std::string& device : devices.detailed_failure_reasons())
+        {
+            why += "\n  " + device;
+        }
+        report("no GPU here can be used: %s", why.empty() ? devices.error().message().c_str() : why.c_str());
     }
 
     static VulkanInstance* create()
@@ -859,6 +916,7 @@ struct VulkanInstance
 
         if (!instanceRet.has_value())
         {
+            report("can't create the instance: %s", instanceRet.error().message().c_str());
             delete inst;
             return nullptr;
         }
@@ -929,7 +987,7 @@ struct VulkanDevice
     std::unordered_set<GpuTexture> newTextures; // still in VK_IMAGE_LAYOUT_UNDEFINED
     std::vector<VkSemaphore> acquires;          // of swapchain images; signaled when they can be drawn to
     std::vector<VkSemaphore> acquireFreeList;
-    std::atomic<bool> reportedLost = false;
+    std::atomic<bool> lost = false;
     VkSampler defaultSampler = VK_NULL_HANDLE;
     std::map<VkPipelineBindPoint, VkPipelineLayout> layout;
     VkDescriptorSetLayout textureSetLayout;
@@ -1091,8 +1149,15 @@ struct VulkanDevice
         vulkanDevice->inst = vulkanInstance;
 
         auto physicalDevicesRet = vulkanInstance->selectDevices();
-        if (!physicalDevicesRet.has_value() || deviceIndex >= physicalDevicesRet.value().size())
+        if (!physicalDevicesRet.has_value())
         {
+            vulkanInstance->reportNoDevices(physicalDevicesRet);
+            delete vulkanDevice;
+            return nullptr;
+        }
+        if (deviceIndex >= physicalDevicesRet.value().size())
+        {
+            report("can't create device %u: there are only %zu", deviceIndex, physicalDevicesRet.value().size());
             delete vulkanDevice;
             return nullptr;
         }
@@ -1265,7 +1330,7 @@ struct VulkanDevice
         auto deviceRet = deviceBuilder.build();
         if (!deviceRet.has_value())
         {
-            fprintf(stderr, "NoGraphicsAPI: device creation failed: %s\n", deviceRet.error().message().c_str());
+            report("can't create device %u: %s", deviceIndex, deviceRet.error().message().c_str());
             delete vulkanDevice;
             return nullptr;
         }
@@ -1316,6 +1381,10 @@ struct VulkanDevice
 
     ~VulkanDevice()
     {
+        if (device.device == VK_NULL_HANDLE)
+        {
+            return; // createVulkan didn't get that far
+        }
         dispatchTable.deviceWaitIdle();
 
         for (DeviceQueue& queue : queues)
@@ -1340,6 +1409,10 @@ struct VulkanDevice
             dispatchTable.destroySemaphore(queue.progress, nullptr);
         }
         for (auto semaphore : acquireFreeList)
+        {
+            dispatchTable.destroySemaphore(semaphore, nullptr);
+        }
+        for (auto semaphore : acquires) // of images that a lost device didn't draw to
         {
             dispatchTable.destroySemaphore(semaphore, nullptr);
         }
@@ -1617,8 +1690,8 @@ struct VulkanDevice
         block->alloc = createAllocation(bytes, pool.usage, pool.properties, 1);
         if (block->alloc.buffer == VK_NULL_HANDLE)
         {
-            std::fprintf(stderr, "[ngapi] %s pool: no %llu MB block from the driver (%llu MB in %zu blocks)\n", pool.name,
-                         static_cast<unsigned long long>(bytes >> 20), static_cast<unsigned long long>(pool.stats.reserved >> 20), pool.blocks.size());
+            report("%s pool: no %llu MB block from the driver (%llu MB in %zu blocks)", pool.name,
+                   static_cast<unsigned long long>(bytes >> 20), static_cast<unsigned long long>(pool.stats.reserved >> 20), pool.blocks.size());
             return nullptr;
         }
         block->alloc.block = block.get();
@@ -1967,6 +2040,19 @@ struct VulkanDevice
     }
 };
 
+// Says what failed, and why. That the device is lost only once, as everything fails then.
+static void reportFailure(VulkanDevice* vulkanDevice, const char* what, VkResult result)
+{
+    if (result != VK_ERROR_DEVICE_LOST)
+    {
+        report("%s: %s", what, reason(result).c_str());
+    }
+    else if (!vulkanDevice->lost.exchange(true))
+    {
+        report("the device is lost: the GPU crashed or hung, and does no more work");
+    }
+}
+
 void* gpuVulkanInstance()
 {
     return vulkanInstance->instance.instance;
@@ -2036,6 +2122,7 @@ static void gpuPopulateDeviceDescs()
 
     if (!physicalDevicesRet.has_value())
     {
+        vulkanInstance->reportNoDevices(physicalDevicesRet);
         return;
     }
 
@@ -2105,6 +2192,7 @@ GpuDevice gpuCreateDevice(uint32_t deviceIndex, GpuDeviceOptions options)
 {
     if (vulkanInstance == nullptr)
     {
+        report("can't create a device: gpuCreateInstance comes first, and has to succeed");
         return nullptr;
     }
 
@@ -2294,7 +2382,7 @@ void gpuFree(GpuDevice device, void* ptr)
     if (!said)
     {
         said = true;
-        std::fprintf(stderr, "[ngapi] gpuFree(%p): not a pointer gpuMalloc handed out (or freed twice): ignored\n", ptr);
+        report("gpuFree(%p): not a pointer gpuMalloc handed out (or freed twice): ignored", ptr);
     }
 }
 
@@ -2919,10 +3007,87 @@ struct StaticSamplerStage
     }
 };
 
+// The shader stages, as SPIR-V numbers them.
+enum ExecutionModel : uint32_t
+{
+    ExecutionModelVertex = 0,
+    ExecutionModelPixel = 4,
+    ExecutionModelCompute = 5,
+    ExecutionModelTask = 5364,
+    ExecutionModelMesh = 5365
+};
+
+static const char* stageName(uint32_t model)
+{
+    switch (model)
+    {
+    case ExecutionModelVertex:
+        return "vertex";
+    case ExecutionModelPixel:
+        return "pixel";
+    case ExecutionModelCompute:
+        return "compute";
+    case ExecutionModelTask:
+        return "task";
+    case ExecutionModelMesh:
+        return "mesh";
+    default:
+        return "another stage";
+    }
+}
+
+// Whether `ir` is a compiled shader with that entry point; says so if not. From drivers
+// there is only an error code, or a crash.
+static bool checkShader(ByteSpan ir, ExecutionModel model, const std::string& entry)
+{
+    if (ir.empty())
+    {
+        report("can't create a pipeline: the %s shader is empty", stageName(model));
+        return false;
+    }
+    const uint32_t* words = reinterpret_cast<const uint32_t*>(ir.data());
+    const size_t wordCount = ir.size() / sizeof(uint32_t);
+    if (wordCount < 5 || ir.size() % sizeof(uint32_t) != 0 || words[0] != 0x07230203)
+    {
+        report("can't create a pipeline: the %s shader isn't SPIR-V", stageName(model));
+        return false;
+    }
+
+    std::string others;
+    for (size_t at = 5; at < wordCount;)
+    {
+        const uint32_t length = words[at] >> 16;
+        const uint32_t opcode = words[at] & 0xffff;
+        if (length == 0 || at + length > wordCount)
+        {
+            break;
+        }
+        constexpr uint32_t OpEntryPoint = 15; // its model, its id, and its name, which ends with a 0
+        if (opcode == OpEntryPoint && length > 3)
+        {
+            const char* characters = reinterpret_cast<const char*>(&words[at + 3]);
+            const std::string name(characters, std::find(characters, characters + (length - 3) * sizeof(uint32_t), '\0'));
+            if (words[at + 1] == model && name == entry)
+            {
+                return true;
+            }
+            others += (others.empty() ? ", only \"" : ", \"") + name + "\" (" + stageName(words[at + 1]) + ")";
+        }
+        at += length;
+    }
+    report("can't create a pipeline: the shader has no %s entry point \"%s\"%s", stageName(model), entry.c_str(), others.c_str());
+    return false;
+}
+
 GpuPipeline gpuCreateComputePipeline(GpuDevice device, ByteSpan computeIR, const char* entry, uint32_t requiredSubgroupSize)
 {
     NGAPI_PROFILE("gpu.create_compute_pipeline");
     VulkanDevice* vulkanDevice = device->vulkanDevice;
+    if (!checkShader(computeIR, ExecutionModelCompute, entry))
+    {
+        return nullptr;
+    }
+
     VkShaderModuleCreateInfo shaderModuleCreateInfo = {};
     StaticSamplerStage samplerStage;
     const VkSpecializationInfo* samplerSpecInfo = nullptr;
@@ -2935,6 +3100,7 @@ GpuPipeline gpuCreateComputePipeline(GpuDevice device, ByteSpan computeIR, const
     auto createResult = vulkanDevice->dispatchTable.createShaderModule(&shaderModuleCreateInfo, nullptr, &shaderModule);
     if (createResult != VK_SUCCESS)
     {
+        reportFailure(vulkanDevice, "can't create a compute pipeline", createResult);
         return nullptr;
     }
 
@@ -2969,6 +3135,7 @@ GpuPipeline gpuCreateComputePipeline(GpuDevice device, ByteSpan computeIR, const
 
     if (createResult != VK_SUCCESS)
     {
+        reportFailure(vulkanDevice, "can't create a compute pipeline", createResult);
         return nullptr;
     }
 
@@ -3048,6 +3215,11 @@ VkPipeline gpuCreateGraphicsPipelineInternal(VulkanDevice* vulkanDevice, ByteSpa
 
     bool vertex = vertexIR.size() > 0;
     ByteSpan actualIR = vertex ? vertexIR : meshletIR;
+    if (!checkShader(actualIR, vertex ? ExecutionModelVertex : ExecutionModelMesh, "main") ||
+        (!pixelIR.empty() && !checkShader(pixelIR, ExecutionModelPixel, "main")))
+    {
+        return VK_NULL_HANDLE;
+    }
 
     StaticSamplerStage vertexSamplerStage;
     const VkSpecializationInfo* vertexSamplerSpecInfo = nullptr;
@@ -3062,8 +3234,10 @@ VkPipeline gpuCreateGraphicsPipelineInternal(VulkanDevice* vulkanDevice, ByteSpa
     vertexShaderModuleCreateInfo.codeSize = vertexModuleIR.size();
     vertexShaderModuleCreateInfo.pCode = reinterpret_cast<const uint32_t*>(vertexModuleIR.data());
     VkShaderModule vertexShaderModule = VK_NULL_HANDLE;
-    if (vulkanDevice->dispatchTable.createShaderModule(&vertexShaderModuleCreateInfo, nullptr, &vertexShaderModule) != VK_SUCCESS)
+    VkResult result = vulkanDevice->dispatchTable.createShaderModule(&vertexShaderModuleCreateInfo, nullptr, &vertexShaderModule);
+    if (result != VK_SUCCESS)
     {
+        reportFailure(vulkanDevice, "can't create a graphics pipeline", result);
         return VK_NULL_HANDLE;
     }
 
@@ -3072,8 +3246,13 @@ VkPipeline gpuCreateGraphicsPipelineInternal(VulkanDevice* vulkanDevice, ByteSpa
     pixelShaderModuleCreateInfo.codeSize = pixelModuleIR.size();
     pixelShaderModuleCreateInfo.pCode = reinterpret_cast<const uint32_t*>(pixelModuleIR.data());
     VkShaderModule pixelShaderModule = VK_NULL_HANDLE;
-    if (!pixelIR.empty() && vulkanDevice->dispatchTable.createShaderModule(&pixelShaderModuleCreateInfo, nullptr, &pixelShaderModule) != VK_SUCCESS)
+    if (!pixelIR.empty())
     {
+        result = vulkanDevice->dispatchTable.createShaderModule(&pixelShaderModuleCreateInfo, nullptr, &pixelShaderModule);
+    }
+    if (result != VK_SUCCESS)
+    {
+        reportFailure(vulkanDevice, "can't create a graphics pipeline", result);
         vulkanDevice->dispatchTable.destroyShaderModule(vertexShaderModule, nullptr);
         return VK_NULL_HANDLE;
     }
@@ -3199,11 +3378,16 @@ VkPipeline gpuCreateGraphicsPipelineInternal(VulkanDevice* vulkanDevice, ByteSpa
     pipelineCreateInfo.stageCount = pixelIR.empty() ? 1 : 2;
 
     VkPipeline pipeline = VK_NULL_HANDLE;
-    VkResult result = vulkanDevice->dispatchTable.createGraphicsPipelines(VK_NULL_HANDLE, 1, &pipelineCreateInfo, nullptr, &pipeline);
+    result = vulkanDevice->dispatchTable.createGraphicsPipelines(VK_NULL_HANDLE, 1, &pipelineCreateInfo, nullptr, &pipeline);
     vulkanDevice->dispatchTable.destroyShaderModule(vertexShaderModule, nullptr);
     vulkanDevice->dispatchTable.destroyShaderModule(pixelShaderModule, nullptr);
 
-    return result == VK_SUCCESS ? pipeline : VK_NULL_HANDLE;
+    if (result != VK_SUCCESS)
+    {
+        reportFailure(vulkanDevice, "can't create a graphics pipeline", result);
+        return VK_NULL_HANDLE;
+    }
+    return pipeline;
 }
 
 static GpuPipeline newGraphicsPipeline(GpuDevice device, VkPipeline pipeline, const GpuRasterDesc& desc)
@@ -3529,7 +3713,8 @@ static VkResult submitToQueue(VulkanDevice* vulkanDevice, DeviceQueue* queue, Su
     submitInfo.pSignalSemaphoreInfos = submission.signals.data();
     if (result == VK_SUCCESS)
     {
-        result = vulkanDevice->dispatchTable.queueSubmit2(queue->queue, 1, &submitInfo, VK_NULL_HANDLE);
+        // Nothing is given to a lost device, which leaves what it had been given undefined.
+        result = vulkanDevice->lost ? VK_ERROR_DEVICE_LOST : vulkanDevice->dispatchTable.queueSubmit2(queue->queue, 1, &submitInfo, VK_NULL_HANDLE);
     }
 
     if (result != VK_SUCCESS)
@@ -3537,6 +3722,15 @@ static VkResult submitToQueue(VulkanDevice* vulkanDevice, DeviceQueue* queue, Su
         {
             std::lock_guard lock(vulkanDevice->newTexturesMutex);
             vulkanDevice->newTextures.insert(submission.newTextures.begin(), submission.newTextures.end());
+        }
+        if (result == VK_ERROR_DEVICE_LOST)
+        {
+            // It may have started on them all the same: they are left alone.
+            for (CommandPool& pool : submission.pools)
+            {
+                queue->inUse.push_back({ queue->submitted + 1, std::move(pool), VK_NULL_HANDLE });
+            }
+            return result;
         }
         recycleCommandPools(vulkanDevice, queue, std::move(submission.pools));
         return result;
@@ -3697,14 +3891,7 @@ RESULT gpuSubmit(GpuQueue gpuQueue, Span<GpuCommandBuffer> commandBuffers, GpuSe
     {
         return RESULT_SUCCESS;
     }
-    if (result != VK_ERROR_DEVICE_LOST)
-    {
-        report("work not submitted: %s", result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY ? "the driver is out of memory" : "the driver refused it");
-    }
-    else if (!vulkanDevice->reportedLost.exchange(true))
-    {
-        report("the device is lost: the GPU crashed or hung, and does no more work");
-    }
+    reportFailure(vulkanDevice, "work not submitted", result);
     return RESULT_FAILURE;
 }
 
@@ -3721,7 +3908,12 @@ GpuSemaphore gpuCreateSemaphore(GpuDevice device, uint64_t initValue)
     semaphoreInfo.pNext = &semaphoreTypeInfo;
 
     VkSemaphore semaphore;
-    vulkanDevice->dispatchTable.createSemaphore(&semaphoreInfo, nullptr, &semaphore);
+    const VkResult result = vulkanDevice->dispatchTable.createSemaphore(&semaphoreInfo, nullptr, &semaphore);
+    if (result != VK_SUCCESS)
+    {
+        reportFailure(vulkanDevice, "can't create a semaphore", result);
+        return nullptr;
+    }
 
     return new GpuSemaphore_T{ semaphore, device, initValue };
 }
@@ -3736,9 +3928,14 @@ RESULT gpuWaitSemaphore(GpuSemaphore sema, uint64_t value, uint64_t timeout)
     waitInfo.pSemaphores = &sema->semaphore;
     waitInfo.pValues = &value;
 
-    if (vulkanDevice->dispatchTable.waitSemaphores(&waitInfo, timeout) != VK_SUCCESS)
+    const VkResult result = vulkanDevice->dispatchTable.waitSemaphores(&waitInfo, timeout);
+    if (result != VK_SUCCESS)
     {
-        return RESULT_FAILURE; // VK_TIMEOUT, or the device is lost
+        if (result != VK_TIMEOUT)
+        {
+            reportFailure(vulkanDevice, "not waited", result);
+        }
+        return RESULT_FAILURE;
     }
 
     // Something is done, so there may be command buffers to use again.
@@ -5084,26 +5281,26 @@ static void destroySwapchainResources(GpuSwapchain swapchain)
     swapchain->presentSemaphores.clear();
 }
 
+// Whether the window has no size, as a minimized one on Windows. There can't be a
+// swapchain for it then.
+static bool isMinimized(GpuSwapchain swapchain)
+{
+    VkSurfaceCapabilitiesKHR capabilities = {};
+    const VkResult result = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
+        swapchain->device->vulkanDevice->physicalDevice, swapchain->surface, &capabilities);
+    return result == VK_SUCCESS && (capabilities.currentExtent.width == 0 || capabilities.currentExtent.height == 0);
+}
+
 // Builds (or rebuilds) the VkSwapchainKHR and its per-image resources into
 // `swapchain`. An existing chain is passed as oldSwapchain so the presentation
-// engine can carry resources over, then destroyed.
-static void buildSwapchainResources(GpuSwapchain swapchain)
+// engine can carry resources over, then destroyed, also if this fails: it is of
+// no more use either way. VK_NOT_READY if the window is minimized.
+static VkResult buildSwapchainResources(GpuSwapchain swapchain)
 {
     VulkanDevice* vulkanDevice = swapchain->device->vulkanDevice;
-
-    // A minimized window can report a 0x0 surface, for which no swapchain can
-    // be built. Stall until the window is presentable again — this pauses the
-    // frame loop while the window is minimized instead of failing.
-    while (true)
+    if (isMinimized(swapchain))
     {
-        VkSurfaceCapabilitiesKHR caps = {};
-        VkResult capsResult = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
-            vulkanDevice->device.physical_device, swapchain->surface, &caps);
-        if (capsResult != VK_SUCCESS || (caps.currentExtent.width != 0 && caps.currentExtent.height != 0))
-        {
-            break; // presentable (or the surface is lost — let the build below report it)
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        return VK_NOT_READY;
     }
 
     vkb::SwapchainBuilder builder{ vulkanDevice->physicalDevice, vulkanDevice->device, swapchain->surface,
@@ -5138,23 +5335,30 @@ static void buildSwapchainResources(GpuSwapchain swapchain)
         builder.set_desired_extent(swapchain->fallbackWidth, swapchain->fallbackHeight);
     }
     auto built = builder.build();
+    vulkanDevice->dispatchTable.destroySwapchainKHR(swapchain->swapchain, nullptr);
+    swapchain->swapchain = VK_NULL_HANDLE;
     if (!built)
     {
-        fprintf(stderr, "NoGraphicsAPI: swapchain creation failed: %s\n", built.error().message().c_str());
-        abort();
-    }
-    if (swapchain->swapchain != VK_NULL_HANDLE)
-    {
-        vulkanDevice->dispatchTable.destroySwapchainKHR(swapchain->swapchain, nullptr);
+        const VkResult result = built.full_error().vk_result;
+        return result != VK_SUCCESS ? result : VK_ERROR_INITIALIZATION_FAILED;
     }
     auto vkbSwapchain = built.value();
     swapchain->swapchain = vkbSwapchain.swapchain;
+    if (vkbSwapchain.extent.width == 0 || vkbSwapchain.extent.height == 0)
+    {
+        return VK_NOT_READY; // minimized since that was checked
+    }
 
     swapchain->desc.dimensions = uint3{ vkbSwapchain.extent.width, vkbSwapchain.extent.height, 1 };
     swapchain->desc.format = gpuVkFormatToGpuFormat(vkbSwapchain.image_format);
     swapchain->desc.usage = gpuVkUsageToGpuUsage(vkbSwapchain.image_usage_flags);
 
-    for (const auto& image : vkbSwapchain.get_images().value())
+    const auto images = vkbSwapchain.get_images();
+    if (!images)
+    {
+        return images.full_error().vk_result;
+    }
+    for (const auto& image : images.value())
     {
         swapchain->images.push_back(newTexture(swapchain->desc, image, swapchain->device));
         swapchain->images.back()->swapchain = true;
@@ -5165,9 +5369,14 @@ static void buildSwapchainResources(GpuSwapchain swapchain)
         VkSemaphoreCreateInfo semaphoreInfo = {};
         semaphoreInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
         VkSemaphore presentSemaphore;
-        vulkanDevice->dispatchTable.createSemaphore(&semaphoreInfo, nullptr, &presentSemaphore);
+        const VkResult result = vulkanDevice->dispatchTable.createSemaphore(&semaphoreInfo, nullptr, &presentSemaphore);
+        if (result != VK_SUCCESS)
+        {
+            return result;
+        }
         swapchain->presentSemaphores.push_back(presentSemaphore);
     }
+    return VK_SUCCESS;
 }
 
 // Waits for everything on every queue, and for images that were acquired but not
@@ -5188,17 +5397,46 @@ static void waitForDevice(VulkanDevice* vulkanDevice)
 // handle the app holds stays valid. A size change is transparent to the app:
 // the per-frame blit into the swapchain image scales, and render passes take
 // their render area from the new image wrappers.
-static void recreateSwapchain(GpuSwapchain swapchain)
+//
+// If that fails, or can't be done yet as the window is minimized (VK_NOT_READY),
+// it is still to be done.
+static VkResult recreateSwapchain(GpuSwapchain swapchain)
 {
+    swapchain->rebuild = true;
+    if (isMinimized(swapchain))
+    {
+        return VK_NOT_READY; // without waiting in each frame
+    }
     // The per-image resources may still be referenced by in-flight frames.
     waitForDevice(swapchain->device->vulkanDevice);
     destroySwapchainResources(swapchain);
-    buildSwapchainResources(swapchain);
+    const VkResult result = buildSwapchainResources(swapchain);
+    swapchain->rebuild = result != VK_SUCCESS;
+    return result;
+}
+
+// What buildSwapchainResources will pick.
+static FORMAT swapchainFormat(GpuDevice device, GpuSurface surface)
+{
+    const Span<FORMAT> formats = gpuSurfaceFormats(device, surface);
+    for (FORMAT format : { FORMAT_BGRA8_UNORM, FORMAT_RGBA8_UNORM })
+    {
+        if (std::find(formats.begin(), formats.end(), format) != formats.end())
+        {
+            return format;
+        }
+    }
+    return formats.empty() ? FORMAT_BGRA8_UNORM : formats[0];
 }
 
 GpuSwapchain gpuCreateSwapchain(GpuDevice device, GpuSurface surface, uint32_t images, PRESENT_MODE presentMode)
 {
     VulkanDevice* vulkanDevice = device->vulkanDevice;
+    if (surface == nullptr || surface->surface == VK_NULL_HANDLE)
+    {
+        report("can't create a swapchain: there is no surface to draw to");
+        return nullptr;
+    }
 
     auto swapchain = new GpuSwapchain_T{};
     swapchain->surface = surface->surface;
@@ -5213,12 +5451,36 @@ GpuSwapchain gpuCreateSwapchain(GpuDevice device, GpuSurface surface, uint32_t i
     if (!presents)
     {
         vulkanDevice->device.surface = surface->surface; // which get_queue_index looks at
-        swapchain->presentFamily = vulkanDevice->device.get_queue_index(vkb::QueueType::present).value();
+        const auto family = vulkanDevice->device.get_queue_index(vkb::QueueType::present);
+        if (!family)
+        {
+            report("can't create a swapchain: the device can't present to this window");
+            delete swapchain;
+            return nullptr;
+        }
+        swapchain->presentFamily = family.value();
     }
     vulkanDevice->dispatchTable.getDeviceQueue(swapchain->presentFamily, 0, &swapchain->presentQueue);
     swapchain->device = device;
 
-    buildSwapchainResources(swapchain);
+    const VkResult result = buildSwapchainResources(swapchain);
+    if (result == VK_NOT_READY)
+    {
+        // Built when the window is back. The format it will have, to create pipelines
+        // with, is known now; its size isn't.
+        swapchain->rebuild = true;
+        swapchain->desc.format = swapchainFormat(device, surface);
+        swapchain->desc.dimensions = { 0, 0, 1 };
+        return swapchain;
+    }
+    if (result != VK_SUCCESS)
+    {
+        reportFailure(vulkanDevice, "can't create a swapchain", result);
+        destroySwapchainResources(swapchain);
+        vulkanDevice->dispatchTable.destroySwapchainKHR(swapchain->swapchain, nullptr);
+        delete swapchain;
+        return nullptr;
+    }
     return swapchain;
 }
 
@@ -5257,11 +5519,16 @@ GpuTexture gpuSwapchainImage(GpuSwapchain swapchain)
             vulkanDevice->acquireFreeList.pop_back();
         }
     }
+    VkResult result = VK_SUCCESS;
     if (acquired == VK_NULL_HANDLE)
     {
         VkSemaphoreCreateInfo semaphoreInfo = {};
         semaphoreInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-        vulkanDevice->dispatchTable.createSemaphore(&semaphoreInfo, nullptr, &acquired);
+        result = vulkanDevice->dispatchTable.createSemaphore(&semaphoreInfo, nullptr, &acquired);
+    }
+    if (vulkanDevice->lost)
+    {
+        result = VK_ERROR_DEVICE_LOST;
     }
 
     // The acquire result must be checked before imageIndex is used: once the
@@ -5270,39 +5537,59 @@ GpuTexture gpuSwapchainImage(GpuSwapchain swapchain)
     // (this was an intermittent invalid-VkImage crash on RADV/Wayland).
     // Recreate and retry instead. SUBOPTIMAL still acquires a presentable
     // image; the recreate then happens after the present.
-    for (int attempt = 0; attempt < 4; attempt++)
+    for (int attempt = 0; attempt < 4 && result == VK_SUCCESS; attempt++)
     {
-        VkResult result = vulkanDevice->dispatchTable.acquireNextImageKHR(
-            swapchain->swapchain,
-            UINT64_MAX,
-            acquired,
-            VK_NULL_HANDLE,
-            &swapchain->imageIndex);
-
-        if (result == VK_ERROR_OUT_OF_DATE_KHR)
+        if (swapchain->rebuild)
         {
-            recreateSwapchain(swapchain); // the semaphore was left alone
-            continue;
+            result = recreateSwapchain(swapchain);
+            if (result != VK_SUCCESS)
+            {
+                break;
+            }
         }
-        if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR)
+        uint32_t imageIndex = 0;
+        result = vulkanDevice->dispatchTable.acquireNextImageKHR(swapchain->swapchain, UINT64_MAX, acquired, VK_NULL_HANDLE, &imageIndex);
+        if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR)
         {
-            fprintf(stderr, "NoGraphicsAPI: vkAcquireNextImageKHR failed (VkResult %d)\n", result);
-            abort();
+            swapchain->imageIndex = imageIndex;
+            swapchain->saidWhy = false;
+            std::lock_guard lock(vulkanDevice->submitMutex);
+            vulkanDevice->acquires.push_back(acquired);
+            return swapchain->images[imageIndex];
         }
-
-        std::lock_guard lock(vulkanDevice->submitMutex);
-        vulkanDevice->acquires.push_back(acquired);
-        return swapchain->images[swapchain->imageIndex];
+        swapchain->rebuild = true; // the semaphore was left alone
+        if (result == VK_ERROR_OUT_OF_DATE_KHR && attempt < 3)
+        {
+            result = VK_SUCCESS;
+        }
     }
 
-    fprintf(stderr, "NoGraphicsAPI: swapchain still out of date after repeated recreation\n");
-    abort();
+    // There is none now. The next call tries again. Not at once, as there may be nothing
+    // else to keep the app's loop from going round as fast as it can.
+    swapchain->imageIndex = GpuSwapchain_T::noImage;
+    if (acquired != VK_NULL_HANDLE)
+    {
+        std::lock_guard lock(vulkanDevice->submitMutex);
+        vulkanDevice->acquireFreeList.push_back(acquired);
+    }
+    if (result != VK_NOT_READY && !swapchain->saidWhy)
+    {
+        swapchain->saidWhy = true;
+        reportFailure(vulkanDevice, "no image to draw to", result);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    return nullptr;
 }
 
 void gpuPresent(GpuSwapchain swapchain, GpuSemaphore sema, uint64_t value)
 {
     NGAPI_PROFILE("gpu.present");
     VulkanDevice* vulkanDevice = swapchain->device->vulkanDevice;
+
+    if (swapchain->imageIndex == GpuSwapchain_T::noImage)
+    {
+        return;
+    }
 
     // The presentation engine requires the image in PRESENT_SRC. The transition
     // waits on the timeline value (the rendering work). It goes to the graphics
@@ -5352,13 +5639,14 @@ void gpuPresent(GpuSwapchain swapchain, GpuSemaphore sema, uint64_t value)
     // gpuSwapchainImage is valid until gpuPresent only.
     if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR)
     {
-        recreateSwapchain(swapchain);
+        recreateSwapchain(swapchain); // if it can't, gpuSwapchainImage says so
     }
     else if (result != VK_SUCCESS)
     {
-        fprintf(stderr, "NoGraphicsAPI: presenting failed (VkResult %d)\n", result);
-        abort();
+        reportFailure(vulkanDevice, "image not presented", result);
+        swapchain->rebuild = true;
     }
+    swapchain->imageIndex = GpuSwapchain_T::noImage;
 }
 #endif // GPU_SURFACE_EXTENSION
 
@@ -5521,10 +5809,12 @@ GpuAccelerationStructure gpuCreateAccelerationStructure(GpuDevice device, GpuAcc
     createInfo.type = (desc.type == TYPE_BOTTOM_LEVEL) ? VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR : VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
 
     VkAccelerationStructureKHR vkAs;
-    vulkanDevice->dispatchTable.createAccelerationStructureKHR(
-        &createInfo,
-        nullptr,
-        &vkAs);
+    const VkResult result = vulkanDevice->dispatchTable.createAccelerationStructureKHR(&createInfo, nullptr, &vkAs);
+    if (result != VK_SUCCESS)
+    {
+        reportFailure(vulkanDevice, "can't create an acceleration structure", result);
+        return nullptr;
+    }
 
     auto as = new GpuAccelerationStructure_T();
     as->device = device;

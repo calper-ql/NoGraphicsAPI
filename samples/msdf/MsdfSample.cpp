@@ -13,6 +13,10 @@ int main()
 {
     gpuCreateInstance();
     auto device = gpuCreateDevice(0);
+    if (!device)
+    {
+        return 1; // no GPU here has what the library needs: it says what is missing
+    }
 
     const uint FRAMES_IN_FLIGHT = 2;
 
@@ -20,6 +24,10 @@ int main()
     auto surface = ngapi::createSurface(window);
 
     auto swapchain = gpuCreateSwapchain(device, surface, FRAMES_IN_FLIGHT);
+    if (!swapchain)
+    {
+        return 1;
+    }
     auto swapchainDesc = gpuSwapchainDesc(swapchain);
 
     auto queue = gpuCreateQueue(device);
@@ -73,9 +81,16 @@ int main()
             auto cmd = gpuStartCommandRecording(queue);
 
             // Draw directly into the swapchain image: clears to black, then text.
-            renderer.render(cmd, image, curW, curH, LOAD_OP_CLEAR);
+            // There is no image while the window is minimized.
+            if (image)
+            {
+                renderer.render(cmd, image, curW, curH, LOAD_OP_CLEAR);
+            }
 
-            gpuSubmit(queue, Span<GpuCommandBuffer>(&cmd, 1), semaphore, nextFrame);
+            if (gpuSubmit(queue, Span<GpuCommandBuffer>(&cmd, 1), semaphore, nextFrame) == RESULT_FAILURE)
+            {
+                break; // the GPU is gone, or out of memory
+            }
             gpuPresent(swapchain, semaphore, nextFrame++);
         }
 

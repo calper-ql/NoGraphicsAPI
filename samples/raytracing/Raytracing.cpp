@@ -35,6 +35,10 @@ int main()
 {
     gpuCreateInstance();
     auto device = gpuCreateDevice(0);
+    if (!device)
+    {
+        return 1; // no GPU here has what the library needs: it says what is missing
+    }
 
     const uint FRAMES_IN_FLIGHT = 2;
 
@@ -51,6 +55,10 @@ int main()
     memcpy(upload.cpu, inputImage, width * height * 4);
 
     auto swapchain = gpuCreateSwapchain(device, surface, FRAMES_IN_FLIGHT);
+    if (!swapchain)
+    {
+        return 1;
+    }
     auto swapchainDesc = gpuSwapchainDesc(swapchain);
 
     GpuTextureDesc textureDesc{
@@ -507,7 +515,7 @@ int main()
             gpuBarrier(commandBuffer, STAGE_ACCELERATION_STRUCTURE_BUILD, STAGE_COMPUTE, HAZARD_ACCELERATION_STRUCTURE);
         }
 
-        auto image = gpuSwapchainImage(swapchain);
+        auto image = gpuSwapchainImage(swapchain); // none while the window is minimized
 
         // Round up so sizes that aren't a multiple of the group size (1080)
         // are fully covered; the shaders bounds-check.
@@ -546,14 +554,14 @@ int main()
         gpuBarrier(commandBuffer, STAGE_COMPUTE, STAGE_TRANSFER);
 
         // copy to swapchain image
-        if (!reference && taaOn)
+        const bool taa = !reference && taaOn;
+        if (image)
         {
-            gpuBlitTexture(commandBuffer, image, taaOutputTexture);
-            gpuBlitTexture(commandBuffer, historyTexture, taaOutputTexture);
+            gpuBlitTexture(commandBuffer, image, taa ? taaOutputTexture : outputTexture);
         }
-        else
+        if (taa)
         {
-            gpuBlitTexture(commandBuffer, image, outputTexture);
+            gpuBlitTexture(commandBuffer, historyTexture, taaOutputTexture);
         }
 
         // The text pass loads (LOAD_OP_LOAD) and writes the swapchain image that
@@ -571,10 +579,16 @@ int main()
         }
         auto modeText = getModeText(reference, raytracingData.spatial, raytracingData.temporal, taaOn);
         auto displayText = modeText + " | FPS: " + fpsString + (raytracingData.accumulate ? " | Accumulated Frames: " + std::to_string(raytracingData.accumulatedFrames) : "");
-        textRenderer->renderText(commandBuffer, image,
-                                 displayText.c_str(), 10.0f, 10.0f, 1.0f, float3(1, 1, 1));
+        if (image)
+        {
+            textRenderer->renderText(commandBuffer, image,
+                                     displayText.c_str(), 10.0f, 10.0f, 1.0f, float3(1, 1, 1));
+        }
 
-        gpuSubmit(queue, Span<GpuCommandBuffer>(&commandBuffer, 1), semaphore, nextFrame);
+        if (gpuSubmit(queue, Span<GpuCommandBuffer>(&commandBuffer, 1), semaphore, nextFrame) == RESULT_FAILURE)
+        {
+            break; // the GPU is gone, or out of memory
+        }
         gpuPresent(swapchain, semaphore, nextFrame++);
 
         // Swap reservoir buffers

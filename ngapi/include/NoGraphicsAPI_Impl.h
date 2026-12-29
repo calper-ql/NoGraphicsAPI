@@ -595,6 +595,13 @@ void gpuDestroySurface(GpuSurface surface);
 #endif // GPU_SURFACE_EXTENSION
 #endif // GPU_EXPOSE_INTERNAL
 
+// Messages
+//
+// What fails returns nullptr or RESULT_FAILURE, and a message says why. The hook is given every message
+// instead of stderr, from whichever thread it comes. It must not call the library. Null: stderr again.
+typedef void (*GpuMessageHook)(const char* message);
+void gpuSetMessageHook(GpuMessageHook hook);
+
 // Instance
 RESULT gpuCreateInstance();
 void gpuDestroyInstance();
@@ -681,7 +688,7 @@ void gpuFreeBlendState(GpuBlendState state);
 GpuQueue gpuCreateQueue(GpuDevice device, QUEUE kind = QUEUE_GRAPHICS);
 void gpuDestroyQueue(GpuQueue queue);
 GpuCommandBuffer gpuStartCommandRecording(GpuQueue queue);
-// RESULT_FAILURE if the driver is out of memory or the device is lost, and on stderr which. The command
+// RESULT_FAILURE if the driver is out of memory or the device is lost. The command
 // buffers are gone all the same, and the semaphore won't get to `value`.
 RESULT gpuSubmit(GpuQueue queue, Span<GpuCommandBuffer> commandBuffers, GpuSemaphore semaphore, uint64_t value);
 
@@ -755,14 +762,17 @@ Span<FORMAT> gpuSurfaceFormats(GpuDevice device, GpuSurface surface);
 
 // images: the fewest images the swapchain should have, clamped to what the surface supports (it may
 // have more); 0 for one more than the surface's minimum.
+// Null if it can't be made.
 GpuSwapchain gpuCreateSwapchain(GpuDevice device, GpuSurface surface, uint32_t images, PRESENT_MODE presentMode = PRESENT_MODE_MAILBOX);
 void gpuDestroySwapchain(GpuSwapchain swapchain);
 
 GpuTextureDesc gpuSwapchainDesc(GpuSwapchain swapchain);
-// The next image to draw to, until gpuPresent, on the graphics queue. It may still be on screen: the
-// next gpuSubmit there, from whichever thread, makes the GPU wait until it isn't.
+// The next image to draw to, until gpuPresent, on the graphics queue. Null if there is none now, as while
+// the window is minimized: leave out drawing to it, and ask again in the next frame. It may still be on
+// screen: the next gpuSubmit there, from whichever thread, makes the GPU wait until it isn't.
 GpuTexture gpuSwapchainImage(GpuSwapchain swapchain);
 
+// Does nothing if there was no image.
 void gpuPresent(GpuSwapchain swapchain, GpuSemaphore sema, uint64_t value);
 #endif // GPU_SURFACE_EXTENSION
 

@@ -11,13 +11,17 @@ then read the guides in this order.
 | [Drawing](drawing.md) | Pipelines, render passes, depth, stencil, blending, indirect draws, meshlets, windows |
 | [Synchronization](synchronization.md) | Submitting work, waiting for it, frames in flight, more queues, barriers, timing |
 | [Ray tracing](raytracing.md) | Building acceleration structures and tracing rays |
+| [When something goes wrong](errors.md) | Messages, what can fail, minimized windows, a lost GPU |
 | [Multithreading](multithreading.md) | What can be called from which thread, and how that was made to work |
-| [Planned improvements](improvements.md) | What is still missing, and the order to do it in |
+| [Planned improvements](improvements.md) | What is still to be done |
 
 Building the library into your project, and compiling shaders for it, is in
 [ngapi/README.md](../ngapi/README.md).
 
 ## Finding mistakes
+
+The library explains many mistakes itself, on `stderr` or
+[wherever you want](errors.md#messages).
 
 Set the environment variable `NGAPI_VALIDATION=1` to turn on Vulkan's validation
 layers. They report most mistakes, missing barriers excepted; add

@@ -584,8 +584,8 @@ namespace
         if (setup.queues != nullptr)
         {
             // In this order: the validation layer is the one the library talks to.
-            setenv("VK_INSTANCE_LAYERS", "VK_LAYER_KHRONOS_validation:VK_LAYER_NGAPI_test_queues", 1);
-            setenv("VK_ADD_LAYER_PATH", NGAPI_TEST_QUEUES_LAYER_DIR, 1);
+            setenv("VK_INSTANCE_LAYERS", "VK_LAYER_KHRONOS_validation:VK_LAYER_NGAPI_queues_layer", 1);
+            setenv("VK_ADD_LAYER_PATH", NGAPI_TEST_LAYER_DIR, 1);
             setenv("NGAPI_TEST_QUEUES", setup.queues, 1);
         }
 #endif

@@ -74,8 +74,9 @@ GpuPipeline pipeline = gpuCreateGraphicsPipeline(device, vertexIR, pixelIR, {
 });
 ```
 
-`vertexIR` and `pixelIR` are the compiled shaders' bytes. It returns `nullptr` if
-the device refuses them. Free it with `gpuFreePipeline`.
+`vertexIR` and `pixelIR` are the compiled shaders' bytes. If they can't be used it
+returns `nullptr`, and [a message](errors.md) says why. Free it with
+`gpuFreePipeline`.
 
 `cull` names the triangles that are **not** drawn: `CULL_CW` leaves out those
 that go clockwise on screen, and draws the counter-clockwise ones. The default is
@@ -307,18 +308,23 @@ for (uint64_t frame = 1; running(); frame++)
     if (frame > FRAMES_IN_FLIGHT)
         gpuWaitSemaphore(semaphore, frame - FRAMES_IN_FLIGHT);
 
-    GpuTexture image = gpuSwapchainImage(swapchain);
     GpuCommandBuffer commandBuffer = gpuStartCommandRecording(queue);
     // ... draw to `color` ...
-    gpuBarrier(commandBuffer, STAGE_RASTER_COLOR_OUT, STAGE_TRANSFER);
-    gpuBlitTexture(commandBuffer, image, color);
+    if (GpuTexture image = gpuSwapchainImage(swapchain))
+    {
+        gpuBarrier(commandBuffer, STAGE_RASTER_COLOR_OUT, STAGE_TRANSFER);
+        gpuBlitTexture(commandBuffer, image, color);
+    }
 
-    gpuSubmit(queue, Span<GpuCommandBuffer>(&commandBuffer, 1), semaphore, frame);
+    if (gpuSubmit(queue, Span<GpuCommandBuffer>(&commandBuffer, 1), semaphore, frame) == RESULT_FAILURE)
+        break; // the GPU is gone, or out of memory
     gpuPresent(swapchain, semaphore, frame);
 }
 ```
 
 - The image is a texture like any other, to blit or draw to, until `gpuPresent`.
+- There is none while the window is minimized, for example. Go on without it: see
+  [No image to draw to](errors.md#no-image-to-draw-to).
 - The image may still be on screen when `gpuSwapchainImage` returns it. The next
   `gpuSubmit` makes the GPU wait until it isn't, so work that doesn't need the
   image can start sooner if it is submitted before asking for one.

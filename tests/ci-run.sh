@@ -65,7 +65,7 @@ if ! ./multithreading; then
     status=1
 fi
 
-# Swapchains, on a virtual display: their own test, then the windowed samples
+# Swapchains, on a virtual display: their own tests, then the windowed samples
 # for a few seconds each, which must still be running then and must not have
 # made the validation layer report anything.
 echo "==> Windowed (Xvfb)"
@@ -79,9 +79,11 @@ if command -v Xvfb > /dev/null; then
     done
     windowed=(env -u WAYLAND_DISPLAY "DISPLAY=:$(cat xvfb_display.log)")
 
-    if ! "${windowed[@]}" ./test_swapchain "${EXTRA_ARGS[@]}"; then
-        status=1
-    fi
+    for t in test_swapchain test_errors; do
+        if ! "${windowed[@]}" "./$t" "${EXTRA_ARGS[@]}"; then
+            status=1
+        fi
+    done
 
     samples=(compute graphics raytracing msdf)
     pids=()
