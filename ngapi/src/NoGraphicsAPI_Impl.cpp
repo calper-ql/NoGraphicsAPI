@@ -3577,9 +3577,22 @@ static void setDepthStencil(GpuCommandBuffer cb, const GpuDepthStencilDesc& desc
     }
 }
 
+// For pools whose command buffers the GPU is done with, or never got.
+static void recycleCommandPools(VulkanDevice* vulkanDevice, DeviceQueue* queue, std::vector<CommandPool> pools)
+{
+    // Reset outside the lock, and without releasing resources: that keeps the
+    // pool's memory warm.
+    for (const CommandPool& pool : pools)
+    {
+        vulkanDevice->dispatchTable.resetCommandPool(pool.pool, 0);
+    }
+    std::lock_guard lock(vulkanDevice->poolFreeListMutex);
+    std::move(pools.begin(), pools.end(), std::back_inserter(queue->freePools));
+}
+
 // A command buffer that has begun, with a pool of its own: one that was used before if
 // there is any, which takes the lock once per command buffer and never per command.
-static CommandPool beginCommandPool(VulkanDevice* vulkanDevice, DeviceQueue* queue)
+static VkResult beginCommandPool(VulkanDevice* vulkanDevice, DeviceQueue* queue, CommandPool* out)
 {
     CommandPool pool;
     {
@@ -3597,39 +3610,48 @@ static CommandPool beginCommandPool(VulkanDevice* vulkanDevice, DeviceQueue* que
         poolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
         poolInfo.queueFamilyIndex = queue->family;
         poolInfo.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
-        vulkanDevice->dispatchTable.createCommandPool(&poolInfo, nullptr, &pool.pool);
+        VkResult result = vulkanDevice->dispatchTable.createCommandPool(&poolInfo, nullptr, &pool.pool);
+        if (result != VK_SUCCESS)
+        {
+            return result;
+        }
 
         VkCommandBufferAllocateInfo allocInfo = {};
         allocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
         allocInfo.commandPool = pool.pool;
         allocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
         allocInfo.commandBufferCount = 1;
-        vulkanDevice->dispatchTable.allocateCommandBuffers(&allocInfo, &pool.commandBuffer);
+        result = vulkanDevice->dispatchTable.allocateCommandBuffers(&allocInfo, &pool.commandBuffer);
+        if (result != VK_SUCCESS)
+        {
+            vulkanDevice->dispatchTable.destroyCommandPool(pool.pool, nullptr);
+            return result;
+        }
     }
 
     VkCommandBufferBeginInfo beginInfo = {};
     beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vulkanDevice->dispatchTable.beginCommandBuffer(pool.commandBuffer, &beginInfo);
-    return pool;
-}
-
-// For pools whose command buffers the GPU is done with, or never got.
-static void recycleCommandPools(VulkanDevice* vulkanDevice, DeviceQueue* queue, std::vector<CommandPool> pools)
-{
-    // Reset outside the lock, and without releasing resources: that keeps the
-    // pool's memory warm.
-    for (const CommandPool& pool : pools)
+    const VkResult result = vulkanDevice->dispatchTable.beginCommandBuffer(pool.commandBuffer, &beginInfo);
+    if (result != VK_SUCCESS)
     {
-        vulkanDevice->dispatchTable.resetCommandPool(pool.pool, 0);
+        recycleCommandPools(vulkanDevice, queue, { std::move(pool) });
+        return result;
     }
-    std::lock_guard lock(vulkanDevice->poolFreeListMutex);
-    std::move(pools.begin(), pools.end(), std::back_inserter(queue->freePools));
+    *out = std::move(pool);
+    return VK_SUCCESS;
 }
 
 GpuCommandBuffer gpuStartCommandRecording(GpuQueue queue)
 {
-    CommandPool pool = beginCommandPool(queue->device->vulkanDevice, queue->queue);
+    VulkanDevice* vulkanDevice = queue->device->vulkanDevice;
+    CommandPool pool;
+    const VkResult result = beginCommandPool(vulkanDevice, queue->queue, &pool);
+    if (result != VK_SUCCESS)
+    {
+        reportFailure(vulkanDevice, "can't start a command buffer", result);
+        return nullptr;
+    }
     const VkCommandBuffer commandBuffer = pool.commandBuffer;
     auto cb = new GpuCommandBuffer_T{ commandBuffer, queue->device, queue->queue, queue->kind, std::move(pool) };
     if (queue->kind == QUEUE_GRAPHICS)
@@ -3712,7 +3734,12 @@ static std::vector<GpuTexture> takeNewTextures(VulkanDevice* vulkanDevice)
 static VkResult submitToQueue(VulkanDevice* vulkanDevice, DeviceQueue* queue, Submission submission)
 {
     VkResult result = VK_SUCCESS;
+    CommandPool setUp;
     if (!submission.newTextures.empty())
+    {
+        result = beginCommandPool(vulkanDevice, queue, &setUp);
+    }
+    if (setUp.commandBuffer != VK_NULL_HANDLE)
     {
         // Moved to the layout they are used in, which holds for everything
         // submitted to this queue later too.
@@ -3723,8 +3750,8 @@ static VkResult submitToQueue(VulkanDevice* vulkanDevice, DeviceQueue* queue, Su
             barriers.push_back(layoutBarrier(texture, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL));
             barriers.back().srcAccessMask = 0; // there is nothing in them to wait for
         }
-        submission.pools.push_back(beginCommandPool(vulkanDevice, queue));
-        const VkCommandBuffer commandBuffer = submission.pools.back().commandBuffer;
+        const VkCommandBuffer commandBuffer = setUp.commandBuffer;
+        submission.pools.push_back(std::move(setUp));
         vulkanDevice->dispatchTable.cmdPipelineBarrier(
             commandBuffer,
             VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
@@ -5674,7 +5701,15 @@ void gpuPresent(GpuSwapchain swapchain, GpuSemaphore sema, uint64_t value)
     // The binary semaphore it signals is waited on by the present below —
     // signalling on one queue and waiting on another is valid.
     DeviceQueue* graphics = vulkanDevice->queueOf[QUEUE_GRAPHICS];
-    CommandPool pool = beginCommandPool(vulkanDevice, graphics);
+    CommandPool pool;
+    VkResult result = beginCommandPool(vulkanDevice, graphics, &pool);
+    if (result != VK_SUCCESS)
+    {
+        reportFailure(vulkanDevice, "image not presented", result);
+        swapchain->rebuild = true;
+        swapchain->imageIndex = GpuSwapchain_T::noImage;
+        return;
+    }
     transitionImageLayout(vulkanDevice, pool.commandBuffer, swapchain->images[swapchain->imageIndex], VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     vulkanDevice->dispatchTable.endCommandBuffer(pool.commandBuffer);
     const VkSemaphore presentSemaphore = swapchain->presentSemaphores[swapchain->imageIndex];
@@ -5692,7 +5727,6 @@ void gpuPresent(GpuSwapchain swapchain, GpuSemaphore sema, uint64_t value)
     presentInfo.waitSemaphoreCount = 1;
     presentInfo.pWaitSemaphores = &presentSemaphore;
 
-    VkResult result = VK_SUCCESS;
     {
         // Both queues are externally synchronized; one lock covers them.
         std::lock_guard lock(vulkanDevice->submitMutex);

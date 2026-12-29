@@ -168,6 +168,26 @@ namespace
         return nextDevice<PFN_vkAcquireNextImageKHR>("vkAcquireNextImageKHR")(device, swapchain, timeout, semaphore, fence, index);
     }
 
+    VKAPI_ATTR VkResult VKAPI_CALL createCommandPool(VkDevice device, const VkCommandPoolCreateInfo* info, const VkAllocationCallbacks* allocator, VkCommandPool* pool)
+    {
+        return faults.createCommandPool != VK_SUCCESS ? faults.createCommandPool : nextDevice<PFN_vkCreateCommandPool>("vkCreateCommandPool")(device, info, allocator, pool);
+    }
+
+    VKAPI_ATTR VkResult VKAPI_CALL allocateCommandBuffers(VkDevice device, const VkCommandBufferAllocateInfo* info, VkCommandBuffer* commandBuffers)
+    {
+        if (faults.allocateCommandBuffers != VK_SUCCESS)
+        {
+            std::fill_n(commandBuffers, info->commandBufferCount, VkCommandBuffer(VK_NULL_HANDLE));
+            return faults.allocateCommandBuffers;
+        }
+        return nextDevice<PFN_vkAllocateCommandBuffers>("vkAllocateCommandBuffers")(device, info, commandBuffers);
+    }
+
+    VKAPI_ATTR VkResult VKAPI_CALL beginCommandBuffer(VkCommandBuffer commandBuffer, const VkCommandBufferBeginInfo* info)
+    {
+        return faults.beginCommandBuffer != VK_SUCCESS ? faults.beginCommandBuffer : nextDevice<PFN_vkBeginCommandBuffer>("vkBeginCommandBuffer")(commandBuffer, info);
+    }
+
     VKAPI_ATTR VkResult VKAPI_CALL queueSubmit2(VkQueue queue, uint32_t count, const VkSubmitInfo2* infos, VkFence fence)
     {
         return faults.queueSubmit != VK_SUCCESS ? faults.queueSubmit : nextDevice<PFN_vkQueueSubmit2>("vkQueueSubmit2")(queue, count, infos, fence);
@@ -215,6 +235,9 @@ namespace
         { "vkCreateAccelerationStructureKHR", any(&createAccelerationStructure) },
         { "vkCreateSwapchainKHR", any(&createSwapchain) },
         { "vkAcquireNextImageKHR", any(&acquireNextImage) },
+        { "vkCreateCommandPool", any(&createCommandPool) },
+        { "vkAllocateCommandBuffers", any(&allocateCommandBuffers) },
+        { "vkBeginCommandBuffer", any(&beginCommandBuffer) },
         { "vkQueueSubmit2", any(&queueSubmit2) },
         { "vkQueueSubmit2KHR", any(&queueSubmit2) },
         { "vkQueuePresentKHR", any(&queuePresent) },

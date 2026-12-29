@@ -689,6 +689,7 @@ void gpuFreeBlendState(GpuBlendState state);
 // The next best queue if the device has none of that kind.
 GpuQueue gpuCreateQueue(GpuDevice device, QUEUE kind = QUEUE_GRAPHICS);
 void gpuDestroyQueue(GpuQueue queue);
+// Null if the driver is out of memory or the device is lost.
 GpuCommandBuffer gpuStartCommandRecording(GpuQueue queue);
 // RESULT_FAILURE if the driver is out of memory or the device is lost. The command
 // buffers are gone all the same, and the semaphore won't get to `value`.

@@ -36,7 +36,7 @@ gpuCreateInstance();
 | `gpuCreateComputePipeline`, `gpuCreateGraphicsPipeline`, `gpuCreateGraphicsMeshletPipeline` | A shader is empty, isn't compiled, or has no such entry point |
 | `gpuCreateSwapchain` | There is no surface, or the device can't draw to it |
 | `gpuSwapchainImage` | There is no image now: see below |
-| `gpuSubmit` | The driver is out of memory, or the GPU is gone |
+| `gpuStartCommandRecording`, `gpuSubmit` | The driver is out of memory, or the GPU is gone |
 
 For a wrong entry point, the message has the ones there are:
 

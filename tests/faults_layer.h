@@ -14,6 +14,9 @@ struct Faults
     VkResult createAccelerationStructure = VK_SUCCESS;
     VkResult createSwapchain = VK_SUCCESS;
     VkResult acquireNextImage = VK_SUCCESS;
+    VkResult createCommandPool = VK_SUCCESS;
+    VkResult allocateCommandBuffers = VK_SUCCESS;
+    VkResult beginCommandBuffer = VK_SUCCESS;
     VkResult queueSubmit = VK_SUCCESS;
     VkResult queuePresent = VK_SUCCESS; // after presenting, as its semaphores are waited for either way
     VkResult waitSemaphores = VK_SUCCESS;

@@ -173,6 +173,67 @@ namespace
         check(messages.empty() && std::string(text, length) == "NoGraphicsAPI: can't create a pipeline: the compute shader is empty\n", "messages go to stderr without a hook");
     }
 
+    // No memory for command buffers: the app's, and those the library records itself.
+    void testCommandBuffers(GpuDevice device)
+    {
+        auto queue = gpuCreateQueue(device);
+        auto semaphore = gpuCreateSemaphore(device, 0);
+        uint64_t value = 0;
+        const auto submit = [&](GpuCommandBuffer cb)
+        {
+            const bool submitted = gpuSubmit(queue, Span<GpuCommandBuffer>(&cb, 1), semaphore, value + 1) == RESULT_SUCCESS;
+            return submitted && gpuWaitSemaphore(semaphore, ++value) == RESULT_SUCCESS;
+        };
+        for (VkResult Faults::* fault : { &Faults::createCommandPool, &Faults::allocateCommandBuffers, &Faults::beginCommandBuffer })
+        {
+            const char* what = fault == &Faults::createCommandPool ? "no command pool" : fault == &Faults::allocateCommandBuffers ? "no command buffer"
+                                                                                                                                  : "no memory to record with";
+            faults->*fault = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            std::vector<GpuCommandBuffer> started; // used again as long as there are any
+            while (started.size() < 10 && (started.empty() || started.back() != nullptr))
+            {
+                started.push_back(gpuStartCommandRecording(queue));
+            }
+            check(started.back() == nullptr && said({ "command buffer", "out of memory" }), what);
+            faults->*fault = VK_SUCCESS;
+            started.back() = gpuStartCommandRecording(queue);
+            bool submitted = true;
+            for (GpuCommandBuffer cb : started)
+            {
+                submitted = submitted && cb != nullptr && submit(cb);
+            }
+            check(submitted && messages.empty(), "  and it can be recorded after that");
+        }
+
+        // A new texture, which the next submission sets up.
+        const GpuTextureDesc desc = { .dimensions = { 4, 4 }, .format = FORMAT_RGBA8_UNORM, .usage = USAGE_TRANSFER_DST | USAGE_TRANSFER_SRC };
+        const auto size = gpuTextureSizeAlign(device, desc);
+        void* memory = gpuMalloc(device, size.size, size.align, MEMORY_GPU);
+        auto texture = gpuCreateTexture(device, desc, memory);
+        auto texels = static_cast<uint32_t*>(gpuMalloc(device, 64));
+        auto back = static_cast<uint32_t*>(gpuMalloc(device, 64, MEMORY_READBACK));
+        std::fill_n(texels, 16, 0x12345678u);
+        const auto copy = [&]
+        {
+            auto cb = gpuStartCommandRecording(queue);
+            gpuCopyToTexture(cb, gpuHostToDevicePointer(device, texels), texture);
+            gpuBarrier(cb, STAGE_TRANSFER, STAGE_TRANSFER);
+            gpuCopyFromTexture(cb, gpuHostToDevicePointer(device, back), texture);
+            return cb;
+        };
+        auto cb = copy();
+        faults->beginCommandBuffer = VK_ERROR_OUT_OF_HOST_MEMORY;
+        check(!submit(cb) && said({ "work not submitted", "out of memory" }), "no memory to set up a new texture");
+        faults->beginCommandBuffer = VK_SUCCESS;
+        check(submit(copy()) && back[0] == texels[0] && back[15] == texels[0] && messages.empty(), "  the next submission does");
+        gpuDestroyTexture(texture);
+        gpuFree(device, memory);
+        gpuFree(device, texels);
+        gpuFree(device, back);
+        gpuDestroySemaphore(semaphore);
+        gpuDestroyQueue(queue);
+    }
+
     // An app's frames, that go on drawing when there is no image.
     struct Frames
     {
@@ -279,6 +340,18 @@ namespace
         before = faults->presents;
         gpuPresent(frames.swapchain, frames.semaphore, frames.frame);
         check(faults->presents == before && messages.empty(), "an image is presented once");
+
+        auto cb = gpuStartCommandRecording(queue);
+        gpuBeginRenderPass(cb, { .color = { { gpuSwapchainImage(frames.swapchain) } } });
+        gpuEndRenderPass(cb);
+        gpuSubmit(queue, Span<GpuCommandBuffer>(&cb, 1), frames.semaphore, ++frames.frame);
+        before = faults->presents;
+        faults->beginCommandBuffer = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        gpuPresent(frames.swapchain, frames.semaphore, frames.frame);
+        faults->beginCommandBuffer = VK_SUCCESS;
+        check(faults->presents == before && said({ "image not presented", "out of memory" }), "no memory to present with");
+        frames.draw(5);
+        check(frames.images == 5 && messages.empty(), "  and works again after that");
 
         // It has to be rebuilt, which can't be done.
         faults->queuePresent = VK_ERROR_OUT_OF_DATE_KHR;
@@ -469,6 +542,7 @@ int main(int argc, char** argv)
         if (part == 0)
         {
             testPipelines(device);
+            testCommandBuffers(device); // first: the device has no command buffers yet
             testObjects(device);
             testSwapchain(device, window, surface);
         }
