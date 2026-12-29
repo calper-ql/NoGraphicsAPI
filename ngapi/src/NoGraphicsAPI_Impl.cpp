@@ -105,6 +105,7 @@ struct GpuTexture_T
     std::vector<TextureView> views;
 };
 struct VulkanDevice;
+struct NamedBytes;
 struct GpuDevice_T
 {
     VulkanDevice* vulkanDevice = nullptr;
@@ -129,6 +130,7 @@ struct CommandPool
     std::vector<VkQueryPool> timestamps; // gpuWriteTimestamp's, with timestampsPerPool in each
     VkEvent end = VK_NULL_HANDLE;        // set by the last command, if `setsEnd`: see takeFinished
     bool setsEnd = false;
+    std::vector<std::shared_ptr<const NamedBytes>> heaps; // the texture heaps it uses: see isHeapInUse
 };
 static constexpr uint32_t timestampsPerPool = 64;
 
@@ -1059,8 +1061,9 @@ struct VulkanDevice
     // pointer, to find the one a pointer is in.
     std::map<VkDeviceAddress, Allocation> allocationsByAddress;
     std::map<uintptr_t, Allocation> allocationsByPtr;
-    std::map<VkDeviceAddress, NamedBytes> liveDescriptors; // MEMORY_DESCRIPTOR allocations, which have no pool
-    std::deque<NamedMemory> freedDescriptors;              // the last few that were: the GPU can crash there, as it can't in a pool
+    // MEMORY_DESCRIPTOR allocations, which have no pool. Shared with the command buffers that use them.
+    std::map<VkDeviceAddress, std::shared_ptr<const NamedBytes>> liveDescriptors;
+    std::deque<NamedMemory> freedDescriptors; // the last few that were: the GPU can crash there, as it can't in a pool
     Allocation samplerDescriptors;
     // gpuMalloc's pools, by MEMORY: DEFAULT, GPU, READBACK (MEMORY_DESCRIPTOR: allocations of their own).
     MemoryPool pools[3];
@@ -1570,7 +1573,7 @@ struct VulkanDevice
             std::unique_lock lock(allocationsMutex);
             if (const auto descriptors = liveDescriptors.find(alloc.address); descriptors != liveDescriptors.end())
             {
-                freedDescriptors.push_front({ "MEMORY_DESCRIPTOR", alloc.address, 0, std::move(descriptors->second) });
+                freedDescriptors.push_front({ "MEMORY_DESCRIPTOR", alloc.address, 0, *descriptors->second });
                 freedDescriptors.resize(std::min<size_t>(freedDescriptors.size(), 16));
                 liveDescriptors.erase(descriptors);
             }
@@ -1815,7 +1818,7 @@ struct VulkanDevice
         {
             std::shared_lock lock(allocationsMutex);
             const auto found = liveDescriptors.find(alloc.address);
-            return found != liveDescriptors.end() ? found->second.name : "";
+            return found != liveDescriptors.end() ? found->second->name : "";
         }
         std::scoped_lock lock(alloc.block->pool->mutex);
         const auto& live = alloc.block->live;
@@ -1847,7 +1850,7 @@ struct VulkanDevice
         std::shared_lock lock(allocationsMutex);
         for (const auto& [address, range] : liveDescriptors)
         {
-            all.push_back({ "MEMORY_DESCRIPTOR", address, reinterpret_cast<uintptr_t>(allocationsByAddress.at(address).ptr), range });
+            all.push_back({ "MEMORY_DESCRIPTOR", address, reinterpret_cast<uintptr_t>(allocationsByAddress.at(address).ptr), *range });
         }
         return all;
     }
@@ -2610,7 +2613,7 @@ void* gpuMallocHidden(VulkanDevice* vulkanDevice, size_t bytes, size_t align, ME
             }
             {
                 std::unique_lock lock(vulkanDevice->allocationsMutex);
-                vulkanDevice->liveDescriptors[alloc.address] = { bytes, name != nullptr ? name : "" };
+                vulkanDevice->liveDescriptors[alloc.address] = std::make_shared<const NamedBytes>(NamedBytes{ bytes, name != nullptr ? name : "" });
             }
             // Vulkan doesn't clear memory, and on descriptor-patching devices
             // every entry of a bound heap is read, written by the app or not:
@@ -2679,6 +2682,8 @@ void* gpuMalloc(GpuDevice device, size_t bytes, size_t align, MEMORY memory, con
     return gpuMallocHidden(vulkanDevice, bytes, align, memory, name);
 }
 
+static bool isHeapInUse(VulkanDevice* vulkanDevice, VkDeviceAddress address);
+
 void gpuFree(GpuDevice device, void* ptr)
 {
     NGAPI_PROFILE("gpu.free");
@@ -2699,7 +2704,10 @@ void gpuFree(GpuDevice device, void* ptr)
     {
         if (host.block == nullptr)
         {
-            vulkanDevice->freeAllocation(host);
+            if (!isHeapInUse(vulkanDevice, host.address))
+            {
+                vulkanDevice->freeAllocation(host);
+            }
             return;
         }
         if (vulkanDevice->poolFree(host, static_cast<uint8_t*>(ptr) - static_cast<uint8_t*>(host.ptr)))
@@ -2712,7 +2720,10 @@ void gpuFree(GpuDevice device, void* ptr)
     {
         if (gpu.block == nullptr)
         {
-            vulkanDevice->freeAllocation(gpu);
+            if (!isHeapInUse(vulkanDevice, gpu.address))
+            {
+                vulkanDevice->freeAllocation(gpu);
+            }
             return;
         }
         if (vulkanDevice->poolFree(gpu, reinterpret_cast<VkDeviceAddress>(ptr) - gpu.address))
@@ -3960,6 +3971,7 @@ static void recycleCommandPools(VulkanDevice* vulkanDevice, DeviceQueue* queue, 
     {
         vulkanDevice->dispatchTable.resetCommandPool(pool.pool, 0);
         pool.setsEnd = false;
+        pool.heaps.clear();
     }
     std::lock_guard lock(vulkanDevice->poolFreeListMutex);
     std::move(pools.begin(), pools.end(), std::back_inserter(queue->freePools));
@@ -4081,6 +4093,7 @@ static std::vector<CommandPool> takeFinished(VulkanDevice* vulkanDevice, DeviceQ
         if (used.pool.pool != VK_NULL_HANDLE)
         {
             cutShort = cutShort || (used.pool.setsEnd && vulkanDevice->dispatchTable.getEventStatus(used.pool.end) == VK_EVENT_RESET);
+            used.pool.heaps.clear(); // already here, so that no other thread sees them in use
             pools.push_back(std::move(used.pool));
         }
         if (used.acquire != VK_NULL_HANDLE)
@@ -4097,6 +4110,40 @@ static std::vector<CommandPool> takeFinished(VulkanDevice* vulkanDevice, DeviceQ
         vulkanDevice->lost = true;
     }
     return pools;
+}
+
+// For all queues, to use it again.
+static void takeBackFinished(VulkanDevice* vulkanDevice)
+{
+    for (DeviceQueue& queue : vulkanDevice->queues)
+    {
+        std::vector<CommandPool> pools;
+        {
+            std::lock_guard lock(vulkanDevice->submitMutex);
+            pools = takeFinished(vulkanDevice, &queue);
+        }
+        recycleCommandPools(vulkanDevice, &queue, std::move(pools));
+    }
+}
+
+// Whether a command buffer uses the texture heap that the GPU isn't done with, or hasn't got yet;
+// says so if one does. Other memory stays in its pool when it is freed, but a heap is gone then and
+// the GPU crashes, which not every driver notices. A lost device does nothing any more.
+static bool isHeapInUse(VulkanDevice* vulkanDevice, VkDeviceAddress address)
+{
+    takeBackFinished(vulkanDevice);
+    std::string name;
+    {
+        std::shared_lock lock(vulkanDevice->allocationsMutex);
+        const auto heap = vulkanDevice->liveDescriptors.find(address);
+        if (vulkanDevice->lost || heap == vulkanDevice->liveDescriptors.end() || heap->second.use_count() == 1)
+        {
+            return false;
+        }
+        name = heap->second->name;
+    }
+    report("gpuFree does nothing: the GPU isn't done with a command buffer that uses the texture heap%s", name.empty() ? "" : (" \"" + name + "\"").c_str());
+    return true;
 }
 
 struct Submission
@@ -4436,16 +4483,7 @@ RESULT gpuWaitSemaphore(GpuSemaphore sema, uint64_t value, uint64_t timeout)
         return RESULT_FAILURE;
     }
 
-    // Something is done, so there may be command buffers to use again.
-    for (DeviceQueue& queue : vulkanDevice->queues)
-    {
-        std::vector<CommandPool> pools;
-        {
-            std::lock_guard lock(vulkanDevice->submitMutex);
-            pools = takeFinished(vulkanDevice, &queue);
-        }
-        recycleCommandPools(vulkanDevice, &queue, std::move(pools));
-    }
+    takeBackFinished(vulkanDevice); // as something is done
     if (vulkanDevice->lost)
     {
         reportFailure(vulkanDevice, "not waited", VK_ERROR_DEVICE_LOST); // so what it waited for isn't there
@@ -4711,6 +4749,14 @@ void gpuSetActiveTextureHeapPtr(GpuCommandBuffer cb, void* ptrGpu)
     const bool draws = cb->queue == vulkanDevice->queueOf[QUEUE_GRAPHICS];
     const VkPipelineStageFlags2 shaderStages = draws ? allShaderStages : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
     cb->usesTextureHeap = true;
+    {
+        std::shared_lock lock(vulkanDevice->allocationsMutex);
+        const auto heap = vulkanDevice->liveDescriptors.find(alloc.address);
+        if (heap != vulkanDevice->liveDescriptors.end() && std::find(cb->pool.heaps.begin(), cb->pool.heaps.end(), heap->second) == cb->pool.heaps.end())
+        {
+            cb->pool.heaps.push_back(heap->second);
+        }
+    }
 
     VkDeviceAddress address = reinterpret_cast<VkDeviceAddress>(ptrGpu);
     VkDeviceAddress rwAddress = address;

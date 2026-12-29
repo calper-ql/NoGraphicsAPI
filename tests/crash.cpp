@@ -30,7 +30,6 @@ namespace
         { "cpu-address", "reads at an address that is the CPU's", "in or near ... \"particles\" ..., but at the CPU's address" },
         { "past-end", "reads past the end of a large buffer, further and further", "about ... past the end of \"large buffer\"" },
         { "heap-index", "loads a texture at an index far outside of the heap", "about ... past the end of \"texture heap\", or of the library's copy of a texture heap" },
-        { "freed-heap", "uses a texture heap that was freed", "in or near \"old texture heap\", which was freed" },
         { "loop", "runs a shader that never ends", "the driver knows of no bad address" },
     };
 
@@ -125,7 +124,7 @@ int main(int argc, char** argv)
     Gpu gpu = { gpuCreateDevice(device) };
     const std::string name = how->name;
     const std::string shaders = NGAPI_TEST_SHADER_DIR "/tests/";
-    auto ir = loadIR(shaders + (name == "heap-index" || name == "freed-heap" ? "HeapProbe.spv" : "Crash.spv"));
+    auto ir = loadIR(shaders + (name == "heap-index" ? "HeapProbe.spv" : "Crash.spv"));
 
     auto result = static_cast<uint32_t*>(gpuMalloc(gpu.device, 16, MEMORY_DEFAULT, "result"));
     std::memset(result, 0, 16);
@@ -142,22 +141,16 @@ int main(int argc, char** argv)
 
     GpuPipeline pipeline = nullptr;
     void* memory = nullptr;
-    if (name == "heap-index" || name == "freed-heap")
+    if (name == "heap-index")
     {
-        const bool freed = name == "freed-heap";
         pipeline = gpuCreateComputePipeline(gpu.device, ir);
-        memory = gpuMalloc(gpu.device, 1024 * sizeof(GpuTextureDescriptor), MEMORY_DESCRIPTOR, freed ? "old texture heap" : "texture heap");
+        memory = gpuMalloc(gpu.device, 1024 * sizeof(GpuTextureDescriptor), MEMORY_DESCRIPTOR, "texture heap");
         auto probe = static_cast<HeapProbeData*>(gpuMalloc(gpu.device, sizeof(HeapProbeData), MEMORY_DEFAULT, "probe"));
-        *probe = { static_cast<float4*>(gpuHostToDevicePointer(gpu.device, result)), freed ? 0u : 1u << 20 };
+        *probe = { static_cast<float4*>(gpuHostToDevicePointer(gpu.device, result)), 1u << 20 };
         auto cb = gpuStartCommandRecording(gpu.queue);
         gpuSetActiveTextureHeapPtr(cb, gpuHostToDevicePointer(gpu.device, memory));
         gpuSetPipeline(cb, pipeline);
         gpuDispatch(cb, gpuHostToDevicePointer(gpu.device, probe), { 1, 1, 1 });
-        if (freed)
-        {
-            gpuFree(gpu.device, memory);
-            memory = nullptr;
-        }
         gpu.run(cb);
         gpuFree(gpu.device, probe);
     }

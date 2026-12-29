@@ -12,10 +12,12 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <iostream>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -41,6 +43,8 @@ namespace
 
     void onMessage(const char* message)
     {
+        static std::mutex mutex; // it comes on the thread that made the mistake
+        std::lock_guard lock(mutex);
         messages.push_back(message);
     }
 
@@ -781,6 +785,117 @@ namespace
         faults->faultExtension = faults->faultFeature = false;
     }
 
+    // Freeing a texture heap that is still used would crash the GPU, which not every driver notices.
+    void testHeapInUse(uint32_t deviceIndex)
+    {
+        auto device = gpuCreateDevice(deviceIndex);
+        auto queue = gpuCreateQueue(device);
+        auto computeQueue = gpuCreateQueue(device, QUEUE_COMPUTE);
+        auto semaphore = gpuCreateSemaphore(device, 0);
+        uint64_t submitted = 0;
+        constexpr size_t MEGABYTE = 1 << 20;
+        auto bytes = static_cast<char*>(gpuMalloc(device, 2 * MEGABYTE, MEMORY_GPU, "bytes"));
+        const auto newHeap = [&](const char* name)
+        { return gpuMalloc(device, 1024 * sizeof(GpuTextureDescriptor), MEMORY_DESCRIPTOR, name); };
+        const auto record = [&](GpuQueue on, std::vector<void*> heaps, int copies = 0)
+        {
+            auto cb = gpuStartCommandRecording(on);
+            for (void* heap : heaps)
+            {
+                gpuSetActiveTextureHeapPtr(cb, gpuHostToDevicePointer(device, heap));
+            }
+            for (int i = 0; i < copies; i++)
+            {
+                gpuMemCpy(cb, bytes, bytes + MEGABYTE, MEGABYTE);
+                gpuBarrier(cb, STAGE_TRANSFER, STAGE_TRANSFER);
+            }
+            return cb;
+        };
+        const auto submit = [&](GpuQueue to, GpuCommandBuffer cb)
+        { return gpuSubmit(to, Span<GpuCommandBuffer>(&cb, 1), semaphore, submitted + 1) == RESULT_SUCCESS && ++submitted != 0; };
+        const auto wait = [&]
+        { return gpuWaitSemaphore(semaphore, submitted) == RESULT_SUCCESS; };
+        const auto refuses = [&](void* heap, const std::string& name)
+        {
+            gpuFree(device, heap);
+            const bool ok = messages == std::vector<std::string>{ "gpuFree does nothing: the GPU isn't done with a command buffer that uses the texture heap" + name };
+            messages.clear();
+            return ok;
+        };
+        const auto frees = [&](void* heap)
+        {
+            gpuFree(device, heap);
+            return messages.empty();
+        };
+
+        void* heap = newHeap("old heap");
+        void* second = newHeap(nullptr);
+        void* unused = newHeap("unused heap");
+        auto cb = record(queue, { heap, second, heap });
+        check(refuses(heap, " \"old heap\"") && refuses(second, ""), "freeing a texture heap that a command buffer uses");
+        check(frees(unused), "  but not another one");
+        check(submit(queue, cb) && wait() && messages.empty(), "  the command buffer can still be submitted");
+        check(frees(heap) && frees(second), "  and the heap freed once that is done");
+
+        for (GpuQueue each : { queue, computeQueue })
+        {
+            heap = newHeap("old heap");
+            bool ok = submit(each, record(each, { heap }, 2000)) && refuses(heap, " \"old heap\"");
+            ok = wait() && frees(heap) && ok;
+            check(ok, each == queue ? "freeing one that the GPU uses" : "  on another queue");
+        }
+
+        heap = newHeap("old heap");
+        bool freed = false;
+        bool ok = submit(queue, record(queue, { heap }));
+        for (int i = 0; i < 10000 && !freed; i++) // it frees it once it says nothing
+        {
+            gpuFree(device, heap);
+            freed = messages.empty();
+            messages.clear();
+            std::this_thread::sleep_for(std::chrono::milliseconds(freed ? 0 : 1));
+        }
+        check(ok && freed, "freeing one that the GPU is done with, though nothing waited for it");
+
+        // What one thread waited for can be taken back by another, at the same time.
+        std::vector<std::thread> threads;
+        std::atomic<bool> allDone = true;
+        for (int thread = 0; thread < 4; thread++)
+        {
+            threads.emplace_back([&]
+                                 {
+                                     auto own = gpuCreateSemaphore(device, 0);
+                                     for (uint64_t i = 1; i <= 200; i++)
+                                     {
+                                         void* mine = newHeap("a thread's heap");
+                                         auto commandBuffer = record(queue, { mine });
+                                         if (gpuSubmit(queue, Span<GpuCommandBuffer>(&commandBuffer, 1), own, i) != RESULT_SUCCESS || gpuWaitSemaphore(own, i) != RESULT_SUCCESS)
+                                         {
+                                             allDone = false;
+                                         }
+                                         gpuFree(device, mine);
+                                     }
+                                     gpuDestroySemaphore(own); });
+        }
+        for (std::thread& thread : threads)
+        {
+            thread.join();
+        }
+        check(allDone && messages.empty(), "four threads that each free one after waiting");
+        messages.clear();
+
+        heap = newHeap("old heap");
+        check(!submit(queue, record(computeQueue, { heap })) && said({ "work not submitted" }) && frees(heap), "freeing one after the work that uses it was refused");
+
+        gpuFree(device, bytes);
+        gpuDestroySemaphore(semaphore);
+        gpuDestroyQueue(computeQueue);
+        gpuDestroyQueue(queue);
+        gpuDestroyDevice(device);
+        check(messages.empty(), "  all of them are gone");
+        messages.clear();
+    }
+
     // As on a GPU that crashed and was reset, which the driver doesn't tell: work that was cut short
     // counts as done.
     void testCutShort(uint32_t deviceIndex, bool driverNotices, bool noticedByWait)
@@ -792,10 +907,15 @@ namespace
         auto queue = gpuCreateQueue(device);
         auto transferQueue = gpuCreateQueue(device, QUEUE_TRANSFER);
         auto semaphore = gpuCreateSemaphore(device, 0);
+        void* heap = gpuMalloc(device, 1024 * sizeof(GpuTextureDescriptor), MEMORY_DESCRIPTOR, "heap");
         uint64_t submitted = 0;
         const auto submit = [&](GpuQueue to, size_t count = 2, VkResult setUp = VK_SUCCESS)
         {
             GpuCommandBuffer commandBuffers[] = { gpuStartCommandRecording(to), count == 2 ? gpuStartCommandRecording(to) : nullptr };
+            if (to == queue)
+            {
+                gpuSetActiveTextureHeapPtr(commandBuffers[0], gpuHostToDevicePointer(device, heap));
+            }
             faults->beginCommandBuffer = setUp;
             const RESULT result = gpuSubmit(to, Span<GpuCommandBuffer>(commandBuffers, count), semaphore, ++submitted);
             faults->beginCommandBuffer = VK_SUCCESS;
@@ -847,6 +967,7 @@ namespace
 
         gpuDestroyTexture(texture);
         gpuFree(device, memory);
+        gpuFree(device, heap);
         gpuDestroySemaphore(semaphore);
         gpuDestroyQueue(transferQueue);
         gpuDestroyQueue(queue);
@@ -916,6 +1037,7 @@ int main(int argc, char** argv)
     test::beginValidationCapture();
     testLittleMemory(args.device);
     testWhyLost(args.device);
+    testHeapInUse(args.device);
     for (int part = 0; part < 4; part++)
     {
         testCutShort(args.device, part % 2 == 0, part < 2);

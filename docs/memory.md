@@ -26,6 +26,8 @@ works for a pointer into the middle of an allocation too.
 
 - `gpuFree` takes the pointer that `gpuMalloc` returned. The GPU must be done
   with the memory: see [waiting](synchronization.md#submitting-and-waiting).
+  Only for a texture heap does the library check that: `gpuFree` says so and does
+  nothing, as the GPU would crash.
 - `gpuMalloc` returns `nullptr` when there is no memory left, or when that is
   more than the device allows at once.
 - Memory isn't cleared, except `MEMORY_DESCRIPTOR`.
