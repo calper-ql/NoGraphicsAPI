@@ -242,7 +242,7 @@ TextRenderer::TextRenderer(GpuDevice gpuDevice, GpuTextureDesc textureDesc)
         };
 
         GpuTextureSizeAlign atlasSizeAlign = gpuTextureSizeAlign(device, atlasDesc);
-        atlasPtr = gpuMalloc(device, atlasSizeAlign.size, MEMORY_GPU);
+        atlasPtr = gpuMalloc(device, atlasSizeAlign.size, atlasSizeAlign.align, MEMORY_GPU);
         atlas = gpuCreateTexture(device, atlasDesc, atlasPtr);
 
         auto semaphore = gpuCreateSemaphore(device, 0);

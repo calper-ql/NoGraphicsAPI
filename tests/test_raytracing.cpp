@@ -58,7 +58,7 @@ int main(int argc, char** argv)
     auto makeTexture = [&](GpuTextureDesc desc, void** ptrOut)
     {
         GpuTextureSizeAlign sa = gpuTextureSizeAlign(device, desc);
-        *ptrOut = gpuMalloc(device, sa.size, MEMORY_GPU);
+        *ptrOut = gpuMalloc(device, sa.size, sa.align, MEMORY_GPU);
         return gpuCreateTexture(device, desc, *ptrOut);
     };
 

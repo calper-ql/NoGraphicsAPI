@@ -56,7 +56,7 @@ int main(int argc, char** argv)
         .usage = USAGE_SAMPLED | USAGE_TRANSFER_DST
     };
     GpuTextureSizeAlign sizeAlign = gpuTextureSizeAlign(device, textureDesc);
-    void* texturePtr = gpuMalloc(device, sizeAlign.size, MEMORY_GPU);
+    void* texturePtr = gpuMalloc(device, sizeAlign.size, sizeAlign.align, MEMORY_GPU);
     auto texture = gpuCreateTexture(device, textureDesc, texturePtr);
 
     GpuTextureDesc outputDesc{
@@ -65,7 +65,7 @@ int main(int argc, char** argv)
         .format = FORMAT_RGBA8_UNORM,
         .usage = USAGE_STORAGE | USAGE_TRANSFER_SRC
     };
-    void* outputPtr = gpuMalloc(device, sizeAlign.size, MEMORY_GPU);
+    void* outputPtr = gpuMalloc(device, sizeAlign.size, sizeAlign.align, MEMORY_GPU);
     auto outputTexture = gpuCreateTexture(device, outputDesc, outputPtr);
 
     // Upload the input image once.

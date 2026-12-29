@@ -9,6 +9,7 @@
 
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <iostream>
@@ -954,6 +955,17 @@ namespace
         }
         gpuFree(context.device, textureMemory);
         check(gpuCreateTexture(context.device, { .dimensions = { 4, 4 }, .format = rgba8 }, nullptr) == nullptr, "no texture: without memory");
+
+        const GpuTextureDesc aligned = { .dimensions = { 64, 64 }, .format = rgba8 };
+        const auto [size, align] = gpuTextureSizeAlign(context.device, aligned);
+        const char* layers = std::getenv("VK_INSTANCE_LAYERS");
+        check(layers == nullptr || std::strstr(layers, "alignment_layer") == nullptr || align >= 65536, "the layer that asks for 64 KB is there, if it should be");
+        char* alignedMemory = static_cast<char*>(gpuMalloc(context.device, size + align, align, MEMORY_GPU));
+        check(gpuCreateTexture(context.device, aligned, alignedMemory + align / 2) == nullptr, "no texture: with memory that isn't at a multiple of its align");
+        GpuTexture atSecond = gpuCreateTexture(context.device, aligned, alignedMemory + align);
+        check(atSecond != nullptr, "a texture at another multiple of its align");
+        gpuDestroyTexture(atSecond);
+        gpuFree(context.device, alignedMemory);
         gpuDestroyTexture(nullptr);
 
         GpuTexture texture = context.texture({ .dimensions = { 4, 4 }, .mipCount = 2, .format = rgba8, .usage = COPIED });

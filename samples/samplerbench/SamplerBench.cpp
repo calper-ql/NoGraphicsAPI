@@ -130,7 +130,7 @@ int main()
         .usage = static_cast<USAGE_FLAGS>(USAGE_SAMPLED | USAGE_TRANSFER_DST)
     };
     GpuTextureSizeAlign sizeAlign = gpuTextureSizeAlign(device, srcDesc);
-    void* srcPtr = gpuMalloc(device, sizeAlign.size, MEMORY_GPU);
+    void* srcPtr = gpuMalloc(device, sizeAlign.size, sizeAlign.align, MEMORY_GPU);
     auto srcTexture = gpuCreateTexture(device, srcDesc, srcPtr);
 
     GpuTextureDesc dstDesc{
@@ -139,7 +139,7 @@ int main()
         .format = FORMAT_RGBA8_UNORM,
         .usage = static_cast<USAGE_FLAGS>(USAGE_STORAGE | USAGE_TRANSFER_SRC)
     };
-    void* dstPtr = gpuMalloc(device, sizeAlign.size, MEMORY_GPU);
+    void* dstPtr = gpuMalloc(device, sizeAlign.size, sizeAlign.align, MEMORY_GPU);
     auto dstTexture = gpuCreateTexture(device, dstDesc, dstPtr);
 
     textureHeap.cpu[0] = gpuTextureViewDescriptor(srcTexture, GpuViewDesc{ .format = FORMAT_RGBA8_UNORM });

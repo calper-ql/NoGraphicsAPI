@@ -2536,6 +2536,18 @@ GpuTexture gpuCreateTexture(GpuDevice device, GpuTextureDesc desc, void* ptrGpu)
 
     VkImage image = vulkanDevice->createImage(desc);
     const VkDeviceSize offset = reinterpret_cast<VkDeviceAddress>(ptrGpu) - alloc.address;
+    if (image != VK_NULL_HANDLE)
+    {
+        VkMemoryRequirements requirements = {};
+        vulkanDevice->dispatchTable.getImageMemoryRequirements(image, &requirements);
+        if (offset % requirements.alignment != 0)
+        {
+            report("can't create a texture: its memory isn't at a multiple of %llu bytes. Give gpuMalloc the align of gpuTextureSizeAlign",
+                   static_cast<unsigned long long>(requirements.alignment));
+            vulkanDevice->dispatchTable.destroyImage(image, nullptr);
+            return nullptr;
+        }
+    }
     if (image == VK_NULL_HANDLE || vulkanDevice->dispatchTable.bindImageMemory(image, alloc.memory, offset) != VK_SUCCESS)
     {
         report("can't create a texture: the driver is out of memory");

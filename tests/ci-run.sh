@@ -37,6 +37,15 @@ cmake -S "$ROOT" -B "$BUILD" -G Ninja \
 echo "==> Build"
 cmake --build "$BUILD" -j"$(nproc)"
 
+# Textures need their memory at multiples of 64 KB on some GPUs, though not on lavapipe:
+# a layer has it ask for that too (tests/alignment_layer.cpp).
+export VK_INSTANCE_LAYERS="VK_LAYER_KHRONOS_validation:VK_LAYER_NGAPI_alignment_layer"
+if [[ -n "${VK_LAYER_PATH:-}" ]]; then # the loader ignores the other one then
+    export VK_LAYER_PATH="$VK_LAYER_PATH:$BUILD/tests/layers"
+else
+    export VK_ADD_LAYER_PATH="${VK_ADD_LAYER_PATH:+$VK_ADD_LAYER_PATH:}$BUILD/tests/layers"
+fi
+
 # Run from the bin dir: failure artifacts (<name>_actual.png / <name>_diff.png)
 # are written to the working directory, and CI collects them from build-ci/bin.
 cd "$BUILD/bin"

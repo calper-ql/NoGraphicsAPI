@@ -51,7 +51,7 @@ int main()
     auto swapchainDesc = gpuSwapchainDesc(swapchain);
 
     GpuTextureSizeAlign textureSizeAlign = gpuTextureSizeAlign(device, textureDesc);
-    void* texturePtr = gpuMalloc(device, textureSizeAlign.size, MEMORY_GPU);
+    void* texturePtr = gpuMalloc(device, textureSizeAlign.size, textureSizeAlign.align, MEMORY_GPU);
     auto texture = gpuCreateTexture(device, textureDesc, texturePtr);
 
     // Depth texture
@@ -63,7 +63,7 @@ int main()
     };
 
     GpuTextureSizeAlign depthSizeAlign = gpuTextureSizeAlign(device, depthDesc);
-    void* depthPtr = gpuMalloc(device, depthSizeAlign.size, MEMORY_GPU);
+    void* depthPtr = gpuMalloc(device, depthSizeAlign.size, depthSizeAlign.align, MEMORY_GPU);
     auto depthTexture = gpuCreateTexture(device, depthDesc, depthPtr);
 
     // History texture
@@ -75,7 +75,7 @@ int main()
     };
 
     GpuTextureSizeAlign historyTextureSizeAlign = gpuTextureSizeAlign(device, historyTexture);
-    void* historyTexturePtr = gpuMalloc(device, historyTextureSizeAlign.size, MEMORY_GPU);
+    void* historyTexturePtr = gpuMalloc(device, historyTextureSizeAlign.size, historyTextureSizeAlign.align, MEMORY_GPU);
     auto historyTextureGpu = gpuCreateTexture(device, historyTexture, historyTexturePtr);
 
     // Raster output texture (separate from swapchain to avoid feedback loop in TAA)
@@ -87,7 +87,7 @@ int main()
     };
 
     GpuTextureSizeAlign rasterOutputSizeAlign = gpuTextureSizeAlign(device, rasterOutputDesc);
-    void* rasterOutputPtr = gpuMalloc(device, rasterOutputSizeAlign.size, MEMORY_GPU);
+    void* rasterOutputPtr = gpuMalloc(device, rasterOutputSizeAlign.size, rasterOutputSizeAlign.align, MEMORY_GPU);
     auto rasterOutputGpu = gpuCreateTexture(device, rasterOutputDesc, rasterOutputPtr);
 
     // TAA output texture
@@ -99,7 +99,7 @@ int main()
     };
 
     GpuTextureSizeAlign taaOutputSizeAlign = gpuTextureSizeAlign(device, taaOutput);
-    void* taaOutputPtr = gpuMalloc(device, taaOutputSizeAlign.size, MEMORY_GPU);
+    void* taaOutputPtr = gpuMalloc(device, taaOutputSizeAlign.size, taaOutputSizeAlign.align, MEMORY_GPU);
     auto taaOutputGpu = gpuCreateTexture(device, taaOutput, taaOutputPtr);
 
     // Motion vectors
@@ -111,7 +111,7 @@ int main()
     };
 
     GpuTextureSizeAlign motionVectorsTextureSizeAlign = gpuTextureSizeAlign(device, motionVectorsTexture);
-    void* motionVectorsTexturePtr = gpuMalloc(device, motionVectorsTextureSizeAlign.size, MEMORY_GPU);
+    void* motionVectorsTexturePtr = gpuMalloc(device, motionVectorsTextureSizeAlign.size, motionVectorsTextureSizeAlign.align, MEMORY_GPU);
     auto motionVectorsTextureGpu = gpuCreateTexture(device, motionVectorsTexture, motionVectorsTexturePtr);
 
     enum HeapIndices

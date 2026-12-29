@@ -69,7 +69,7 @@ int main()
     };
 
     GpuTextureSizeAlign textureSizeAlign = gpuTextureSizeAlign(device, textureDesc);
-    void* texturePtr = gpuMalloc(device, textureSizeAlign.size, MEMORY_GPU);
+    void* texturePtr = gpuMalloc(device, textureSizeAlign.size, textureSizeAlign.align, MEMORY_GPU);
     auto texture = gpuCreateTexture(device, textureDesc, texturePtr);
 
     // output texture
@@ -81,7 +81,7 @@ int main()
     };
 
     GpuTextureSizeAlign outputTextureSizeAlign = gpuTextureSizeAlign(device, outputTextureDesc);
-    void* outputTexturePtr = gpuMalloc(device, outputTextureSizeAlign.size, MEMORY_GPU);
+    void* outputTexturePtr = gpuMalloc(device, outputTextureSizeAlign.size, outputTextureSizeAlign.align, MEMORY_GPU);
     auto outputTexture = gpuCreateTexture(device, outputTextureDesc, outputTexturePtr);
 
     // albedo texture
@@ -93,7 +93,7 @@ int main()
     };
 
     GpuTextureSizeAlign albedoTextureSizeAlign = gpuTextureSizeAlign(device, albedoTextureDesc);
-    void* albedoTexturePtr = gpuMalloc(device, albedoTextureSizeAlign.size, MEMORY_GPU);
+    void* albedoTexturePtr = gpuMalloc(device, albedoTextureSizeAlign.size, albedoTextureSizeAlign.align, MEMORY_GPU);
     auto albedoTexture = gpuCreateTexture(device, albedoTextureDesc, albedoTexturePtr);
 
     // normals
@@ -105,7 +105,7 @@ int main()
     };
 
     GpuTextureSizeAlign normalsTextureSizeAlign = gpuTextureSizeAlign(device, normalsTextureDesc);
-    void* normalsTexturePtr = gpuMalloc(device, normalsTextureSizeAlign.size, MEMORY_GPU);
+    void* normalsTexturePtr = gpuMalloc(device, normalsTextureSizeAlign.size, normalsTextureSizeAlign.align, MEMORY_GPU);
     auto normalsTexture = gpuCreateTexture(device, normalsTextureDesc, normalsTexturePtr);
 
     // motion vectors
@@ -117,7 +117,7 @@ int main()
     };
 
     GpuTextureSizeAlign motionVectorsTextureSizeAlign = gpuTextureSizeAlign(device, motionVectorsTextureDesc);
-    void* motionVectorsTexturePtr = gpuMalloc(device, motionVectorsTextureSizeAlign.size, MEMORY_GPU);
+    void* motionVectorsTexturePtr = gpuMalloc(device, motionVectorsTextureSizeAlign.size, motionVectorsTextureSizeAlign.align, MEMORY_GPU);
     auto motionVectorsTexture = gpuCreateTexture(device, motionVectorsTextureDesc, motionVectorsTexturePtr);
 
     // TAA history texture
@@ -129,7 +129,7 @@ int main()
     };
 
     GpuTextureSizeAlign historyTextureSizeAlign = gpuTextureSizeAlign(device, historyTextureDesc);
-    void* historyTexturePtr = gpuMalloc(device, historyTextureSizeAlign.size, MEMORY_GPU);
+    void* historyTexturePtr = gpuMalloc(device, historyTextureSizeAlign.size, historyTextureSizeAlign.align, MEMORY_GPU);
     auto historyTexture = gpuCreateTexture(device, historyTextureDesc, historyTexturePtr);
 
     // TAA output texture
@@ -141,7 +141,7 @@ int main()
     };
 
     GpuTextureSizeAlign taaOutputTextureSizeAlign = gpuTextureSizeAlign(device, taaOutputTextureDesc);
-    void* taaOutputTexturePtr = gpuMalloc(device, taaOutputTextureSizeAlign.size, MEMORY_GPU);
+    void* taaOutputTexturePtr = gpuMalloc(device, taaOutputTextureSizeAlign.size, taaOutputTextureSizeAlign.align, MEMORY_GPU);
     auto taaOutputTexture = gpuCreateTexture(device, taaOutputTextureDesc, taaOutputTexturePtr);
 
     enum HeapIndices

@@ -83,7 +83,7 @@ int main(int argc, char** argv)
         .usage = static_cast<USAGE_FLAGS>(USAGE_SAMPLED | USAGE_TRANSFER_DST)
     };
     GpuTextureSizeAlign sizeAlign = gpuTextureSizeAlign(device, whiteDesc);
-    void* whitePtr = gpuMalloc(device, sizeAlign.size, MEMORY_GPU);
+    void* whitePtr = gpuMalloc(device, sizeAlign.size, sizeAlign.align, MEMORY_GPU);
     auto whiteTexture = gpuCreateTexture(device, whiteDesc, whitePtr);
 
     auto upload = mainAllocator.allocate<uint32_t>(1);

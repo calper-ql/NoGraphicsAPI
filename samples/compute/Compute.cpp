@@ -55,7 +55,7 @@ int main()
     };
 
     GpuTextureSizeAlign textureSizeAlign = gpuTextureSizeAlign(device, textureDesc);
-    void* texturePtr = gpuMalloc(device, textureSizeAlign.size, MEMORY_GPU);
+    void* texturePtr = gpuMalloc(device, textureSizeAlign.size, textureSizeAlign.align, MEMORY_GPU);
     auto texture = gpuCreateTexture(device, textureDesc, texturePtr);
 
     GpuTextureDesc outputTextureDes{
@@ -65,7 +65,7 @@ int main()
         .usage = USAGE_STORAGE | USAGE_TRANSFER_SRC
     };
 
-    void* outputPtr = gpuMalloc(device, textureSizeAlign.size, MEMORY_GPU);
+    void* outputPtr = gpuMalloc(device, textureSizeAlign.size, textureSizeAlign.align, MEMORY_GPU);
     auto outputTexture = gpuCreateTexture(device, outputTextureDes, outputPtr);
 
     auto commandBuffer = gpuStartCommandRecording(queue);

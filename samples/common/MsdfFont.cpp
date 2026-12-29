@@ -468,7 +468,7 @@ MsdfFont::MsdfFont(GpuDevice gpuDevice, const std::string& jsonPath, const std::
         .usage = static_cast<USAGE_FLAGS>(USAGE_SAMPLED | USAGE_TRANSFER_DST)
     };
     GpuTextureSizeAlign sizeAlign = gpuTextureSizeAlign(device, atlasDesc);
-    atlasPtr = gpuMalloc(device, sizeAlign.size, MEMORY_GPU);
+    atlasPtr = gpuMalloc(device, sizeAlign.size, sizeAlign.align, MEMORY_GPU);
     atlas = gpuCreateTexture(device, atlasDesc, atlasPtr);
 
     GpuQueue queue = gpuCreateQueue(device);

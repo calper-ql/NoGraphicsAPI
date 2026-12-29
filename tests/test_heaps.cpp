@@ -5,7 +5,7 @@
 // must pass trivially.
 #include "test_common.h"
 
-#include "Utilities.h"          // LinearAllocator, loadIR
+#include "Utilities.h"         // LinearAllocator, loadIR
 #include "shaders/HeapProbe.h" // HeapProbeData
 
 #include <cmath>
@@ -47,7 +47,8 @@ namespace
             .usage = static_cast<USAGE_FLAGS>(USAGE_SAMPLED | USAGE_TRANSFER_DST)
         };
         Texture t;
-        t.memory = gpuMalloc(device, gpuTextureSizeAlign(device, desc).size, MEMORY_GPU);
+        const auto size = gpuTextureSizeAlign(device, desc);
+        t.memory = gpuMalloc(device, size.size, size.align, MEMORY_GPU);
         t.texture = gpuCreateTexture(device, desc, t.memory);
         return t;
     }

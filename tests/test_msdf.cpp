@@ -37,7 +37,7 @@ int main(int argc, char** argv)
         .usage = static_cast<USAGE_FLAGS>(USAGE_COLOR_ATTACHMENT | USAGE_TRANSFER_SRC | USAGE_TRANSFER_DST | USAGE_SAMPLED)
     };
     GpuTextureSizeAlign captureSizeAlign = gpuTextureSizeAlign(device, captureDesc);
-    void* capturePtr = gpuMalloc(device, captureSizeAlign.size, MEMORY_GPU);
+    void* capturePtr = gpuMalloc(device, captureSizeAlign.size, captureSizeAlign.align, MEMORY_GPU);
     auto capture = gpuCreateTexture(device, captureDesc, capturePtr);
 
     auto queue = gpuCreateQueue(device);

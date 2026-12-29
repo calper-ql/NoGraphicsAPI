@@ -70,6 +70,9 @@ if(UNIX AND NOT APPLE)
     target_compile_definitions(test_queues PRIVATE
         NGAPI_TEST_QUEUES_LAYER="$<TARGET_FILE:queues_layer>"
         NGAPI_TEST_LAYER_DIR="${TEST_LAYER_DIR}")
+
+    # For every test and sample that ci-run.sh runs.
+    add_test_layer(alignment_layer "Textures that need memory at multiples of 64 KB")
 endif()
 
 # gpuMalloc's pools. RangeAllocator is internal to the library.
