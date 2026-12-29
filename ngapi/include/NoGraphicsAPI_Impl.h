@@ -622,12 +622,10 @@ void* gpuMalloc(GpuDevice device, size_t bytes, size_t align, MEMORY memory = ME
 void gpuFree(GpuDevice device, void* ptr);
 void* gpuHostToDevicePointer(GpuDevice device, void* ptr);
 
-// Vega: gpuMalloc's pools (docs/profiling.md, "GPU memory"). MEMORY_DEFAULT, MEMORY_GPU and
-// MEMORY_READBACK each come from a few large blocks, an allocation a range of one (at 256 bytes'
-// alignment at least); a pool runs out only when every block is full, and then makes another (a
-// driver allocation, `grown`). gpuReserveMemory makes a pool's blocks up front, to `bytes` in all.
-// MEMORY_DESCRIPTOR allocations are their own. Freed memory isn't cleared: a range handed out again
-// holds what was in it.
+// MEMORY_DEFAULT, MEMORY_GPU and MEMORY_READBACK each have a pool of a few large blocks. An allocation
+// is a range of one, at a multiple of 256 bytes or more. A pool with no room makes another block, which
+// takes the driver some time: gpuReserveMemory makes them up front, `bytes` in all. MEMORY_DESCRIPTOR
+// has no pool. Freed memory isn't cleared, and is handed out again with what was in it.
 struct GpuMemoryStats
 {
     uint64_t reserved = 0;    // bytes in the pool's blocks
@@ -703,12 +701,13 @@ RESULT gpuWaitSemaphore(GpuSemaphore sema, uint64_t value, uint64_t timeout = UI
 // and sees everything written until then. RESULT_FAILURE if nothing submitted so far gets it there.
 RESULT gpuWaitSemaphore(GpuQueue queue, GpuSemaphore sema, uint64_t value);
 
-// Profiling (Vega: the app's frame profiler, docs/profiling.md): `begin` and `end` are called round
-// the calls that can take a while -- memory, textures, pipelines, acceleration structures, submits,
-// waits, the swapchain -- with a name that lives as long as the program. Null: nothing.
+void gpuDestroySemaphore(GpuSemaphore sema);
+
+// For a CPU profiler: `begin` and `end` are called around what can take a while (memory, textures,
+// pipelines, acceleration structures, submitting, waiting and the swapchain), with a name that lives
+// as long as the program. Null: nothing is called.
 typedef void (*GpuProfileHook)(const char* name);
 void gpuSetProfileHooks(GpuProfileHook begin, GpuProfileHook end);
-void gpuDestroySemaphore(GpuSemaphore sema);
 
 // Commands
 void gpuMemCpy(GpuCommandBuffer cb, void* destGpu, void* srcGpu, uint64_t size);

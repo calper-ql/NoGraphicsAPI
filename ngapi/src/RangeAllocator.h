@@ -1,9 +1,8 @@
 #pragma once
 
-// Vega: the ranges of one memory block (gpuMalloc's pools, docs/profiling.md "GPU memory"): which
-// bytes are free, the smallest free range that takes a request at its alignment handed out, a freed
-// range joined to the free ones beside it. Each operation O(log n) in the free ranges. Plain C++: no
-// Vulkan, tested on its own (vega_profiler_tests, "[gpu_pool]").
+// Which bytes of a memory block are free (gpuMalloc's pools). Hands out the smallest free range that
+// a request fits in at its alignment, and joins a freed range to the free ones beside it. Each
+// operation is O(log n) in the free ranges. No Vulkan: tests/test_memory.cpp tests it by itself.
 
 #include <cstdint>
 #include <iterator>

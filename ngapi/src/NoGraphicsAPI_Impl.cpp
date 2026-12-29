@@ -748,12 +748,10 @@ struct Allocation
     MemoryBlock* block = nullptr; // a pool's block: what's in it handed out by range
 };
 
-// Vega: gpuMalloc's pools (docs/profiling.md, "GPU memory"). Each allocation was its own buffer and
-// its own vkAllocateMemory, mapped, 50 to 100 us each, and found again from a pointer by looking
-// through all of them: the scope's first frame made 3,685 of them. Now each kind of memory is a few
-// large blocks, made up front (gpuReserveMemory) or when the pool runs out, and an allocation is a
-// range of one: its pointer the block's plus its offset, found from any pointer into it by the
-// block's start (a map). A block stays till the device goes, its ranges handed out again.
+// gpuMalloc's pools. A buffer with memory of its own takes the driver 50 to 100 us, so each kind of
+// memory is a few large blocks, made up front (gpuReserveMemory) or when the pool runs out. An
+// allocation is a range of one. Its pointer is the block's plus an offset, and any pointer into it
+// leads back to the block by the block's start. Blocks stay until the device is destroyed.
 struct MemoryPool;
 struct MemoryBlock
 {
@@ -1665,7 +1663,7 @@ struct VulkanDevice
     }
 
     // A range of `bytes` at `align` from a pool: a block's buffer and the range's offset in it. A
-    // new block when none has room (`grown`, a driver allocation in the middle of play), as large
+    // new block when none has room (`grown`), as large
     // as the request if it's larger than the pool's blocks.
     bool poolAllocate(MemoryPool& pool, VkDeviceSize bytes, VkDeviceSize align, Allocation* out, VkDeviceSize* offset)
     {
@@ -5411,7 +5409,7 @@ static VkResult buildSwapchainResources(GpuSwapchain swapchain)
         .set_old_swapchain(swapchain->swapchain);
     // A UNORM swapchain: the app renders display-ready (sRGB-encoded) values and blits them in.
     // vk-bootstrap's default prefers *_SRGB, where the blit encodes them a second time and every
-    // dark colour comes out lifted (a #0c box showed as #3d on a real GPU; Xvfb only offers UNORM,
+    // dark colour comes out lifted (#0c showed as #3d on a real GPU; Xvfb only offers UNORM,
     // so the two looked different).
     builder.set_desired_format({ VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR })
         .add_fallback_format({ VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR });
