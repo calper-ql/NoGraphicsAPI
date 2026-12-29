@@ -36,6 +36,12 @@ namespace
         return result == VK_SUCCESS ? realQueueSubmit2(queue, count, submits, fence) : result;
     }
 
+    // The driver can't be asked why it lost a device that it didn't lose.
+    VKAPI_ATTR VkResult VKAPI_CALL getDeviceFaultInfo(VkDevice, VkDeviceFaultCountsEXT*, VkDeviceFaultInfoEXT*)
+    {
+        return VK_ERROR_UNKNOWN;
+    }
+
     VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL getDeviceProcAddr(VkDevice device, const char* name)
     {
         PFN_vkVoidFunction function = realGetDeviceProcAddr(device, name);
@@ -43,6 +49,10 @@ namespace
         {
             realQueueSubmit2 = reinterpret_cast<PFN_vkQueueSubmit2>(function);
             return reinterpret_cast<PFN_vkVoidFunction>(&queueSubmit2);
+        }
+        if (function != nullptr && std::strcmp(name, "vkGetDeviceFaultInfoEXT") == 0)
+        {
+            return reinterpret_cast<PFN_vkVoidFunction>(&getDeviceFaultInfo);
         }
         return function;
     }
