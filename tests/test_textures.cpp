@@ -534,7 +534,8 @@ namespace
             }
         }
 
-        // The same view is the same descriptor, from any thread.
+        // The same view is the same descriptor, from any thread. Views of other mips and layers
+        // have others; one layer as TEXTURE_2D and as TEXTURE_2D_ARRAY may be the same to a GPU.
         const auto same = [](const GpuTextureDescriptor& a, const GpuTextureDescriptor& b)
         {
             return memcmp(&a, &b, sizeof(a)) == 0;
@@ -563,10 +564,11 @@ namespace
             }
             for (uint32_t j = 0; j < i; j++)
             {
-                distinct = distinct && !same(found[0][i], found[0][j]);
+                const bool sameTexels = i / 24 == j / 24 && i % 12 == j % 12;
+                distinct = distinct && (sameTexels || !same(found[0][i], found[0][j]));
             }
         }
-        check(shared && distinct, "eight threads asking for 60 views each get the same 60, all different");
+        check(shared && distinct, "eight threads asking for 60 views each get the same 60, and other mips and layers are other views");
     }
 
     // Each format: that copies keep its bytes, and that a shader reads a known
