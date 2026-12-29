@@ -4130,7 +4130,21 @@ void gpuCopyFromTexture(GpuCommandBuffer cb, void* destGpu, GpuTexture texture, 
     if (textureCopy(texture, region, layout, reinterpret_cast<VkDeviceAddress>(destGpu) - dst.address, &copy) && copiesOn(cb, texture, destGpu))
     {
         useTexture(cb, texture);
-        vulkanDevice->dispatchTable.cmdCopyImageToBuffer(cb->commandBuffer, texture->image, VK_IMAGE_LAYOUT_GENERAL, dst.buffer, 1, &copy);
+        std::vector<VkBufferImageCopy> copies(1, copy);
+        if (texture->desc.type == TEXTURE_1D_ARRAY && copy.bufferImageHeight > 1)
+        {
+            // Layer by layer: RADV (Mesa 26.2) leaves out the padding between them.
+            const FormatInfo& format = formatInfo(texture->desc.format);
+            const VkDeviceSize slicePitch = VkDeviceSize(copy.bufferRowLength / format.blockSize) * (copy.bufferImageHeight / format.blockSize) * format.blockBytes;
+            copies.assign(copy.imageSubresource.layerCount, copy);
+            for (uint32_t layer = 0; layer < copies.size(); layer++)
+            {
+                copies[layer].bufferOffset += layer * slicePitch;
+                copies[layer].imageSubresource.baseArrayLayer += layer;
+                copies[layer].imageSubresource.layerCount = 1;
+            }
+        }
+        vulkanDevice->dispatchTable.cmdCopyImageToBuffer(cb->commandBuffer, texture->image, VK_IMAGE_LAYOUT_GENERAL, dst.buffer, static_cast<uint32_t>(copies.size()), copies.data());
     }
 }
 
