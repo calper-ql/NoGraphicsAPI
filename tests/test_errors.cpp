@@ -1096,9 +1096,9 @@ namespace
             GpuSemaphore semaphore;
             uint64_t submitted = 0;
 
-            bool submit(GpuCommandBuffer cb, GpuQueue to = nullptr)
+            bool submit(GpuCommandBuffer cb)
             {
-                return gpuSubmit(to != nullptr ? to : queue, Span<GpuCommandBuffer>(&cb, 1), semaphore, ++submitted) == RESULT_SUCCESS;
+                return gpuSubmit(queue, Span<GpuCommandBuffer>(&cb, 1), semaphore, ++submitted) == RESULT_SUCCESS;
             }
 
             // Work that the GPU got to `starts` parts of, and to the end of `ends`, when it crashed.
@@ -1159,25 +1159,29 @@ namespace
             faults->bufferMarkers = true;
             expect("work on several queues", several + "\"particles\" or \"upload\"" + hint, [&](Frame& frame)
                    {
-                       auto compute = gpuCreateQueue(frame.device, QUEUE_COMPUTE);
-                       auto transfer = gpuCreateQueue(frame.device, QUEUE_TRANSFER);
+                       // A semaphore each: nothing puts them in order.
+                       Frame compute = { frame.device, gpuCreateQueue(frame.device, QUEUE_COMPUTE), gpuCreateSemaphore(frame.device, 0) };
+                       Frame transfer = { frame.device, gpuCreateQueue(frame.device, QUEUE_TRANSFER), gpuCreateSemaphore(frame.device, 0) };
                        auto done = gpuStartCommandRecording(frame.queue);
                        parts(done, { "shadows" });
                        frame.submit(done);
                        faults->endsLeft = 0;
                        faults->nothingDone = true;
-                       auto particles = gpuStartCommandRecording(compute);
+                       auto particles = gpuStartCommandRecording(compute.queue);
                        parts(particles, { "particles" });
-                       frame.submit(particles, compute);
-                       auto upload = gpuStartCommandRecording(transfer);
+                       compute.submit(particles);
+                       auto upload = gpuStartCommandRecording(transfer.queue);
                        parts(upload, { "upload" });
-                       frame.submit(upload, transfer);
+                       transfer.submit(upload);
                        auto never = gpuStartCommandRecording(frame.queue);
                        parts(never, { "never started" });
                        frame.crash(never, 0, 0);
                        faults->nothingDone = false;
-                       gpuDestroyQueue(transfer);
-                       gpuDestroyQueue(compute); });
+                       for (const Frame& other : { transfer, compute })
+                       {
+                           gpuDestroySemaphore(other.semaphore);
+                           gpuDestroyQueue(other.queue);
+                       } });
             faults->bufferMarkers = false;
             return;
         }

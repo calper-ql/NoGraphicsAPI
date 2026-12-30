@@ -186,9 +186,12 @@ namespace
         next(device, nullptr, &total, nullptr);
         std::vector<VkExtensionProperties> all(total);
         next(device, nullptr, &total, all.data());
+        // Without the driver's own of those that this layer has.
         std::erase_if(all, [](const VkExtensionProperties& extension)
-                      { return (faults.missingExtension != nullptr && std::strcmp(extension.extensionName, faults.missingExtension) == 0) ||
-                               std::strcmp(extension.extensionName, VK_AMD_BUFFER_MARKER_EXTENSION_NAME) == 0; }); // the driver's
+                      {
+                          const auto is = [&](const char* name)
+                          { return name != nullptr && std::strcmp(extension.extensionName, name) == 0; };
+                          return is(faults.missingExtension) || is(VK_EXT_DEVICE_FAULT_EXTENSION_NAME) || is(VK_AMD_BUFFER_MARKER_EXTENSION_NAME); });
         if (faults.faultExtension)
         {
             all.push_back({ VK_EXT_DEVICE_FAULT_EXTENSION_NAME, VK_EXT_DEVICE_FAULT_SPEC_VERSION });
