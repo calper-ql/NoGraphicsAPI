@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <ranges>
@@ -2044,20 +2045,26 @@ struct VulkanDevice
         };
         const std::string in = first == last ? "in " : "in or near ";
 
-        // All there is, as the driver may only know the page.
+        // All there is, as the driver may only know the page. What has the most of it first, as that is
+        // the likeliest one.
         const auto list = [&](auto startOf)
         {
-            std::string found;
-            size_t count = 0;
+            std::vector<std::pair<uint64_t, const NamedMemory*>> there;
             for (const NamedMemory& memory : all)
             {
                 const uint64_t start = startOf(memory);
-                if (start != 0 && overlaps(start, memory.range.bytes) && ++count <= 3)
+                if (start != 0 && overlaps(start, memory.range.bytes))
                 {
-                    found += (count == 1 ? in : ", ") + called(memory);
+                    there.emplace_back(std::min(last, start + memory.range.bytes - 1) - std::max(first, start), &memory);
                 }
             }
-            return found + (count > 3 ? " or " + std::to_string(count - 3) + " more" : "");
+            std::ranges::stable_sort(there, std::greater(), &std::pair<uint64_t, const NamedMemory*>::first);
+            std::string found;
+            for (size_t i = 0; i < std::min<size_t>(there.size(), 3); i++)
+            {
+                found += (i == 0 ? in : ", ") + called(*there[i].second);
+            }
+            return found + (there.size() > 3 ? " or " + std::to_string(there.size() - 3) + " more" : "");
         };
 
         if (const std::string found = list([](const NamedMemory& memory)

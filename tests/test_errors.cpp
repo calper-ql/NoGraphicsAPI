@@ -796,6 +796,15 @@ namespace
                        crash.allocate(256, MEMORY_GPU, "small");
                    }
                    crash.at(first + 4096, 4096); });
+        expect("  what has the most of the page first", "\n  it read @: in or near \"particles\" (65536 bytes of MEMORY_GPU), \"large\" (1024 bytes of MEMORY_GPU), \"before\" (4352 bytes of MEMORY_GPU) or 2 more", [](Crash& crash)
+               {
+                   // A page with the end of one, two small ones, a larger one, and the start of the one that it was.
+                   void* before = crash.memory.emplace_back(gpuMalloc(crash.device, 4096 + 256, 4096, MEMORY_GPU, "before"));
+                   crash.allocate(256, MEMORY_GPU, "small");
+                   crash.allocate(256, MEMORY_GPU, "small");
+                   crash.allocate(1024, MEMORY_GPU, "large");
+                   crash.allocate(65536, MEMORY_GPU, "particles");
+                   crash.at(static_cast<char*>(before) + 4096, 4096); });
         expect("freed memory", "\n  it read @: in \"old heap\" (32768 bytes of MEMORY_DESCRIPTOR), which was freed", [](Crash& crash)
                {
                    void* heap = gpuMalloc(crash.device, 32768, MEMORY_DESCRIPTOR, "old heap");
