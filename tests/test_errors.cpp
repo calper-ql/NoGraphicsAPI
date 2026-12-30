@@ -1116,7 +1116,11 @@ namespace
         faults->cutShort = false;
         faults->queueSubmit = VK_SUCCESS;
 
+        const uint32_t semaphoreCalls = faults->semaphoreCalls;
         gpuDestroyTexture(texture);
+        check(faults->semaphoreCalls == semaphoreCalls, "  destroying a texture doesn't wait for the GPU");
+        gpuDestroyTexture(gpuCreateTexture(device, desc, memory)); // which is never set up
+        check(!submit(queue) && messages.empty(), "  a new one can be destroyed too, and then nothing uses it");
         gpuFree(device, memory);
         gpuFree(device, heap);
         gpuDestroySemaphore(semaphore);

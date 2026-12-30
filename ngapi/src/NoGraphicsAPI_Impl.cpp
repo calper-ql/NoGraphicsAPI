@@ -3299,6 +3299,11 @@ static void waitForSetUp(VulkanDevice* vulkanDevice, GpuTexture texture)
         setUpAt = texture->setUpAt.load(std::memory_order_acquire);
     }
 
+    if (vulkanDevice->lost)
+    {
+        return; // nothing runs any more
+    }
+
     uint64_t done = 0;
     if (vulkanDevice->dispatchTable.getSemaphoreCounterValue(texture->setUpOn->progress, &done) != VK_SUCCESS || done < setUpAt)
     {

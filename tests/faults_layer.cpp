@@ -508,11 +508,13 @@ namespace
 
     VKAPI_ATTR VkResult VKAPI_CALL waitSemaphores(VkDevice device, const VkSemaphoreWaitInfo* info, uint64_t timeout)
     {
+        faults.semaphoreCalls++;
         return faults.waitSemaphores != VK_SUCCESS ? faults.waitSemaphores : nextDevice<PFN_vkWaitSemaphores>("vkWaitSemaphores")(device, info, timeout);
     }
 
     VKAPI_ATTR VkResult VKAPI_CALL semaphoreValue(VkDevice device, VkSemaphore semaphore, uint64_t* value)
     {
+        faults.semaphoreCalls++;
         const VkResult result = nextDevice<PFN_vkGetSemaphoreCounterValue>("vkGetSemaphoreCounterValue")(device, semaphore, value);
         *value = faults.nothingDone ? 0 : *value;
         return result;

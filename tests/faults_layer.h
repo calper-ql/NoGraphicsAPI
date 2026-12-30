@@ -59,6 +59,7 @@ struct Faults
     uint32_t swapchainsCreated = 0;
     uint32_t presents = 0;
     uint32_t idleWaits = 0;
+    std::atomic<uint32_t> semaphoreCalls = 0;    // that wait for one, or ask how far it is
     char objectName[64] = {};                    // the last one given
     std::atomic<VkDeviceAddress> lastBuffer = 0; // the address of the last one that was asked for
 };
