@@ -76,7 +76,8 @@ where the GPU went wrong, if the driver can tell (`VK_EXT_device_fault`):
 ```
 NoGraphicsAPI: the device is lost: the GPU crashed or hung, and does no more work
   it read 0x0 to 0xfff: a null pointer, or close to one
-  it was in "frame > lighting"
+  it was in "frame > lighting", or in a later part that didn't wait for it
+  with NGAPI_FULL_BARRIERS=1 all parts wait, to know which one
 ```
 
 Drivers may only know roughly where the address is, on AMD's to 4 KB, so there can
@@ -99,7 +100,7 @@ be two: the first and the last it can be. After them comes
   index that is only a bit too large seldom crashes the GPU: it reads the next
   allocation, as they come from large blocks.
 
-The last line has the part of the frame that the GPU was in, if parts have names:
+The last lines say how far the GPU got in the frame, if its parts have names:
 
 ```cpp
 gpuBeginMarker(commandBuffer, "lighting");
@@ -108,11 +109,15 @@ gpuDispatch(commandBuffer, dataGpu, { 64, 64, 1 });
 gpuEndMarker(commandBuffer);
 ```
 
+- It is the first part that isn't done, on each queue that was at work. A GPU works on
+  several parts at the same time, so it can also have been one after it that has no
+  barrier to wait for it.
+- With the environment variable `NGAPI_FULL_BARRIERS=1` every part waits for the one
+  before, and the message has the one that it was. Only draws in the same render pass
+  still run at the same time.
 - Parts can have others inside, and end with their command buffer at the latest.
-- A GPU works on several parts at the same time. Then the message lists all that it
-  had begun and not finished. With the environment variable `NGAPI_FULL_BARRIERS=1`
-  fewer run at once, so it may say which one it was.
-- This needs `VK_AMD_buffer_marker`, which AMD's GPUs have. Without it, the line is
+- Give all work a name, or the message can only say that it was in work without one.
+- This needs `VK_AMD_buffer_marker`, which AMD's GPUs have. Without it, these lines are
   left out.
 
 Nothing runs on the GPU any more by then, also on other queues. To go on, destroy

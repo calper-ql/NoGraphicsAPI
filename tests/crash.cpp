@@ -125,10 +125,19 @@ int main(int argc, char** argv)
     {
         return usage();
     }
-    std::printf("crash: %s %s\ncrash: the message should have: %s\ncrash: and where it has VK_AMD_buffer_marker: %s\n", gpuDeviceDesc(device).name, how->what, how->message,
-                overlap  ? "it was in one of these, which ran at the same time: ... \"frame > the bad one\" ..."
-                : inPass ? "it was in ... \"frame > pass > the bad one\" ..., or one of these with that"
-                         : "it was in \"frame > the bad one\"");
+    const char* const full = std::getenv("NGAPI_FULL_BARRIERS");
+    const bool waits = full != nullptr && std::strcmp(full, "1") == 0;
+    std::printf("crash: %s %s\ncrash: the message should have: %s\ncrash: and where it has VK_AMD_buffer_marker: it was in \"frame > %s\"%s\n", gpuDeviceDesc(device).name, how->what, how->message,
+                inPass              ? "pass > the bad one"
+                : overlap && !waits ? "before"
+                                    : "the bad one",
+                inPass && waits ? ", or in a later part of the render pass"
+                : waits         ? ""
+                                : ", or in a later part that didn't wait for it");
+    if (inPass || (overlap && !waits))
+    {
+        std::printf("crash: or an earlier or later part than that: they run at the same time\n");
+    }
     std::fflush(stdout);
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     gpuSetMessageHook(onMessage);

@@ -1085,7 +1085,7 @@ namespace
         faults->faultExtension = faults->faultFeature = false;
     }
 
-    // Which parts of a frame, named with gpuBeginMarker, the message says the GPU was in.
+    // Which part of a frame, named with gpuBeginMarker, the message says the GPU was in.
     // `severalQueues`: only of work on those, in an instance that has them.
     void testParts(uint32_t deviceIndex, bool severalQueues)
     {
@@ -1094,38 +1094,58 @@ namespace
             GpuDevice device;
             GpuQueue queue;
             GpuSemaphore semaphore;
+            uint8_t* memory; // the GPU's
             uint64_t submitted = 0;
+            uint32_t copies = 0;
+
+            Frame(GpuDevice device, QUEUE kind = QUEUE_GRAPHICS)
+                : device(device), queue(gpuCreateQueue(device, kind)), semaphore(gpuCreateSemaphore(device, 0)),
+                  memory(static_cast<uint8_t*>(gpuMalloc(device, 1 << 20, MEMORY_GPU)))
+            {
+            }
+
+            void destroy()
+            {
+                gpuFree(device, memory);
+                gpuDestroySemaphore(semaphore);
+                gpuDestroyQueue(queue);
+            }
+
+            void work(GpuCommandBuffer cb)
+            {
+                gpuMemCpy(cb, memory + 16 * ++copies, memory, 16); // each to its own place, so that none has to wait
+            }
+
+            void parts(GpuCommandBuffer cb, const std::vector<std::string>& names)
+            {
+                for (std::string name : names) // copies, which don't live as long as the frame
+                {
+                    gpuBeginMarker(cb, name.c_str());
+                    work(cb);
+                    gpuEndMarker(cb);
+                    name.assign(name.size(), '#');
+                }
+            }
 
             bool submit(GpuCommandBuffer cb)
             {
                 return gpuSubmit(queue, Span<GpuCommandBuffer>(&cb, 1), semaphore, ++submitted) == RESULT_SUCCESS;
             }
 
-            // Work that the GPU got to `starts` parts of, and to the end of `ends`, when it crashed.
-            void crash(GpuCommandBuffer cb, uint32_t starts, uint32_t ends)
+            // The GPU wrote so many marks until it crashed: one where the first part begins, and one after
+            // each work that something else of another part follows, or nothing.
+            void crash(GpuCommandBuffer cb, uint32_t marks)
             {
-                faults->startsLeft = starts;
-                faults->endsLeft = ends;
+                faults->marksLeft = marks;
                 faults->queueSubmit = VK_ERROR_DEVICE_LOST;
                 submit(cb);
                 faults->queueSubmit = VK_SUCCESS;
-                faults->startsLeft = faults->endsLeft = UINT32_MAX;
-            }
-        };
-        const auto parts = [](GpuCommandBuffer cb, const std::vector<std::string>& names)
-        {
-            for (std::string name : names) // copies, which don't live as long as the frame
-            {
-                gpuBeginMarker(cb, name.c_str());
-                gpuEndMarker(cb);
-                name.assign(name.size(), '#');
+                faults->marksLeft = UINT32_MAX;
             }
         };
         const auto expect = [&](const std::string& what, const std::string& where, auto how)
         {
-            Frame frame = { gpuCreateDevice(deviceIndex) };
-            frame.queue = gpuCreateQueue(frame.device);
-            frame.semaphore = gpuCreateSemaphore(frame.device, 0);
+            Frame frame(gpuCreateDevice(deviceIndex));
             messages.clear();
             how(frame);
             const bool ok = messages == std::vector<std::string>{ "the device is lost: the GPU crashed or hung, and does no more work" + where };
@@ -1135,202 +1155,229 @@ namespace
                 std::cout << "       expected: " << where << "\n";
             }
             messages.clear();
-            gpuDestroySemaphore(frame.semaphore);
-            gpuDestroyQueue(frame.queue);
+            frame.destroy();
             gpuDestroyDevice(frame.device);
             check(messages.empty(), "  and everything can be destroyed");
             messages.clear();
         };
-        const std::string none = "\n  it was in no part of the frame that has a name";
-        const std::string several = "\n  it was in one of these, which ran at the same time: ";
-        const std::string hint = "\n  with NGAPI_FULL_BARRIERS=1 fewer run at once, so it may say which";
-        const auto three = [&](uint32_t starts, uint32_t ends)
+        const auto in = [](const std::string& where)
         {
-            return [&, starts, ends](Frame& frame)
+            return "\n  it was in " + where + ", or in a later part that didn't wait for it\n  with NGAPI_FULL_BARRIERS=1 all parts wait, to know which one";
+        };
+        const std::string unnamed = in("work without a name");
+        const std::string noNames = "\n  name the parts of a frame with gpuBeginMarker to know which one it was in";
+        const auto three = [&](uint32_t marks)
+        {
+            return [marks](Frame& frame)
             {
                 auto cb = gpuStartCommandRecording(frame.queue);
-                parts(cb, { "shadows", "lighting", "fog" });
-                frame.crash(cb, starts, ends);
+                frame.parts(cb, { "shadows", "lighting", "fog" });
+                frame.crash(cb, marks);
             };
         };
-
         if (severalQueues)
         {
             faults->bufferMarkers = true;
-            expect("work on several queues", several + "\"particles\" or \"upload\"" + hint, [&](Frame& frame)
+            expect("work on several queues", in("\"particles\" or \"upload\""), [&](Frame& frame)
                    {
-                       // A semaphore each: nothing puts them in order.
-                       Frame compute = { frame.device, gpuCreateQueue(frame.device, QUEUE_COMPUTE), gpuCreateSemaphore(frame.device, 0) };
-                       Frame transfer = { frame.device, gpuCreateQueue(frame.device, QUEUE_TRANSFER), gpuCreateSemaphore(frame.device, 0) };
+                       Frame compute(frame.device, QUEUE_COMPUTE);
+                       Frame transfer(frame.device, QUEUE_TRANSFER);
                        auto done = gpuStartCommandRecording(frame.queue);
-                       parts(done, { "shadows" });
+                       frame.parts(done, { "shadows" });
                        frame.submit(done);
-                       faults->endsLeft = 0;
                        faults->nothingDone = true;
                        auto particles = gpuStartCommandRecording(compute.queue);
-                       parts(particles, { "particles" });
+                       compute.parts(particles, { "particles", "sorting" });
+                       faults->marksLeft = 1;
                        compute.submit(particles);
                        auto upload = gpuStartCommandRecording(transfer.queue);
-                       parts(upload, { "upload" });
+                       transfer.parts(upload, { "earlier upload", "upload" });
+                       faults->marksLeft = 2;
                        transfer.submit(upload);
                        auto never = gpuStartCommandRecording(frame.queue);
-                       parts(never, { "never started" });
-                       frame.crash(never, 0, 0);
+                       frame.parts(never, { "never started" });
+                       frame.crash(never, 0);
                        faults->nothingDone = false;
-                       for (const Frame& other : { transfer, compute })
-                       {
-                           gpuDestroySemaphore(other.semaphore);
-                           gpuDestroyQueue(other.queue);
-                       } });
+                       transfer.destroy();
+                       compute.destroy(); });
             faults->bufferMarkers = false;
             return;
         }
 
-        expect("parts of a frame, on a device that can't mark them", "", three(2, 1));
+        expect("parts of a frame, on a device that can't mark them", "", three(2));
         faults->bufferMarkers = true;
-        expect("the first part", "\n  it was in \"shadows\"", three(1, 0));
-        expect("  the second", "\n  it was in \"lighting\"", three(2, 1));
-        expect("  the last", "\n  it was in \"fog\"", three(3, 2));
-        expect("  before the first", none, three(0, 0));
-        expect("  between two", none, three(1, 1));
-        expect("  after the last", none, three(3, 3));
-        expect("two parts at the same time", several + "\"lighting\" or \"fog\"" + hint, three(3, 1));
-        expect("  and three", several + "\"shadows\", \"lighting\" or \"fog\"" + hint, three(3, 0));
+        expect("before the first part", unnamed, three(0));
+        expect("  in it", in("\"shadows\""), three(1));
+        expect("  in the second", in("\"lighting\""), three(2));
+        expect("  in the last", in("\"fog\""), three(3));
+        expect("  after it", unnamed, three(4));
         setenv("NGAPI_FULL_BARRIERS", "1", 1);
-        expect("  even with NGAPI_FULL_BARRIERS", several + "\"lighting\" or \"fog\"", three(3, 1));
+        expect("  for sure, with NGAPI_FULL_BARRIERS", "\n  it was in \"lighting\"", three(2));
         unsetenv("NGAPI_FULL_BARRIERS");
-        expect("a frame without names", "\n  name the parts of a frame with gpuBeginMarker to know which one it was in", [](Frame& frame)
-               { frame.crash(gpuStartCommandRecording(frame.queue), 0, 0); });
+        expect("a frame without names", noNames, [](Frame& frame)
+               {
+                   auto cb = gpuStartCommandRecording(frame.queue);
+                   frame.work(cb);
+                   frame.crash(cb, 0); });
 
-        const auto nested = [&](uint32_t starts, uint32_t ends)
+        const std::string nested[] = { "work without a name", "\"frame\"", "\"frame > lighting > sun\"", "\"frame > lighting > \"", "\"frame > lighting\"", "\"frame\"",
+                                       "work without a name", "\"next\"", "work without a name" };
+        for (uint32_t marks = 0; marks < std::size(nested); marks++)
         {
-            return [starts, ends](Frame& frame)
-            {
-                auto cb = gpuStartCommandRecording(frame.queue);
-                gpuBeginMarker(cb, "frame");
-                gpuBeginMarker(cb, "lighting");
-                gpuBeginMarker(cb, "sun");
-                gpuEndMarker(cb); // the first end
-                gpuBeginMarker(cb, nullptr);
-                gpuEndMarker(cb); // the second
-                gpuEndMarker(cb); // the third
-                gpuInsertMarker(cb, "not a part");
-                gpuEndMarker(cb); // the last
-                gpuEndMarker(cb); // of nothing
-                frame.crash(cb, starts, ends);
-            };
-        };
-        expect("a part in others", "\n  it was in \"frame > lighting > sun\"", nested(3, 0));
-        expect("  one without a name", "\n  it was in \"frame > lighting > \"", nested(4, 1));
-        expect("  between those inside", "\n  it was in \"frame > lighting\"", nested(4, 2));
-        expect("  in only the outer one", "\n  it was in \"frame\"", nested(4, 3));
-        expect("  in none any more", none, nested(4, 4));
-        expect("a part that is never ended", "\n  it was in \"open\"", [&](Frame& frame)
+            expect("parts in others, after " + std::to_string(marks) + " marks: " + nested[marks], in(nested[marks]), [&](Frame& frame)
+                   {
+                       auto cb = gpuStartCommandRecording(frame.queue);
+                       frame.work(cb);
+                       gpuBeginMarker(cb, "frame");
+                       frame.work(cb);
+                       frame.work(cb);
+                       gpuBeginMarker(cb, "nothing to do");
+                       gpuEndMarker(cb);
+                       gpuBeginMarker(cb, "lighting");
+                       frame.parts(cb, { "sun" });
+                       gpuBeginMarker(cb, nullptr);
+                       frame.work(cb);
+                       gpuEndMarker(cb);
+                       gpuInsertMarker(cb, "not a part");
+                       frame.work(cb);
+                       gpuEndMarker(cb);
+                       frame.work(cb);
+                       gpuEndMarker(cb);
+                       gpuEndMarker(cb); // of nothing
+                       frame.work(cb);
+                       frame.parts(cb, { "next" });
+                       frame.work(cb);
+                       frame.crash(cb, marks); });
+        }
+        expect("a part with nothing to do, after work without a name", in("\"real\""), [&](Frame& frame)
+               {
+                   auto cb = gpuStartCommandRecording(frame.queue);
+                   frame.work(cb);
+                   gpuBeginMarker(cb, "nothing to do");
+                   gpuEndMarker(cb);
+                   frame.parts(cb, { "real" });
+                   frame.crash(cb, 1); });
+        expect("a part that is never ended", in("\"open\""), [&](Frame& frame)
                {
                    // It ends with its command buffer.
                    faults->nothingDone = true; // the first counts as running
                    auto first = gpuStartCommandRecording(frame.queue);
                    gpuBeginMarker(first, "earlier");
                    gpuBeginMarker(first, "inside");
+                   frame.work(first);
                    frame.submit(first);
                    auto second = gpuStartCommandRecording(frame.queue);
                    gpuBeginMarker(second, "open");
-                   frame.crash(second, 1, 0);
+                   frame.work(second);
+                   frame.crash(second, 1);
                    faults->nothingDone = false; });
 
-        expect("the same name again and again", several + "\"cascade\" or \"fog\"" + hint, [&](Frame& frame)
-               {
-                   auto cb = gpuStartCommandRecording(frame.queue);
-                   parts(cb, { "cascade", "cascade", "cascade", "fog" });
-                   frame.crash(cb, 4, 0); });
+        // A barrier can't be in a render pass, so NGAPI_FULL_BARRIERS has none there.
+        const std::string inPass = ", or in a later part of the render pass";
+        const std::string passes[] = { "\"pass\"" + inPass, "\"pass > first\"" + inPass, "\"pass > second\"" + inPass, "\"after\"" };
+        setenv("NGAPI_FULL_BARRIERS", "1", 1);
+        for (uint32_t step = 0; step < std::size(passes); step++)
+        {
+            expect("draws: " + passes[step], "\n  it was in " + passes[step], [&](Frame& frame)
+                   {
+                       ColorTarget target = { .format = FORMAT_RGBA8_UNORM };
+                       auto vertexIR = shader("tests/RectVertex");
+                       auto pixelIR = shader("tests/RectPixel");
+                       auto pipeline = gpuCreateGraphicsPipeline(frame.device, ByteSpan(vertexIR), ByteSpan(pixelIR), { .colorTargets = Span<ColorTarget>(&target, 1) });
+                       const GpuTextureDesc desc = { .dimensions = { 16, 16 }, .format = FORMAT_RGBA8_UNORM, .usage = USAGE_COLOR_ATTACHMENT };
+                       const GpuTextureSizeAlign size = gpuTextureSizeAlign(frame.device, desc);
+                       void* memory = gpuMalloc(frame.device, size.size, size.align, MEMORY_GPU);
+                       GpuTexture texture = gpuCreateTexture(frame.device, desc, memory);
+                       frame.submit(gpuStartCommandRecording(frame.queue)); // sets the texture up
+                       auto cb = gpuStartCommandRecording(frame.queue);
+                       gpuBeginMarker(cb, "pass");
+                       gpuBeginRenderPass(cb, { .color = { { texture } } });
+                       gpuSetPipeline(cb, pipeline);
+                       for (const char* name : { "first", "second" })
+                       {
+                           gpuBeginMarker(cb, name);
+                           gpuDrawIndexedInstanced(cb, frame.memory, frame.memory, frame.memory, 3, 1);
+                           gpuEndMarker(cb);
+                       }
+                       gpuEndRenderPass(cb);
+                       gpuEndMarker(cb);
+                       frame.parts(cb, { "after" });
+                       frame.crash(cb, step + 1);
+                       gpuDestroyTexture(texture);
+                       gpuFree(frame.device, memory);
+                       gpuFreePipeline(pipeline); });
+        }
+        unsetenv("NGAPI_FULL_BARRIERS");
+
         std::vector<std::string> many;
         for (int i = 0; i < 1000; i++)
         {
             many.push_back("part " + std::to_string(i));
         }
-        expect("very many parts", "\n  it was in \"part 700\"", [&](Frame& frame)
+        expect("very many parts", in("\"part 700\""), [&](Frame& frame)
                {
                    auto cb = gpuStartCommandRecording(frame.queue);
-                   parts(cb, many);
-                   frame.crash(cb, 701, 700); });
-        expect("  many at the same time", several + "\"part 0\", \"part 1\", \"part 2\", \"part 3\", \"part 4\", \"part 5\" or 994 more" + hint, [&](Frame& frame)
-               {
-                   auto cb = gpuStartCommandRecording(frame.queue);
-                   parts(cb, many);
-                   frame.crash(cb, 1000, 0); });
+                   frame.parts(cb, many);
+                   frame.crash(cb, 701); });
 
-        expect("command buffers that were used before", "\n  it was in \"new 1\"", [&](Frame& frame)
-               {
-                   for (int i = 0; i < 10; i++)
-                   {
-                       auto cb = gpuStartCommandRecording(frame.queue);
-                       gpuBeginMarker(cb, "old");
-                       parts(cb, { "old 1", "old 2", "old 3" });
-                       gpuEndMarker(cb);
-                       frame.submit(cb);
-                       gpuWaitSemaphore(frame.semaphore, frame.submitted);
-                   }
-                   auto cb = gpuStartCommandRecording(frame.queue);
-                   parts(cb, { "new 0", "new 1", "new 2" });
-                   frame.crash(cb, 2, 1); });
-        expect("  and have no names now", "\n  name the parts of a frame with gpuBeginMarker to know which one it was in", [&](Frame& frame)
-               {
-                   for (int i = 0; i < 10; i++)
-                   {
-                       auto cb = gpuStartCommandRecording(frame.queue);
-                       parts(cb, { "old 0", "old 1" });
-                       frame.submit(cb);
-                       gpuWaitSemaphore(frame.semaphore, frame.submitted);
-                   }
-                   frame.crash(gpuStartCommandRecording(frame.queue), 0, 0); });
-        for (const char* full : { "0", "1" })
+        const auto usedBefore = [&](Frame& frame)
         {
-            setenv("NGAPI_FULL_BARRIERS", full, 1);
-            uint32_t barriers = 0;
-            expect(std::string("NGAPI_FULL_BARRIERS=") + full, "\n  it was in \"shadows\"", [&](Frame& frame)
-                   {
-                       auto cb = gpuStartCommandRecording(frame.queue);
-                       faults->barriers = 0;
-                       parts(cb, { "shadows", "lighting" });
-                       barriers = faults->barriers;
-                       frame.crash(cb, 1, 0); });
-            check(barriers == (full[0] == '1' ? 2u : 0u), "  has a barrier before each part, or none");
-        }
-        unsetenv("NGAPI_FULL_BARRIERS");
-        expect("work that counts as done, though it was cut short", "\n  it was in \"lighting\"", [&](Frame& frame)
+            for (int i = 0; i < 10; i++)
+            {
+                auto cb = gpuStartCommandRecording(frame.queue);
+                gpuBeginMarker(cb, "old");
+                frame.parts(cb, i == 0 ? many : std::vector<std::string>{ "old 1", "old 2", "old 3" });
+                gpuEndMarker(cb);
+                frame.submit(cb);
+                gpuWaitSemaphore(frame.semaphore, frame.submitted);
+            }
+        };
+        expect("command buffers that were used before", in("\"new 1\""), [&](Frame& frame)
+               {
+                   usedBefore(frame);
+                   auto cb = gpuStartCommandRecording(frame.queue);
+                   frame.parts(cb, { "new 0", "new 1", "new 2" });
+                   frame.crash(cb, 2); });
+        expect("  and don't get to the first part now", unnamed, [&](Frame& frame)
+               {
+                   usedBefore(frame);
+                   auto cb = gpuStartCommandRecording(frame.queue);
+                   frame.parts(cb, { "new 0", "new 1", "new 2", "new 3", "new 4" });
+                   frame.crash(cb, 0); });
+        expect("  and have no names now", noNames, [&](Frame& frame)
+               {
+                   usedBefore(frame);
+                   frame.crash(gpuStartCommandRecording(frame.queue), 0); });
+        expect("work that counts as done, though it was cut short", in("\"lighting\""), [&](Frame& frame)
                {
                    faults->cutShort = true;
-                   faults->startsLeft = 2;
-                   faults->endsLeft = 1;
+                   faults->marksLeft = 2;
                    auto cb = gpuStartCommandRecording(frame.queue);
-                   parts(cb, { "shadows", "lighting", "fog" });
+                   frame.parts(cb, { "shadows", "lighting", "fog" });
                    frame.submit(cb);
                    gpuWaitSemaphore(frame.semaphore, frame.submitted);
                    faults->cutShort = false;
-                   faults->startsLeft = faults->endsLeft = UINT32_MAX; });
+                   faults->marksLeft = UINT32_MAX; });
 
         // Without memory for the marks there are none, and that is all.
         {
-            Frame frame = { gpuCreateDevice(deviceIndex) };
-            frame.queue = gpuCreateQueue(frame.device);
-            frame.semaphore = gpuCreateSemaphore(frame.device, 0);
+            Frame frame(gpuCreateDevice(deviceIndex));
             auto cb = gpuStartCommandRecording(frame.queue);
             messages.clear();
             faults->creations = 0;
             gpuBeginMarker(cb, "frame");
-            parts(cb, { "shadows", "lighting" });
+            frame.parts(cb, { "shadows", "lighting" });
             gpuEndMarker(cb);
             faults->creations = UINT32_MAX;
             check(said({ "MEMORY_READBACK", "no memory left" }) && frame.submit(cb) && messages.empty(), "no memory for the marks: said once, and the work is done");
             gpuWaitSemaphore(frame.semaphore, frame.submitted);
             auto next = gpuStartCommandRecording(frame.queue);
-            parts(next, { "fog" });
+            frame.parts(next, { "fog" });
             const GpuMemoryStats stats = gpuMemoryStats(frame.device, MEMORY_READBACK);
             check(stats.blocks == 1 && stats.used == 0 && stats.peak == 0 && stats.allocations == 0, "  which don't count as used memory");
-            frame.crash(next, 1, 0);
+            frame.crash(next, 1);
             check(said({ "it was in \"fog\"" }), "  and there are marks again later");
-            gpuDestroySemaphore(frame.semaphore);
-            gpuDestroyQueue(frame.queue);
+            frame.destroy();
             gpuDestroyDevice(frame.device);
         }
         faults->bufferMarkers = false;

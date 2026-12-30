@@ -734,8 +734,8 @@ void gpuWaitBefore(GpuCommandBuffer cb, STAGE after, void* ptrGpu, uint64_t valu
 // command buffer is done. Outside render passes, and not on a transfer queue.
 void gpuWriteTimestamp(GpuCommandBuffer cb, void* ptrGpu);
 
-// Names for parts of a frame, which can have others inside. If the GPU crashes, the message has those of
-// the parts it was in, on devices with VK_AMD_buffer_marker. For debuggers, as RenderDoc, set the
+// Names for parts of a frame, which can have others inside. If the GPU crashes, the message says which
+// part it was in, on devices with VK_AMD_buffer_marker. For debuggers, as RenderDoc, set the
 // NGAPI_MARKERS environment variable. gpuInsertMarker is only for them.
 void gpuBeginMarker(GpuCommandBuffer cb, const char* name, float3 color = { 1.f, 1.f, 1.f });
 void gpuEndMarker(GpuCommandBuffer cb);

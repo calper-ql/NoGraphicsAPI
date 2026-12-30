@@ -44,13 +44,11 @@ struct Faults
     uint64_t addressOffset = 0; // added to the GPU's address of buffers, which on lavapipe is the CPU's
 
     // VK_AMD_buffer_marker, if devices have it: a submission writes the marks of its command buffers at
-    // once, but only so many more of those for the start of something, and for the end of all before it.
+    // once, but only so many more.
     bool bufferMarkers = false;
-    uint32_t startsLeft = UINT32_MAX;
-    uint32_t endsLeft = UINT32_MAX;
+    uint32_t marksLeft = UINT32_MAX;
 
     bool nothingDone = false; // semaphores tell no progress
-    uint32_t barriers = 0;    // how many were recorded
 
     bool validation = false; // whether the library asked for the validation layer
 

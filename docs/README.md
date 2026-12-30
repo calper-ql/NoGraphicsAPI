@@ -31,5 +31,5 @@ much slower, so it is off by default.
 [missing barrier](synchronization.md#finding-a-missing-barrier).
 
 `NGAPI_MARKERS=1` shows the names from `gpuBeginMarker` and `gpuInsertMarker` in
-tools such as RenderDoc. After a crash of the GPU, the message has those of
-`gpuBeginMarker` [without it too](errors.md#when-the-gpu-is-gone).
+tools such as RenderDoc. After a crash of the GPU, the message has the one from
+`gpuBeginMarker` that it was in, [without this too](errors.md#when-the-gpu-is-gone).

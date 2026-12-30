@@ -25,7 +25,6 @@ namespace
     {
         uint32_t* at;
         uint32_t value;
-        bool start; // or else the end
     };
     std::mutex marksMutex;
     std::map<VkCommandBuffer, std::vector<Mark>> marks;
@@ -97,6 +96,7 @@ namespace
                           { return std::strcmp(extension, VK_AMD_BUFFER_MARKER_EXTENSION_NAME) == 0; });
         }
         const size_t withFaults = extensions.size();
+        tellsFaults = false;
         if (faults.faultExtension)
         {
             std::erase_if(extensions, [](const char* extension)
@@ -391,17 +391,14 @@ namespace
         return faults.beginCommandBuffer != VK_SUCCESS ? faults.beginCommandBuffer : nextDevice<PFN_vkBeginCommandBuffer>("vkBeginCommandBuffer")(commandBuffer, info);
     }
 
-    VKAPI_ATTR void VKAPI_CALL cmdPipelineBarrier2(VkCommandBuffer commandBuffer, const VkDependencyInfo* info)
-    {
-        faults.barriers++;
-        nextDevice<PFN_vkCmdPipelineBarrier2>("vkCmdPipelineBarrier2")(commandBuffer, info);
-    }
-
     VKAPI_ATTR void VKAPI_CALL cmdWriteBufferMarker2(VkCommandBuffer commandBuffer, VkPipelineStageFlags2 stage, VkBuffer buffer, VkDeviceSize offset, uint32_t value)
     {
         std::lock_guard lock(marksMutex);
         const auto& [memory, at] = boundTo.at(buffer);
-        marks[commandBuffer].push_back({ reinterpret_cast<uint32_t*>(mapped.at(memory) + at + offset), value, stage == VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT });
+        if (stage == VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT) // or else it doesn't tell that all is done
+        {
+            marks[commandBuffer].push_back({ reinterpret_cast<uint32_t*>(mapped.at(memory) + at + offset), value });
+        }
     }
 
     VKAPI_ATTR VkResult VKAPI_CALL queueSubmit2(VkQueue queue, uint32_t count, const VkSubmitInfo2* infos, VkFence fence)
@@ -414,11 +411,10 @@ namespace
             {
                 for (const Mark& mark : marks[infos[i].pCommandBufferInfos[j].commandBuffer])
                 {
-                    uint32_t& left = mark.start ? faults.startsLeft : faults.endsLeft;
-                    if (left > 0)
+                    if (faults.marksLeft > 0)
                     {
                         *mark.at = mark.value;
-                        left -= left != UINT32_MAX ? 1 : 0;
+                        faults.marksLeft -= faults.marksLeft != UINT32_MAX ? 1 : 0;
                     }
                 }
             }
@@ -504,7 +500,6 @@ namespace
         { "vkCreateCommandPool", any(&createCommandPool) },
         { "vkAllocateCommandBuffers", any(&allocateCommandBuffers) },
         { "vkBeginCommandBuffer", any(&beginCommandBuffer) },
-        { "vkCmdPipelineBarrier2", any(&cmdPipelineBarrier2) },
         { "vkCmdWriteBufferMarker2AMD", any(&cmdWriteBufferMarker2) },
         { "vkQueueSubmit2", any(&queueSubmit2) },
         { "vkQueueSubmit2KHR", any(&queueSubmit2) },
