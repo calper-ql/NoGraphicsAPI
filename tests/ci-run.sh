@@ -133,7 +133,8 @@ if command -v Xvfb > /dev/null; then
         [[ -s xvfb_display.log ]] && break
         sleep 0.1
     done
-    windowed=(env -u WAYLAND_DISPLAY "DISPLAY=:$(cat xvfb_display.log)")
+    # Not on the desktop of who runs this. Without WAYLAND_DISPLAY, Wayland would try wayland-0.
+    windowed=(env WAYLAND_DISPLAY=none XDG_SESSION_TYPE=x11 "DISPLAY=:$(cat xvfb_display.log)")
 
     for t in test_swapchain test_errors; do
         if ! "${windowed[@]}" "./$t" "${EXTRA_ARGS[@]}"; then
