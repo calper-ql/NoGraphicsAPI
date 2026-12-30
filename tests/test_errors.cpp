@@ -632,7 +632,7 @@ namespace
         frames.swapchain = create();
         check(size() == last, "a surface that doesn't report its size has the window's");
         bool followed = true;
-        for (int width : { 100, 40, 64 })
+        for (int width : { 400, 300, 350 }) // a desktop may not allow small ones
         {
             ngapi::resizeWindow(window, width, 64);
             for (int i = 0; i < 100 && size() != std::to_string(width) + " x 64"; i++)
@@ -651,7 +651,7 @@ namespace
         gpuSetSurfaceSize(surface, 0, 0);
         check(gpuSwapchainImage(frames.swapchain) != nullptr && size() == "50 x 30", "  and keeps it while there is no other");
         gpuPresent(frames.swapchain, frames.semaphore, frames.frame);
-        faults->size = { 64, 64 };
+        faults->size = { 350, 64 };
         gpuSetSurfaceSize(nullptr, 1, 1);
         gpuWaitSemaphore(frames.semaphore, frames.frame);
         gpuDestroySwapchain(frames.swapchain);
@@ -659,7 +659,7 @@ namespace
         before = faults->swapchainsCreated;
         gpuSetSurfaceSize(surface, 50, 30);
         frames.draw(5);
-        check(size() == "64 x 64" && faults->swapchainsCreated == before, "a surface that reports its size has that one");
+        check(size() == "350 x 64" && faults->swapchainsCreated == before, "a surface that reports its size has that one");
         faults->size = { 0, 0 };
         gpuWaitSemaphore(frames.semaphore, frames.frame);
         gpuDestroySwapchain(frames.swapchain);
@@ -1498,7 +1498,7 @@ int main(int argc, char** argv)
     {
         testCutShort(args.device, part % 2 == 0, part < 2);
     }
-    auto window = ngapi::createWindow("NoGraphicsAPI - errors test", 64, 64);
+    auto window = ngapi::createWindow("NoGraphicsAPI - errors test", 350, 64);
     auto surface = ngapi::createSurface(window);
     for (int part = 0; part < 4; part++)
     {
