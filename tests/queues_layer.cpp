@@ -95,7 +95,8 @@ namespace
     std::map<VkSemaphore, uint64_t> signaled; // by what was given to the driver
     std::list<VkSemaphoreSubmitInfo> waiting; // what threads wait for
     std::minstd_rand random;
-    std::set<VkEvent> setEvents; // by what was recorded, and not reset since
+    std::set<VkEvent> setEvents;          // by what was recorded, and not reset since
+    std::set<VkCommandBuffer> waitForAll; // whose next command does
     QueuesLayerLog theLog;
 
     template <typename Function>
@@ -312,6 +313,45 @@ namespace
         nextDevice<PFN_vkCmdResetEvent>("vkCmdResetEvent")(commandBuffer, event, stages);
     }
 
+    VKAPI_ATTR void VKAPI_CALL cmdPipelineBarrier2(VkCommandBuffer commandBuffer, const VkDependencyInfo* info)
+    {
+        constexpr VkAccessFlags2 all = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+        if (std::any_of(info->pMemoryBarriers, info->pMemoryBarriers + info->memoryBarrierCount, [](const VkMemoryBarrier2& barrier)
+                        { return barrier.srcStageMask == VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT && (barrier.srcAccessMask & VK_ACCESS_2_MEMORY_WRITE_BIT) &&
+                                 barrier.dstStageMask == VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT && barrier.dstAccessMask == all; }))
+        {
+            std::lock_guard lock(mutex);
+            waitForAll.insert(commandBuffer);
+        }
+        nextDevice<PFN_vkCmdPipelineBarrier2>("vkCmdPipelineBarrier2")(commandBuffer, info);
+    }
+
+    // A command that is counted before the driver gets it.
+    template <size_t length>
+    struct Name
+    {
+        char text[length];
+        constexpr Name(const char (&name)[length])
+        {
+            std::copy_n(name, length, text);
+        }
+    };
+    template <Name name, typename Function>
+    struct Counted;
+    template <Name name, typename... Arguments>
+    struct Counted<name, void(VKAPI_PTR*)(VkCommandBuffer, Arguments...)>
+    {
+        static VKAPI_ATTR void VKAPI_CALL call(VkCommandBuffer commandBuffer, Arguments... arguments)
+        {
+            {
+                std::lock_guard lock(mutex);
+                theLog.commands++;
+                theLog.waitForAll += static_cast<uint32_t>(waitForAll.erase(commandBuffer));
+            }
+            nextDevice<void(VKAPI_PTR*)(VkCommandBuffer, Arguments...)>(name.text)(commandBuffer, arguments...);
+        }
+    };
+
     VKAPI_ATTR VkResult VKAPI_CALL deviceWaitIdle(VkDevice device)
     {
         std::lock_guard lock(mutex);
@@ -500,6 +540,7 @@ namespace
             queues.clear();
             signaled.clear();
             setEvents.clear();
+            waitForAll.clear();
             theLog = {};
             nextDevice<PFN_vkGetDeviceQueue>("vkGetDeviceQueue")(theDevice, 0, 0, &driverQueue);
         }
@@ -513,6 +554,12 @@ namespace
     PFN_vkVoidFunction any(Function* function)
     {
         return reinterpret_cast<PFN_vkVoidFunction>(function);
+    }
+
+    template <Name name, typename Function>
+    std::pair<const std::string, PFN_vkVoidFunction> counted()
+    {
+        return { name.text, any(&Counted<name, Function>::call) };
     }
 
     const std::map<std::string, PFN_vkVoidFunction> instanceFunctions = {
@@ -540,6 +587,15 @@ namespace
         { "vkCmdSetEvent", any(&cmdSetEvent) },
         { "vkCmdResetEvent", any(&cmdResetEvent) },
         { "vkResetEvent", any(&resetEvent) },
+        { "vkCmdPipelineBarrier2", any(&cmdPipelineBarrier2) },
+        counted<"vkCmdCopyBuffer", PFN_vkCmdCopyBuffer>(),
+        counted<"vkCmdCopyBufferToImage", PFN_vkCmdCopyBufferToImage>(),
+        counted<"vkCmdCopyImageToBuffer", PFN_vkCmdCopyImageToBuffer>(),
+        counted<"vkCmdBlitImage", PFN_vkCmdBlitImage>(),
+        counted<"vkCmdDispatch", PFN_vkCmdDispatch>(),
+        counted<"vkCmdDispatchIndirect", PFN_vkCmdDispatchIndirect>(),
+        counted<"vkCmdBeginRendering", PFN_vkCmdBeginRendering>(),
+        counted<"vkCmdBuildAccelerationStructuresKHR", PFN_vkCmdBuildAccelerationStructuresKHR>(),
         { "vkCreateCommandPool", any(&createCommandPool) },
         { "vkCreateBuffer", any(&createBuffer) },
         { "vkCreateImage", any(&createImage) },

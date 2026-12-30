@@ -1088,6 +1088,7 @@ struct VulkanDevice
     bool cubeArrays = false; // the device has the imageCubeArray feature
     // gpuSetBlendState works: the device has VK_EXT_extended_dynamic_state3.
     bool dynamicBlend = false;
+    bool fullBarriers = false; // NGAPI_FULL_BARRIERS: see fullBarrier
     std::atomic<bool> reportedNoDynamicBlend = false;
 
     // Descriptors
@@ -1414,6 +1415,8 @@ struct VulkanDevice
             vulkanDevice->setDebugUtilsObjectName = reinterpret_cast<PFN_vkSetDebugUtilsObjectNameEXT>(
                 vulkanDevice->device.fp_vkGetDeviceProcAddr(vulkanDevice->device.device, "vkSetDebugUtilsObjectNameEXT"));
         }
+
+        vulkanDevice->fullBarriers = isOn("NGAPI_FULL_BARRIERS");
 
         VkSemaphoreTypeCreateInfo timelineInfo = {};
         timelineInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
@@ -4526,6 +4529,29 @@ void gpuDestroySemaphore(GpuSemaphore sema)
     delete sema;
 }
 
+// Before every command that uses memory. With NGAPI_FULL_BARRIERS it then waits for all that came
+// before it on the queue, to find out whether the app lacks a barrier: validation only sees some
+// of those (docs/synchronization.md). Draws have none of their own, as a render pass can't.
+static void fullBarrier(GpuCommandBuffer cb)
+{
+    VulkanDevice* vulkanDevice = cb->device->vulkanDevice;
+    if (!vulkanDevice->fullBarriers || cb->targetSize.x != 0)
+    {
+        return;
+    }
+    VkMemoryBarrier2 barrier = {};
+    barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+    barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    barrier.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+    barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    barrier.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+    VkDependencyInfo dependencyInfo = {};
+    dependencyInfo.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    dependencyInfo.memoryBarrierCount = 1;
+    dependencyInfo.pMemoryBarriers = &barrier;
+    vulkanDevice->dispatchTable.cmdPipelineBarrier2(cb->commandBuffer, &dependencyInfo);
+}
+
 void gpuMemCpy(GpuCommandBuffer cb, void* destGpu, void* srcGpu, uint64_t size)
 {
     VulkanDevice* vulkanDevice = cb->device->vulkanDevice;
@@ -4537,6 +4563,7 @@ void gpuMemCpy(GpuCommandBuffer cb, void* destGpu, void* srcGpu, uint64_t size)
     copyRegion.dstOffset = reinterpret_cast<VkDeviceAddress>(destGpu) - dst.address;
     copyRegion.size = size;
 
+    fullBarrier(cb);
     vulkanDevice->dispatchTable.cmdCopyBuffer(cb->commandBuffer, src.buffer, dst.buffer, 1, &copyRegion);
 }
 
@@ -4611,6 +4638,7 @@ void gpuCopyToTexture(GpuCommandBuffer cb, void* srcGpu, GpuTexture texture, Gpu
     if (textureCopy(texture, region, layout, reinterpret_cast<VkDeviceAddress>(srcGpu) - src.address, &copy) && copiesOn(cb, texture, srcGpu))
     {
         useTexture(cb, texture);
+        fullBarrier(cb);
         vulkanDevice->dispatchTable.cmdCopyBufferToImage(cb->commandBuffer, src.buffer, texture->image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
     }
 }
@@ -4637,6 +4665,7 @@ void gpuCopyFromTexture(GpuCommandBuffer cb, void* destGpu, GpuTexture texture, 
                 copies[layer].imageSubresource.layerCount = 1;
             }
         }
+        fullBarrier(cb);
         vulkanDevice->dispatchTable.cmdCopyImageToBuffer(cb->commandBuffer, texture->image, VK_IMAGE_LAYOUT_GENERAL, dst.buffer, static_cast<uint32_t>(copies.size()), copies.data());
     }
 }
@@ -4690,6 +4719,7 @@ void gpuBlitTexture(GpuCommandBuffer cb, GpuTexture destTexture, GpuTexture srcT
                         formatAspect(srcTexture->desc.format) == VK_IMAGE_ASPECT_COLOR_BIT;
     useTexture(cb, srcTexture);
     useTexture(cb, destTexture);
+    fullBarrier(cb);
     vulkanDevice->dispatchTable.cmdBlitImage(
         cb->commandBuffer,
         srcTexture->image,
@@ -4766,6 +4796,8 @@ void gpuSetActiveTextureHeapPtr(GpuCommandBuffer cb, void* ptrGpu)
 
     if (vulkanDevice->descriptorsNeedPatching())
     {
+        fullBarrier(cb); // the GPU may have written the heap
+
         // Copy the user's 32-byte heap entries into device-sized descriptors
         // in the patched heaps, which are then bound instead of ptrGpu.
         //
@@ -5313,6 +5345,7 @@ void gpuDispatch(GpuCommandBuffer cb, void* dataGpu, uint3 gridDimensions)
         sizeof(VkDeviceAddress),
         &address);
 
+    fullBarrier(cb);
     vulkanDevice->dispatchTable.cmdDispatch(
         cb->commandBuffer,
         gridDimensions.x,
@@ -5338,6 +5371,7 @@ void gpuDispatchIndirect(GpuCommandBuffer cb, void* dataGpu, void* gridDimension
 
     Allocation grid = vulkanDevice->findAllocation(reinterpret_cast<VkDeviceAddress>(gridDimensionsGpu));
 
+    fullBarrier(cb);
     vulkanDevice->dispatchTable.cmdDispatchIndirect(
         cb->commandBuffer,
         grid.buffer,
@@ -5523,6 +5557,7 @@ void gpuBeginRenderPass(GpuCommandBuffer cb, GpuRenderPassDesc desc)
     renderingInfo.pColorAttachments = colorAttachments;
     renderingInfo.pDepthAttachment = desc.depth.texture != nullptr ? &depthAttachment : nullptr;
     renderingInfo.pStencilAttachment = desc.depth.texture != nullptr && hasStencil(desc.depth.texture->desc.format) ? &depthAttachment : nullptr;
+    fullBarrier(cb);
     vulkanDevice->dispatchTable.cmdBeginRendering(cb->commandBuffer, &renderingInfo);
 
     cb->targetSize = size;
@@ -6449,6 +6484,7 @@ void gpuBuildAccelerationStructures(GpuCommandBuffer cb, Span<GpuAccelerationStr
         buildRanges.push_back(a->buildRanges.data());
     }
 
+    fullBarrier(cb);
     vulkanDevice->dispatchTable.cmdBuildAccelerationStructuresKHR(
         cb->commandBuffer,
         as.size(),

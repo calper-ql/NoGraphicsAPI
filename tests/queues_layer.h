@@ -30,6 +30,8 @@ struct QueuesLayerLog
     uint32_t mostSignals = 0; // of a batch, whose signals have no order
     uint32_t stuck = 0;       // submissions waiting for something that was never submitted
     uint32_t staleEvents = 0; // events set again without being reset: waiting for them doesn't wait
+    uint32_t commands = 0;    // recorded, that use memory: copies, dispatches, builds and render passes
+    uint32_t waitForAll = 0;  // those with a barrier for everything since the one before
 };
 
 // Exported by the layer, by this name.

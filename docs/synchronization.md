@@ -160,9 +160,6 @@ gpuBarrier(commandBuffer, STAGE_COMPUTE, STAGE_VERTEX_SHADER, HAZARD_DRAW_ARGUME
 Barriers can't be inside a render pass. Reading what was only ever read needs
 none.
 
-A missing barrier often seems to work on one GPU and not on another. To find
-them, run with `NGAPI_VALIDATION=1 VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true`.
-
 ### In two halves
 
 A barrier holds up what comes right after it. If there is other work to do in the
@@ -189,6 +186,25 @@ nothing is really written there.
 Signal and wait in the same command buffer. If the signal is in an earlier one,
 the wait is as good as a `gpuBarrier` after everything. Between queues, use a
 semaphore.
+
+### Finding a missing barrier
+
+A missing barrier often seems to work on one GPU and not on another. If something
+flickers, or is only right sometimes, set the environment variable
+`NGAPI_FULL_BARRIERS=1`. Every copy, dispatch, build and render pass then waits
+for all that came before it on its queue. If that helps, a barrier is most likely
+missing, or lacks a stage or a hazard. It is slow, so only use it to find out.
+
+It makes no difference if
+
+- a draw uses what another one in the same render pass wrote,
+- a queue doesn't wait for another one's semaphore, or
+- the CPU changes or frees what the GPU still uses.
+
+Vulkan's validation can say where a barrier is missing, with
+`NGAPI_VALIDATION=1 VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true`. But it only looks
+at copies, blits, builds and render targets, and not at what shaders read and
+write. So there can be one missing without a message.
 
 ## Timing
 

@@ -1,10 +1,11 @@
 // Headless checks of what orders work: the kinds of queues and waiting between them,
-// gpuSignalAfter / gpuWaitBefore, and gpuWriteTimestamp. On the device's own queues,
+// gpuSignalAfter / gpuWaitBefore, gpuWriteTimestamp, and NGAPI_FULL_BARRIERS. On the device's own queues,
 // and on those that other GPUs have, which queues_layer.cpp makes up.
 #include "test_common.h"
 
 #include "NoGraphicsAPI.h"
-#include "Utilities.h" // LinearAllocator, loadIR
+#include "Utilities.h"        // LinearAllocator, loadIR
+#include "shaders/Commands.h" // CopyRectData
 #include "shaders/HeapProbe.h"
 
 #include <algorithm>
@@ -471,33 +472,189 @@ namespace
         check(ok, std::string("timestamps on a ") + kindNames[kind] + " queue");
     }
 
+    // An acceleration structure of a single triangle.
+    struct Blas
+    {
+        GpuDevice device;
+        Memory<float3> vertices;
+        void* memory;
+        void* scratch;
+        GpuAccelerationStructure blas;
+
+        explicit Blas(GpuDevice device)
+            : device(device), vertices(device, 3)
+        {
+            vertices.cpu[1] = { 1, 0, 0 };
+            vertices.cpu[2] = { 0, 1, 0 };
+            GpuAccelerationStructureTrianglesDesc triangles = { .vertexDataGpu = vertices.gpu, .vertexCount = 3, .vertexStride = sizeof(float3), .vertexFormat = FORMAT_RGB32_FLOAT };
+            GpuAccelerationStructureBuildRange range = { .primitiveCount = 1 };
+            const GpuAccelerationStructureDesc desc = {
+                .type = TYPE_BOTTOM_LEVEL,
+                .blasDesc = { .type = GEOMETRY_TYPE_TRIANGLES, .triangles = Span<GpuAccelerationStructureTrianglesDesc>(&triangles, 1) },
+                .buildRanges = Span<GpuAccelerationStructureBuildRange>(&range, 1)
+            };
+            const auto sizes = gpuAccelerationStructureSizes(device, desc);
+            memory = gpuMalloc(device, sizes.size, MEMORY_GPU);
+            scratch = gpuMalloc(device, sizes.buildScratchSize, MEMORY_GPU);
+            blas = gpuCreateAccelerationStructure(device, desc, memory, sizes.size);
+        }
+
+        ~Blas()
+        {
+            gpuDestroyAccelerationStructure(blas);
+            gpuFree(device, scratch);
+            gpuFree(device, memory);
+        }
+
+        void build(GpuCommandBuffer cb)
+        {
+            gpuBuildAccelerationStructures(cb, Span<GpuAccelerationStructure>(&blas, 1), scratch, MODE_BUILD);
+        }
+    };
+
     void testAccelerationStructure(GpuDevice device)
     {
         Context ctx(device);
-        Memory<float3> vertices(device, 3);
-        vertices.cpu[1] = { 1, 0, 0 };
-        vertices.cpu[2] = { 0, 1, 0 };
-        GpuAccelerationStructureTrianglesDesc triangles = { .vertexDataGpu = vertices.gpu, .vertexCount = 3, .vertexStride = sizeof(float3), .vertexFormat = FORMAT_RGB32_FLOAT };
-        GpuAccelerationStructureBuildRange range = { .primitiveCount = 1 };
-        const GpuAccelerationStructureDesc desc = {
-            .type = TYPE_BOTTOM_LEVEL,
-            .blasDesc = { .type = GEOMETRY_TYPE_TRIANGLES, .triangles = Span<GpuAccelerationStructureTrianglesDesc>(&triangles, 1) },
-            .buildRanges = Span<GpuAccelerationStructureBuildRange>(&range, 1)
-        };
-        const auto sizes = gpuAccelerationStructureSizes(device, desc);
-        void* memory = gpuMalloc(device, sizes.size, MEMORY_GPU);
-        void* scratch = gpuMalloc(device, sizes.buildScratchSize, MEMORY_GPU);
-        auto blas = gpuCreateAccelerationStructure(device, desc, memory, sizes.size);
+        Blas structure(device);
         auto cb = ctx.start(QUEUE_COMPUTE);
-        gpuBuildAccelerationStructures(cb, Span<GpuAccelerationStructure>(&blas, 1), scratch, MODE_BUILD);
+        structure.build(cb);
         gpuBarrier(cb, STAGE_ACCELERATION_STRUCTURE_BUILD, STAGE_COMPUTE, HAZARD_ACCELERATION_STRUCTURE);
         const bool ok = ctx.submit(QUEUE_COMPUTE, cb) == RESULT_SUCCESS;
         ctx.wait(QUEUE_COMPUTE);
-        gpuDestroyAccelerationStructure(blas);
-        gpuFree(device, scratch);
-        gpuFree(device, memory);
         check(ok, "an acceleration structure built on a compute queue");
     }
+
+#ifdef NGAPI_TEST_QUEUES_LAYER
+    // With NGAPI_FULL_BARRIERS=1, work that needs barriers and has none gives the right results.
+    void testNoBarriers(Context& ctx, QUEUE kind)
+    {
+        constexpr uint32_t COUNT = 200;
+        GpuDevice device = ctx.device;
+        Memory<RectData> steps(device, COUNT + 1);
+        Memory<CopyRectData> copies(device, COUNT);
+        Memory<HeapProbeData> probe(device, 1);
+        Memory<float4> result(device, 1);
+        Memory<uint32_t> readback(device, 1, MEMORY_READBACK);
+        Texel first(device);
+        Texel second(device);
+        auto ir = loadIR(std::string(NGAPI_TEST_SHADER_DIR) + "/tests/Commands.spv");
+        GpuPipeline copyRect = gpuCreateComputePipeline(device, ByteSpan(ir), "copyRect");
+        const uint32_t expected = color(5);
+        std::memcpy(&steps.cpu[0], &expected, sizeof(expected));
+        probe.cpu[0] = { result.gpu, 0 };
+
+        // Each step copies what the last one did, with a shader and without in turn.
+        auto cb = ctx.start(kind);
+        for (uint32_t i = 0; i < COUNT; i++)
+        {
+            if (kind == QUEUE_TRANSFER || i % 2 == 0)
+            {
+                gpuMemCpy(cb, steps.gpu + i + 1, steps.gpu + i, sizeof(RectData));
+                continue;
+            }
+            copies.cpu[i] = { steps.gpu + i, steps.gpu + i + 1 };
+            gpuSetPipeline(cb, copyRect);
+            gpuDispatch(cb, copies.gpu + i, { 1, 1, 1 });
+        }
+        gpuCopyToTexture(cb, steps.gpu + COUNT, first.texture);
+        if (kind == QUEUE_GRAPHICS)
+        {
+            gpuBlitTexture(cb, second.texture, first.texture);
+        }
+        const Texel& last = kind == QUEUE_GRAPHICS ? second : first;
+        gpuCopyFromTexture(cb, readback.gpu, last.texture);
+        if (kind != QUEUE_TRANSFER)
+        {
+            last.bind(cb);
+            gpuSetPipeline(cb, ctx.probe);
+            gpuDispatch(cb, probe.gpu, { 1, 1, 1 });
+        }
+        const bool ok = ctx.submit(kind, cb) == RESULT_SUCCESS;
+        ctx.wait(kind);
+        check(ok && readback.cpu[0] == expected && (kind == QUEUE_TRANSFER || isColor(result.cpu[0], expected)),
+              std::string("on a ") + kindNames[kind] + " queue, work without the barriers it needs");
+        gpuFreePipeline(copyRect);
+    }
+
+    // Each command that uses memory, with memory of its own.
+    void recordAll(Context& ctx, QUEUE kind)
+    {
+        Memory<uint32_t> memory(ctx.device, 8);
+        Memory<uint3> threads(ctx.device, 1); // none
+        Memory<HeapProbeData> probe(ctx.device, 1);
+        Memory<float4> results(ctx.device, 1);
+        std::vector<std::unique_ptr<Texel>> texels;
+        for (int i = 0; i < 5; i++)
+        {
+            texels.push_back(std::make_unique<Texel>(ctx.device));
+        }
+        GpuTextureDesc desc = { .dimensions = { 1, 1 }, .format = FORMAT_RGBA8_UNORM, .usage = USAGE_COLOR_ATTACHMENT };
+        const auto size = gpuTextureSizeAlign(ctx.device, desc);
+        void* targetMemory = gpuMalloc(ctx.device, size.size, size.align, MEMORY_GPU);
+        auto target = gpuCreateTexture(ctx.device, desc, targetMemory);
+        Blas structure(ctx.device);
+        probe.cpu[0] = { results.gpu, 0 };
+
+        auto cb = ctx.start(kind);
+        gpuMemCpy(cb, memory.gpu, memory.gpu + 1, 4);
+        gpuCopyToTexture(cb, memory.gpu + 2, texels[0]->texture);
+        gpuCopyFromTexture(cb, memory.gpu + 3, texels[1]->texture);
+        if (kind != QUEUE_TRANSFER)
+        {
+            texels[2]->bind(cb);
+            gpuSetPipeline(cb, ctx.probe);
+            gpuDispatch(cb, probe.gpu, { 1, 1, 1 });
+            gpuDispatchIndirect(cb, probe.gpu, threads.gpu);
+            structure.build(cb);
+        }
+        if (kind == QUEUE_GRAPHICS)
+        {
+            gpuBlitTexture(cb, texels[3]->texture, texels[4]->texture);
+            GpuRenderPassDesc pass;
+            pass.color[0] = { .texture = target };
+            gpuBeginRenderPass(cb, pass);
+            gpuEndRenderPass(cb);
+        }
+        ctx.submit(kind, cb);
+        ctx.wait(kind);
+        gpuDestroyTexture(target);
+        gpuFree(ctx.device, targetMemory);
+    }
+
+    // Also counts the commands that wait for all before them, if the layer is there to see them.
+    void testFullBarriers(uint32_t deviceIndex, const QueuesLayerLog* log)
+    {
+        for (const char* value : { "0", "1" })
+        {
+            const bool on = *value == '1';
+            setenv("NGAPI_FULL_BARRIERS", value, 1);
+            auto device = gpuCreateDevice(deviceIndex);
+            unsetenv("NGAPI_FULL_BARRIERS");
+            {
+                Context ctx(device);
+                for (QUEUE kind : { QUEUE_GRAPHICS, QUEUE_COMPUTE, QUEUE_TRANSFER })
+                {
+                    if (log != nullptr)
+                    {
+                        const uint32_t least = kind == QUEUE_TRANSFER ? 3 : kind == QUEUE_COMPUTE ? 6
+                                                                                                  : 8;
+                        const uint32_t commandsBefore = log->commands;
+                        const uint32_t waitedBefore = log->waitForAll;
+                        recordAll(ctx, kind);
+                        const uint32_t commands = log->commands - commandsBefore;
+                        check(commands >= least && log->waitForAll - waitedBefore == (on ? commands : 0),
+                              "NGAPI_FULL_BARRIERS=" + std::string(value) + ": " + (on ? "every" : "no") + " command on a " + kindNames[kind] + " queue waits for all before it");
+                    }
+                    if (on)
+                    {
+                        testNoBarriers(ctx, kind);
+                    }
+                }
+            }
+            gpuDestroyDevice(device);
+        }
+    }
+#endif
 
     // What the library says no to, on every device: also where the queue could do it, as
     // it is the graphics queue for want of another.
@@ -628,6 +785,9 @@ namespace
         }
 #endif
         gpuDestroyDevice(device);
+#ifdef NGAPI_TEST_QUEUES_LAYER
+        testFullBarriers(deviceIndex, log);
+#endif
         test::endValidationCapture();
 #ifdef NGAPI_TEST_QUEUES_LAYER
         if (layer != nullptr)

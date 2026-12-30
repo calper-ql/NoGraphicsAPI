@@ -24,9 +24,11 @@ The library explains many mistakes itself, on `stderr` or
 [wherever you want](errors.md#messages).
 
 Set the environment variable `NGAPI_VALIDATION=1` to turn on Vulkan's validation
-layers. They report most mistakes, missing barriers excepted; add
-`VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true` to have those reported too. It makes
-everything much slower, so it is off by default.
+layers. They report most mistakes, but few missing barriers. It makes everything
+much slower, so it is off by default.
+
+`NGAPI_FULL_BARRIERS=1` helps to find out whether something is wrong because of a
+[missing barrier](synchronization.md#finding-a-missing-barrier).
 
 `NGAPI_MARKERS=1` turns on `gpuBeginMarker`, `gpuEndMarker` and `gpuInsertMarker`,
 which name parts of a frame in tools such as RenderDoc.
