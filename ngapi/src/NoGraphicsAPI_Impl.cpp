@@ -119,6 +119,20 @@ struct GpuBlendState_T
 {
     GpuBlendDesc desc;
 };
+// A part of a frame that has a name (gpuBeginMarker). The GPU writes both when it gets there, so after
+// a crash it was in one that has begun and not ended: see whereLost.
+struct PartMarks
+{
+    uint32_t begun;
+    uint32_t ended; // all of it is done
+};
+static constexpr uint32_t partsPerChunk = 128;
+static constexpr uint32_t noPart = UINT32_MAX;
+struct Part
+{
+    std::string name;
+    uint32_t outer = noPart; // the one it is in
+};
 // A command buffer with a pool of its own, so that recording needs no locks (Vulkan
 // command pools are externally synchronized, also while recording), and what its
 // commands need. Reset and used again, with all of it, once the GPU is done: making new
@@ -132,6 +146,10 @@ struct CommandPool
     VkEvent end = VK_NULL_HANDLE;        // set by the last command, if `setsEnd`: see takeFinished
     bool setsEnd = false;
     std::vector<std::shared_ptr<const NamedBytes>> heaps; // the texture heaps it uses: see isHeapInUse
+
+    std::vector<Part> parts; // the first partCount are in use; the rest only saves allocating strings again
+    uint32_t partCount = 0;
+    std::vector<PartMarks*> marks; // the parts', partsPerChunk in each; null if there was no memory
 };
 static constexpr uint32_t timestampsPerPool = 64;
 
@@ -207,6 +225,7 @@ struct GpuCommandBuffer_T
     };
     std::vector<Signal> signals;
     std::vector<void*> timestamps; // where gpuWriteTimestamp's go
+    uint32_t part = noPart;        // the innermost one that is open
 };
 struct GpuSemaphore_T
 {
@@ -1035,6 +1054,8 @@ struct VulkanDevice
     std::atomic<bool> saidLost = false;
     std::atomic<bool> driverNoticed = true; // that the device is lost, if it is: see askDriver
     bool tellsFaults = false;               // the device has VK_EXT_device_fault: see whyLost
+    bool marksParts = false;                // and VK_AMD_buffer_marker: see markPart
+    std::string whereLost;                  // for the message about that; not changed once `lost` is set
     VkSampler defaultSampler = VK_NULL_HANDLE;
     std::map<VkPipelineBindPoint, VkPipelineLayout> layout;
     VkDescriptorSetLayout textureSetLayout = VK_NULL_HANDLE;
@@ -1304,6 +1325,8 @@ struct VulkanDevice
         faultFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT;
         faultFeatures.deviceFault = VK_TRUE;
         vulkanDevice->tellsFaults = supportedFaults.deviceFault && vulkanDevice->physicalDevice.enable_extension_if_present(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+
+        vulkanDevice->marksParts = vulkanDevice->physicalDevice.enable_extension_if_present(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
 
         vulkanDevice->physicalDevice.features.shaderInt64 = VK_TRUE;
         vulkanDevice->physicalDevice.features.samplerAnisotropy = VK_TRUE; // static samplers can request anisotropy
@@ -1787,10 +1810,13 @@ struct VulkanDevice
 
     bool poolTake(MemoryPool& pool, MemoryBlock& block, uint64_t at, VkDeviceSize bytes, const char* name, Allocation* out, VkDeviceSize* offset)
     {
-        block.live[at] = { bytes, name != nullptr ? name : "" };
-        pool.stats.used += bytes;
-        pool.stats.peak = std::max(pool.stats.peak, pool.stats.used);
-        pool.stats.allocations++;
+        const std::string& named = (block.live[at] = { bytes, name != nullptr ? name : "" }).name;
+        if (!isLibrarys(named))
+        {
+            pool.stats.used += bytes;
+            pool.stats.peak = std::max(pool.stats.peak, pool.stats.used);
+            pool.stats.allocations++;
+        }
         *out = block.alloc;
         *offset = at;
         return true;
@@ -1891,8 +1917,11 @@ struct VulkanDevice
                 return false;
             }
             block.ranges.free(it->first, it->second.bytes);
-            pool.stats.used -= it->second.bytes;
-            pool.stats.allocations--;
+            if (!isLibrarys(it->second.name))
+            {
+                pool.stats.used -= it->second.bytes;
+                pool.stats.allocations--;
+            }
             block.freed.push_front({ pool.name, alloc.address + offset, 0, std::move(it->second) });
             block.freed.resize(std::min<size_t>(block.freed.size(), 64));
             block.live.erase(it);
@@ -2452,6 +2481,86 @@ struct VulkanDevice
     }
 };
 
+// The parts of a frame that the GPU was in when it crashed, or can have been in: a line to go with
+// the message. `taken` are command buffers that count as done, apart from those the queues still have.
+static std::string whereLost(VulkanDevice* vulkanDevice, const std::vector<CommandPool>& taken)
+{
+    if (!vulkanDevice->marksParts)
+    {
+        return "";
+    }
+    std::vector<const CommandPool*> pools; // in the order they were submitted, on each queue
+    for (const CommandPool& pool : taken)
+    {
+        pools.push_back(&pool);
+    }
+    for (const DeviceQueue& queue : vulkanDevice->queues)
+    {
+        for (const DeviceQueue::InUse& used : queue.inUse)
+        {
+            pools.push_back(&used.pool);
+        }
+    }
+
+    bool named = false;
+    std::vector<std::string> suspects;
+    for (const CommandPool* pool : pools)
+    {
+        named = named || pool->partCount > 0;
+        const auto isOpen = [&](uint32_t part)
+        {
+            const PartMarks* marks = pool->marks[part / partsPerChunk];
+            return marks != nullptr && marks[part % partsPerChunk].begun != 0 && marks[part % partsPerChunk].ended == 0;
+        };
+        std::vector<bool> hasOpen(pool->partCount); // an inner one, which says more
+        std::vector<std::string> open;
+        for (uint32_t part = pool->partCount; part-- > 0;)
+        {
+            if (!isOpen(part))
+            {
+                continue;
+            }
+            const uint32_t outer = pool->parts[part].outer;
+            if (outer != noPart)
+            {
+                hasOpen[outer] = true;
+            }
+            if (!hasOpen[part])
+            {
+                std::string path = pool->parts[part].name;
+                for (uint32_t out = outer; out != noPart; out = pool->parts[out].outer)
+                {
+                    path = pool->parts[out].name + " > " + path;
+                }
+                open.push_back("\"" + path + "\"");
+            }
+        }
+        for (; !open.empty(); open.pop_back())
+        {
+            if (std::find(suspects.begin(), suspects.end(), open.back()) == suspects.end())
+            {
+                suspects.push_back(open.back());
+            }
+        }
+    }
+    if (suspects.empty())
+    {
+        return named ? "\n  it was in no part of the frame that has a name" : "\n  name the parts of a frame with gpuBeginMarker to know which one it was in";
+    }
+    if (suspects.size() == 1)
+    {
+        return "\n  it was in " + suspects[0];
+    }
+    constexpr size_t MOST = 6;
+    std::string line = "\n  it was in one of these, which ran at the same time: " + suspects[0];
+    for (size_t i = 1; i < std::min(suspects.size(), MOST); i++)
+    {
+        line += (i + 1 == suspects.size() ? " or " : ", ") + suspects[i];
+    }
+    line += suspects.size() > MOST ? " or " + std::to_string(suspects.size() - MOST) + " more" : "";
+    return line + (vulkanDevice->fullBarriers ? "" : "\n  with NGAPI_FULL_BARRIERS=1 fewer run at once, so it may say which");
+}
+
 // Says what failed, and why. That the device is lost only once, as everything fails then.
 // Without submitMutex held.
 static void reportFailure(VulkanDevice* vulkanDevice, const char* what, VkResult result)
@@ -2469,6 +2578,7 @@ static void reportFailure(VulkanDevice* vulkanDevice, const char* what, VkResult
             if (!vulkanDevice->lost)
             {
                 vulkanDevice->dispatchTable.deviceWaitIdle();
+                vulkanDevice->whereLost = whereLost(vulkanDevice, {});
                 vulkanDevice->lost = true;
             }
         }
@@ -2476,7 +2586,7 @@ static void reportFailure(VulkanDevice* vulkanDevice, const char* what, VkResult
         {
             return;
         }
-        report("the device is lost: the GPU crashed or hung, and does no more work%s", vulkanDevice->whyLost().c_str());
+        report("the device is lost: the GPU crashed or hung, and does no more work%s", (vulkanDevice->whyLost() + vulkanDevice->whereLost).c_str());
     }
 }
 
@@ -4087,6 +4197,7 @@ static void recycleCommandPools(VulkanDevice* vulkanDevice, DeviceQueue* queue, 
         vulkanDevice->dispatchTable.resetCommandPool(pool.pool, 0);
         pool.setsEnd = false;
         pool.heaps.clear();
+        pool.partCount = 0;
     }
     std::lock_guard lock(vulkanDevice->poolFreeListMutex);
     std::move(pools.begin(), pools.end(), std::back_inserter(queue->freePools));
@@ -4222,6 +4333,7 @@ static std::vector<CommandPool> takeFinished(VulkanDevice* vulkanDevice, DeviceQ
         // As in reportFailure. Before the driver is asked: one that knows of the loss doesn't wait.
         vulkanDevice->dispatchTable.deviceWaitIdle();
         askDriver(vulkanDevice, queue);
+        vulkanDevice->whereLost = whereLost(vulkanDevice, pools);
         vulkanDevice->lost = true;
     }
     return pools;
@@ -4452,11 +4564,69 @@ static VkResult setUpTextures(VulkanDevice* vulkanDevice, DeviceQueue* queue, bo
     return VK_SUCCESS;
 }
 
+// Has the GPU write that it got to the part's begin or, once all in it is done, to its end.
+static void markPart(GpuCommandBuffer cb, uint32_t part, bool end)
+{
+    VulkanDevice* vulkanDevice = cb->device->vulkanDevice;
+    PartMarks* chunk = cb->pool.marks[part / partsPerChunk];
+    if (chunk == nullptr)
+    {
+        return;
+    }
+    PartMarks& marks = chunk[part % partsPerChunk];
+    uint32_t& mark = end ? marks.ended : marks.begun;
+    const Allocation memory = vulkanDevice->findAllocation(&mark);
+    vulkanDevice->dispatchTable.cmdWriteBufferMarker2AMD(
+        cb->commandBuffer, end ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+        memory.buffer, reinterpret_cast<uint8_t*>(&mark) - static_cast<uint8_t*>(memory.ptr), 1);
+}
+
+static void beginPart(GpuCommandBuffer cb, const char* name)
+{
+    CommandPool& pool = cb->pool;
+    const uint32_t part = pool.partCount++;
+    if (part == pool.parts.size())
+    {
+        pool.parts.emplace_back();
+    }
+    pool.parts[part].name = name != nullptr ? name : "";
+    pool.parts[part].outer = cb->part;
+    if (part / partsPerChunk == pool.marks.size())
+    {
+        pool.marks.push_back(nullptr);
+    }
+    PartMarks*& chunk = pool.marks[part / partsPerChunk];
+    if (part % partsPerChunk == 0 && chunk == nullptr)
+    {
+        // The CPU's memory: what is in the GPU's own can be gone after a crash.
+        chunk = static_cast<PartMarks*>(gpuMallocHidden(cb->device->vulkanDevice, partsPerChunk * sizeof(PartMarks), alignof(PartMarks), MEMORY_READBACK));
+    }
+    if (chunk != nullptr)
+    {
+        chunk[part % partsPerChunk] = {}; // the last use's are still there
+    }
+    cb->part = part;
+    markPart(cb, part, false);
+}
+
+static void endPart(GpuCommandBuffer cb)
+{
+    if (cb->part != noPart)
+    {
+        markPart(cb, cb->part, true);
+        cb->part = cb->pool.parts[cb->part].outer;
+    }
+}
+
 // What comes after the last command: gpuSignalAfter's events are reset, to be used again,
 // gpuWriteTimestamp's times written where they go, and the event set that says the GPU got here.
 static VkResult endRecording(GpuCommandBuffer cb)
 {
     VulkanDevice* vulkanDevice = cb->device->vulkanDevice;
+    while (cb->part != noPart) // that the app didn't end, or does in the next command buffer
+    {
+        endPart(cb);
+    }
     for (const auto& signal : cb->signals)
     {
         if (signal.event != VK_NULL_HANDLE)
@@ -5325,6 +5495,11 @@ void gpuWriteTimestamp(GpuCommandBuffer cb, void* ptrGpu)
 void gpuBeginMarker(GpuCommandBuffer cb, const char* name, float3 color)
 {
     VulkanDevice* vulkanDevice = cb->device->vulkanDevice;
+    if (vulkanDevice->marksParts)
+    {
+        fullBarrier(cb); // or with NGAPI_FULL_BARRIERS it would begin before what that waits for has ended
+        beginPart(cb, name);
+    }
     if (vulkanDevice->cmdBeginDebugUtilsLabel == nullptr)
     {
         return;
@@ -5344,6 +5519,7 @@ void gpuBeginMarker(GpuCommandBuffer cb, const char* name, float3 color)
 void gpuEndMarker(GpuCommandBuffer cb)
 {
     VulkanDevice* vulkanDevice = cb->device->vulkanDevice;
+    endPart(cb);
     if (vulkanDevice->cmdEndDebugUtilsLabel == nullptr)
     {
         return;

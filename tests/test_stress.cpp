@@ -360,6 +360,7 @@ namespace
             }
 
             const GpuCommandBuffer commandBuffer = gpuStartCommandRecording(queue);
+            gpuBeginMarker(commandBuffer, "streaming"); // to the end
             std::vector<Streamed> batch(1 + pick(random, 4));
             std::vector<void*> staging;
             for (Streamed& streamed : batch)
@@ -507,6 +508,7 @@ namespace
             const GpuCommandBuffer commandBuffer = gpuStartCommandRecording(queue);
             gpuSetActiveTextureHeapPtr(commandBuffer, toGpu(heap.entries));
             gpuBarrier(commandBuffer, STAGE_COMPUTE, STAGE_COMPUTE); // for the step before
+            gpuBeginMarker(commandBuffer, "simulation");
             gpuSetPipeline(commandBuffer, pipeline);
             gpuDispatch(commandBuffer, toGpu(&data->simulate[0]), { STRESS_STATE / 64, 1, 1 });
             const bool split = pick(random, 2) == 0;
@@ -514,8 +516,10 @@ namespace
             {
                 gpuSignalAfter(commandBuffer, STAGE_COMPUTE, simulation.between, step, SIGNAL_ATOMIC_MAX);
             }
+            gpuBeginMarker(commandBuffer, "paint");
             gpuSetPipeline(commandBuffer, paint);
             gpuDispatch(commandBuffer, toGpu(&data->paint), { STRESS_IMAGE / 8, STRESS_IMAGE / 8, 1 });
+            gpuEndMarker(commandBuffer);
             if (split)
             {
                 gpuWaitBefore(commandBuffer, STAGE_COMPUTE, simulation.between, step, OP_GREATER_EQUAL);
@@ -526,6 +530,7 @@ namespace
             }
             gpuSetPipeline(commandBuffer, pipeline);
             gpuDispatch(commandBuffer, toGpu(&data->simulate[1]), { STRESS_STATE / 64, 1, 1 });
+            gpuEndMarker(commandBuffer);
 
             std::lock_guard lock(simulation.mutex);
             if (simulation.shownBy[slot] != 0 && gpuWaitSemaphore(queue, frameSemaphore, simulation.shownBy[slot]) != RESULT_SUCCESS)
@@ -667,11 +672,13 @@ namespace
         gpuBarrier(commandBuffer, STAGE_RASTER_COLOR_OUT, STAGE_RASTER_COLOR_OUT, HAZARD_DEPTH_STENCIL);
         gpuSetActiveTextureHeapPtr(commandBuffer, toGpu(heap.entries));
         const LOAD_OP loadOp = worker == 0 ? LOAD_OP_CLEAR : LOAD_OP_LOAD;
+        gpuBeginMarker(commandBuffer, "tiles");
         gpuBeginRenderPass(commandBuffer, { .color = { { .texture = targets.color, .loadOp = loadOp, .clearColor = { 0, 0, 0, 0 } } }, .depth = { .texture = targets.depth, .loadOp = loadOp } });
         gpuSetPipeline(commandBuffer, pipeline);
         gpuSetDepthStencilState(commandBuffer, depthTest);
         for (uint32_t row = first; row < end && !textures.empty(); row++)
         {
+            gpuBeginMarker(commandBuffer, "row");
             gpuSetScissor(commandBuffer, { .offset = { 0, row * STRESS_TILE }, .size = { frame.size.x, STRESS_TILE } });
             const uint32_t before = pick(random, 2);
             for (uint32_t behind : { before, 1 - before })
@@ -679,8 +686,10 @@ namespace
                 StressTile* tiles = data + ((row - first) * 2 + behind) * count.x;
                 gpuDrawIndexedInstanced(commandBuffer, toGpu(const_cast<RectData*>(rects + behind)), toGpu(tiles), toGpu(const_cast<uint32_t*>(quad)), 6, 1);
             }
+            gpuEndMarker(commandBuffer);
         }
         gpuEndRenderPass(commandBuffer);
+        gpuEndMarker(commandBuffer);
         return commandBuffer;
     }
 
@@ -1000,10 +1009,12 @@ namespace
             gpuSetActiveTextureHeapPtr(last, toGpu(heap.entries));
             gpuBarrier(last, STAGE_TRANSFER, STAGE_COMPUTE); // the last frame copies the result
             gpuBarrier(last, STAGE_RASTER_COLOR_OUT, STAGE_COMPUTE);
+            gpuBeginMarker(last, "post");
             gpuSetPipeline(last, postPipeline);
             gpuDispatch(last, toGpu(frame.post), { (size.x + 7) / 8, (size.y + 7) / 8, 1 });
             gpuBarrier(last, STAGE_COMPUTE, STAGE_TRANSFER);
             gpuCopyFromTexture(last, toGpu(frame.pixels), targets.post);
+            gpuEndMarker(last);
             if (swapchain != nullptr)
             {
                 if (pick(random, 300) == 0) // another setting
@@ -1186,13 +1197,7 @@ int main(int argc, char** argv)
     vertexIR = loadIR(shaders + "RectVertex.spv");
     pixelIR = loadIR(shaders + "StressPixel.spv");
 
-    // The library allocates memory of its own too.
     const char* const memoryNames[] = { "MEMORY_DEFAULT", "MEMORY_GPU", "MEMORY_READBACK" };
-    GpuMemoryStats before[3];
-    for (int memory = 0; memory < 3; memory++)
-    {
-        before[memory] = gpuMemoryStats(device, static_cast<MEMORY>(memory));
-    }
     gpuSetProfileHooks(onBegin, onEnd);
     run(options);
     gpuSetProfileHooks(nullptr, nullptr);
@@ -1202,9 +1207,9 @@ int main(int argc, char** argv)
         const GpuMemoryStats after = gpuMemoryStats(device, static_cast<MEMORY>(memory));
         std::printf("  %-15s %4.0f MB used at most, in %llu blocks of %.0f MB\n", memoryNames[memory], double(after.peak) / (1 << 20),
                     static_cast<unsigned long long>(after.blocks), double(after.reserved) / (1 << 20));
-        if (after.used != before[memory].used || after.allocations != before[memory].allocations)
+        if (after.used != 0 || after.allocations != 0)
         {
-            fail(std::string(memoryNames[memory]) + ": " + std::to_string(after.used - before[memory].used) + " bytes are still in use");
+            fail(std::string(memoryNames[memory]) + ": " + std::to_string(after.used) + " bytes are still in use");
         }
     }
     for (const auto& [name, those] : calls)

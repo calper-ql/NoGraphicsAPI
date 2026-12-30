@@ -2,10 +2,13 @@
 // freeze for a while, or stay black. Nothing runs this by itself, and it does nothing without being
 // told how and on which GPU:
 //
-//   crash --device N HOW
+//   crash --device N HOW [--overlap] [--compute]
+//
+// The bad work is a named part of a frame, with good ones before and after it.
 //
 // On lavapipe the GPU is this process, which crashes then, or never ends.
 #include "Utilities.h" // loadIR
+#include "shaders/Commands.h"
 #include "shaders/Crash.h"
 #include "shaders/HeapProbe.h"
 
@@ -30,17 +33,18 @@ namespace
         { "cpu-address", "reads at an address that is the CPU's", "in or near ... \"particles\" ..., but at the CPU's address" },
         { "past-end", "reads past the end of a large buffer, further and further", "about ... past the end of \"large buffer\"" },
         { "heap-index", "loads a texture at an index far outside of the heap", "about ... past the end of \"texture heap\", or of the library's copy of a texture heap" },
+        { "pixel", "reads through a null pointer in a pixel shader, inside a render pass", "it read 0x0 to 0xfff: a null pointer, or close to one" },
         { "loop", "runs a shader that never ends", "the driver knows of no bad address" },
     };
 
     int usage()
     {
-        std::printf("crash --device N HOW: crashes that GPU. The screen can freeze, so save your work first.\n\nHOW is one of\n");
+        std::printf("crash --device N HOW [--overlap] [--compute]: crashes that GPU. The screen can freeze, so save your work first.\n\nHOW is one of\n");
         for (const How& how : hows)
         {
             std::printf("  %-12s %s\n", how.name, how.what);
         }
-        std::printf("\nand N one of\n");
+        std::printf("\n--overlap: the parts before and after it take long, and nothing waits for them\n--compute: on a compute queue\n\nand N one of\n");
         for (uint32_t i = 0; i < gpuDeviceCount(); i++)
         {
             std::printf("  %-12u %s\n", i, gpuDeviceDesc(i).name);
@@ -58,7 +62,7 @@ namespace
     struct Gpu
     {
         GpuDevice device;
-        GpuQueue queue = gpuCreateQueue(device);
+        GpuQueue queue;
         GpuSemaphore semaphore = gpuCreateSemaphore(device, 0);
         uint64_t submitted = 0;
 
@@ -100,28 +104,37 @@ int main(int argc, char** argv)
 {
     const How* how = nullptr;
     int device = -1;
+    bool overlap = false;
+    bool compute = false;
     for (int i = 1; i < argc; i++)
     {
         if (std::strcmp(argv[i], "--device") == 0 && i + 1 < argc)
         {
             device = std::atoi(argv[++i]);
         }
+        overlap = overlap || std::strcmp(argv[i], "--overlap") == 0;
+        compute = compute || std::strcmp(argv[i], "--compute") == 0;
         for (const How& each : hows)
         {
             how = std::strcmp(argv[i], each.name) == 0 ? &each : how;
         }
     }
     gpuCreateInstance();
-    if (how == nullptr || device < 0 || device >= static_cast<int>(gpuDeviceCount()))
+    const bool inPass = how != nullptr && std::strcmp(how->name, "pixel") == 0;
+    if (how == nullptr || device < 0 || device >= static_cast<int>(gpuDeviceCount()) || (inPass && (overlap || compute)))
     {
         return usage();
     }
-    std::printf("crash: %s %s\ncrash: the message should have: %s\n", gpuDeviceDesc(device).name, how->what, how->message);
+    std::printf("crash: %s %s\ncrash: the message should have: %s\ncrash: and where it has VK_AMD_buffer_marker: %s\n", gpuDeviceDesc(device).name, how->what, how->message,
+                overlap  ? "it was in one of these, which ran at the same time: ... \"frame > the bad one\" ..."
+                : inPass ? "it was in ... \"frame > pass > the bad one\" ..., or one of these with that"
+                         : "it was in \"frame > the bad one\"");
     std::fflush(stdout);
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     gpuSetMessageHook(onMessage);
 
     Gpu gpu = { gpuCreateDevice(device) };
+    gpu.queue = gpuCreateQueue(gpu.device, compute ? QUEUE_COMPUTE : QUEUE_GRAPHICS);
     const std::string name = how->name;
     const std::string shaders = NGAPI_TEST_SHADER_DIR "/tests/";
     auto ir = loadIR(shaders + (name == "heap-index" ? "HeapProbe.spv" : "Crash.spv"));
@@ -131,11 +144,43 @@ int main(int argc, char** argv)
     auto data = static_cast<CrashData*>(gpuMalloc(gpu.device, sizeof(CrashData), MEMORY_DEFAULT, "data"));
     *data = { nullptr, static_cast<uint32_t*>(gpuHostToDevicePointer(gpu.device, result)) };
     void* dataGpu = gpuHostToDevicePointer(gpu.device, data);
-    const auto dispatch = [&](GpuPipeline pipeline, void* pointer)
+
+    // What the good parts do: read what they may, or take long.
+    auto crashIR = loadIR(shaders + "Crash.spv");
+    auto goodPipeline = gpuCreateComputePipeline(gpu.device, crashIR, overlap ? "takesLong" : "readPointer");
+    auto good = static_cast<CrashData*>(gpuMalloc(gpu.device, sizeof(CrashData) + 32, MEMORY_DEFAULT, "good data"));
+    std::memset(good, 0, sizeof(CrashData) + 32);
+    auto goodGpu = static_cast<CrashData*>(gpuHostToDevicePointer(gpu.device, good));
+    *good = { reinterpret_cast<uint32_t*>(goodGpu + 1), reinterpret_cast<uint32_t*>(goodGpu + 1) + 4 };
+    const auto part = [](GpuCommandBuffer cb, const char* name, const auto& record)
+    {
+        gpuBeginMarker(cb, name);
+        record();
+        gpuEndMarker(cb);
+    };
+    const auto dispatch = [&](GpuPipeline pipeline, void* pointer, void* heap = nullptr)
     {
         auto cb = gpuStartCommandRecording(gpu.queue);
-        gpuSetPipeline(cb, pipeline);
-        gpuDispatch(cb, pointer, { 1, 1, 1 });
+        if (heap != nullptr)
+        {
+            gpuSetActiveTextureHeapPtr(cb, heap);
+        }
+        const auto run = [&](const char* name, GpuPipeline with, void* data)
+        {
+            part(cb, name, [&]
+                 {
+                     gpuSetPipeline(cb, with);
+                     gpuDispatch(cb, data, { 1, 1, 1 }); });
+            if (!overlap)
+            {
+                gpuBarrier(cb, STAGE_COMPUTE, STAGE_COMPUTE);
+            }
+        };
+        part(cb, "frame", [&]
+             {
+                 run("before", goodPipeline, goodGpu);
+                 run("the bad one", pipeline, pointer);
+                 run("after", goodPipeline, goodGpu); });
         return cb;
     };
 
@@ -147,12 +192,47 @@ int main(int argc, char** argv)
         memory = gpuMalloc(gpu.device, 1024 * sizeof(GpuTextureDescriptor), MEMORY_DESCRIPTOR, "texture heap");
         auto probe = static_cast<HeapProbeData*>(gpuMalloc(gpu.device, sizeof(HeapProbeData), MEMORY_DEFAULT, "probe"));
         *probe = { static_cast<float4*>(gpuHostToDevicePointer(gpu.device, result)), 1u << 20 };
-        auto cb = gpuStartCommandRecording(gpu.queue);
-        gpuSetActiveTextureHeapPtr(cb, gpuHostToDevicePointer(gpu.device, memory));
-        gpuSetPipeline(cb, pipeline);
-        gpuDispatch(cb, gpuHostToDevicePointer(gpu.device, probe), { 1, 1, 1 });
-        gpu.run(cb);
+        gpu.run(dispatch(pipeline, gpuHostToDevicePointer(gpu.device, probe), gpuHostToDevicePointer(gpu.device, memory)));
         gpuFree(gpu.device, probe);
+    }
+    else if (inPass)
+    {
+        ColorTarget target = { .format = FORMAT_RGBA8_UNORM };
+        auto vertexIR = loadIR(shaders + "RectVertex.spv");
+        auto pixelIR = loadIR(shaders + "CrashPixel.spv");
+        pipeline = gpuCreateGraphicsPipeline(gpu.device, vertexIR, pixelIR, { .colorTargets = Span<ColorTarget>(&target, 1) });
+        const GpuTextureDesc desc = { .dimensions = { 256, 256 }, .format = FORMAT_RGBA8_UNORM, .usage = USAGE_COLOR_ATTACHMENT };
+        const GpuTextureSizeAlign size = gpuTextureSizeAlign(gpu.device, desc);
+        memory = gpuMalloc(gpu.device, size.size, size.align, MEMORY_GPU, "target");
+        GpuTexture texture = gpuCreateTexture(gpu.device, desc, memory);
+        // Beside each other: a GPU can leave out what is drawn over.
+        struct Rects
+        {
+            RectData rects[3] = { { .rect = { -1, -1, -0.4f, 1 } }, { .rect = { -0.3f, -1, 0.3f, 1 } }, { .rect = { 0.4f, -1, 1, 1 } } };
+            uint32_t indices[6] = { 0, 1, 2, 2, 1, 3 };
+        };
+        auto rects = static_cast<Rects*>(gpuMalloc(gpu.device, sizeof(Rects), MEMORY_DEFAULT, "rectangles"));
+        *rects = {};
+        auto rectsGpu = static_cast<Rects*>(gpuHostToDevicePointer(gpu.device, rects));
+        auto cb = gpuStartCommandRecording(gpu.queue);
+        const auto draw = [&](const char* name, uint32_t rect, void* pixelData)
+        {
+            part(cb, name, [&]
+                 { gpuDrawIndexedInstanced(cb, &rectsGpu->rects[rect], pixelData, rectsGpu->indices, 6, 1); });
+        };
+        part(cb, "frame", [&]
+             {
+                 gpuBeginRenderPass(cb, { .color = { { texture } } });
+                 part(cb, "pass", [&]
+                      {
+                          gpuSetPipeline(cb, pipeline);
+                          draw("before", 0, goodGpu);
+                          draw("the bad one", 1, dataGpu);
+                          draw("after", 2, goodGpu); });
+                 gpuEndRenderPass(cb); });
+        gpu.run(cb);
+        gpuDestroyTexture(texture);
+        gpuFree(gpu.device, rects);
     }
     else if (name == "past-end")
     {
@@ -185,6 +265,8 @@ int main(int argc, char** argv)
     }
 
     gpuFree(gpu.device, memory);
+    gpuFree(gpu.device, good);
+    gpuFreePipeline(goodPipeline);
     gpuFree(gpu.device, data);
     gpuFree(gpu.device, result);
     gpuFreePipeline(pipeline);

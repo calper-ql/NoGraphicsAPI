@@ -76,6 +76,7 @@ where the GPU went wrong, if the driver can tell (`VK_EXT_device_fault`):
 ```
 NoGraphicsAPI: the device is lost: the GPU crashed or hung, and does no more work
   it read 0x0 to 0xfff: a null pointer, or close to one
+  it was in "frame > lighting"
 ```
 
 Drivers may only know roughly where the address is, on AMD's to 4 KB, so there can
@@ -97,6 +98,22 @@ be two: the first and the last it can be. After them comes
 - The one it names is the nearest, which needn't be the one that was meant. An
   index that is only a bit too large seldom crashes the GPU: it reads the next
   allocation, as they come from large blocks.
+
+The last line has the part of the frame that the GPU was in, if parts have names:
+
+```cpp
+gpuBeginMarker(commandBuffer, "lighting");
+gpuSetPipeline(commandBuffer, pipeline);
+gpuDispatch(commandBuffer, dataGpu, { 64, 64, 1 });
+gpuEndMarker(commandBuffer);
+```
+
+- Parts can have others inside, and end with their command buffer at the latest.
+- A GPU works on several parts at the same time. Then the message lists all that it
+  had begun and not finished. With the environment variable `NGAPI_FULL_BARRIERS=1`
+  fewer run at once, so it may say which one it was.
+- This needs `VK_AMD_buffer_marker`, which AMD's GPUs have. Without it, the line is
+  left out.
 
 Nothing runs on the GPU any more by then, also on other queues. To go on, destroy
 everything that was made with the device, and the device, and create it all again.

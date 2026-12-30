@@ -633,7 +633,7 @@ void* gpuHostToDevicePointer(GpuDevice device, void* ptr);
 struct GpuMemoryStats
 {
     uint64_t reserved = 0;    // bytes in the pool's blocks
-    uint64_t used = 0;        // bytes handed out
+    uint64_t used = 0;        // bytes handed out, not counting the library's own few
     uint64_t peak = 0;        // the most handed out at once
     uint64_t allocations = 0; // ranges handed out
     uint64_t blocks = 0;
@@ -734,7 +734,9 @@ void gpuWaitBefore(GpuCommandBuffer cb, STAGE after, void* ptrGpu, uint64_t valu
 // command buffer is done. Outside render passes, and not on a transfer queue.
 void gpuWriteTimestamp(GpuCommandBuffer cb, void* ptrGpu);
 
-// No-ops unless the NGAPI_MARKERS environment variable is set at device creation
+// Names for parts of a frame, which can have others inside. If the GPU crashes, the message has those of
+// the parts it was in, on devices with VK_AMD_buffer_marker. For debuggers, as RenderDoc, set the
+// NGAPI_MARKERS environment variable. gpuInsertMarker is only for them.
 void gpuBeginMarker(GpuCommandBuffer cb, const char* name, float3 color = { 1.f, 1.f, 1.f });
 void gpuEndMarker(GpuCommandBuffer cb);
 void gpuInsertMarker(GpuCommandBuffer cb, const char* name, float3 color = { 1.f, 1.f, 1.f });

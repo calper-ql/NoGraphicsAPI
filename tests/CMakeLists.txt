@@ -102,7 +102,7 @@ if(NGAPI_BUILD_SAMPLES)
     if(UNIX AND NOT APPLE)
         add_test_layer(faults_layer "Calls that fail when a test says so")
         add_render_test(test_errors test_errors.cpp samples/common) # no golden
-        add_dependencies(test_errors faults_layer)
+        add_dependencies(test_errors faults_layer queues_layer)
         target_link_libraries(test_errors PRIVATE ngapi-platform ${CMAKE_DL_LIBS})
         target_compile_definitions(test_errors PRIVATE
             NGAPI_TEST_FAULTS_LAYER="$<TARGET_FILE:faults_layer>"

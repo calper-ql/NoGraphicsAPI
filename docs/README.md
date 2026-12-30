@@ -30,5 +30,6 @@ much slower, so it is off by default.
 `NGAPI_FULL_BARRIERS=1` helps to find out whether something is wrong because of a
 [missing barrier](synchronization.md#finding-a-missing-barrier).
 
-`NGAPI_MARKERS=1` turns on `gpuBeginMarker`, `gpuEndMarker` and `gpuInsertMarker`,
-which name parts of a frame in tools such as RenderDoc.
+`NGAPI_MARKERS=1` shows the names from `gpuBeginMarker` and `gpuInsertMarker` in
+tools such as RenderDoc. After a crash of the GPU, the message has those of
+`gpuBeginMarker` [without it too](errors.md#when-the-gpu-is-gone).

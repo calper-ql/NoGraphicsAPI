@@ -21,7 +21,15 @@ namespace
     VkDevice theDevice = VK_NULL_HANDLE;
     std::mutex memorySizesMutex;
     std::map<VkDeviceMemory, VkDeviceSize> memorySizes; // for `faults.memoryLeft`
-    bool tellsFaults = false;                           // theDevice was created with VK_EXT_device_fault and its feature
+    struct Mark
+    {
+        uint32_t* at;
+        uint32_t value;
+        bool start; // or else the end
+    };
+    std::mutex marksMutex;
+    std::map<VkCommandBuffer, std::vector<Mark>> marks;
+    bool tellsFaults = false; // theDevice was created with VK_EXT_device_fault and its feature
 
     template <typename Function>
     Function nextInstance(const char* name)
@@ -81,6 +89,12 @@ namespace
         std::vector<const char*> extensions(info->ppEnabledExtensionNames, info->ppEnabledExtensionNames + info->enabledExtensionCount);
         VkBaseOutStructure* before = nullptr;
         VkBaseOutStructure* removed = nullptr;
+        if (faults.bufferMarkers)
+        {
+            std::erase_if(extensions, [](const char* extension)
+                          { return std::strcmp(extension, VK_AMD_BUFFER_MARKER_EXTENSION_NAME) == 0; });
+        }
+        const size_t withFaults = extensions.size();
         if (faults.faultExtension)
         {
             std::erase_if(extensions, [](const char* extension)
@@ -91,7 +105,7 @@ namespace
                 before = before->pNext;
             }
             removed = before->pNext;
-            tellsFaults = extensions.size() < info->enabledExtensionCount && removed != nullptr &&
+            tellsFaults = extensions.size() < withFaults && removed != nullptr &&
                           reinterpret_cast<VkPhysicalDeviceFaultFeaturesEXT*>(removed)->deviceFault;
             before->pNext = removed != nullptr ? removed->pNext : nullptr;
         }
@@ -162,7 +176,7 @@ namespace
     VKAPI_ATTR VkResult VKAPI_CALL deviceExtensions(VkPhysicalDevice device, const char* layer, uint32_t* count, VkExtensionProperties* properties)
     {
         const auto next = nextInstance<PFN_vkEnumerateDeviceExtensionProperties>("vkEnumerateDeviceExtensionProperties");
-        if (layer != nullptr || (faults.missingExtension == nullptr && !faults.faultExtension))
+        if (layer != nullptr || (faults.missingExtension == nullptr && !faults.faultExtension && !faults.bufferMarkers))
         {
             return next(device, layer, count, properties);
         }
@@ -175,6 +189,10 @@ namespace
         if (faults.faultExtension)
         {
             all.push_back({ VK_EXT_DEVICE_FAULT_EXTENSION_NAME, VK_EXT_DEVICE_FAULT_SPEC_VERSION });
+        }
+        if (faults.bufferMarkers)
+        {
+            all.push_back({ VK_AMD_BUFFER_MARKER_EXTENSION_NAME, VK_AMD_BUFFER_MARKER_SPEC_VERSION });
         }
         const uint32_t kept = static_cast<uint32_t>(all.size());
         *count = properties != nullptr ? std::min(*count, kept) : kept;
@@ -350,11 +368,48 @@ namespace
 
     VKAPI_ATTR VkResult VKAPI_CALL beginCommandBuffer(VkCommandBuffer commandBuffer, const VkCommandBufferBeginInfo* info)
     {
+        {
+            std::lock_guard lock(marksMutex);
+            marks.erase(commandBuffer);
+        }
         return faults.beginCommandBuffer != VK_SUCCESS ? faults.beginCommandBuffer : nextDevice<PFN_vkBeginCommandBuffer>("vkBeginCommandBuffer")(commandBuffer, info);
+    }
+
+    VKAPI_ATTR void VKAPI_CALL cmdPipelineBarrier2(VkCommandBuffer commandBuffer, const VkDependencyInfo* info)
+    {
+        faults.barriers++;
+        nextDevice<PFN_vkCmdPipelineBarrier2>("vkCmdPipelineBarrier2")(commandBuffer, info);
+    }
+
+    VKAPI_ATTR void VKAPI_CALL cmdWriteBufferMarker2(VkCommandBuffer commandBuffer, VkPipelineStageFlags2 stage, VkBuffer buffer, VkDeviceSize offset, uint32_t value)
+    {
+        VkBufferDeviceAddressInfo info = {};
+        info.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+        info.buffer = buffer;
+        const VkDeviceAddress address = nextDevice<PFN_vkGetBufferDeviceAddress>("vkGetBufferDeviceAddress")(theDevice, &info); // on lavapipe the CPU's
+        std::lock_guard lock(marksMutex);
+        marks[commandBuffer].push_back({ reinterpret_cast<uint32_t*>(address + offset), value, stage == VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT });
     }
 
     VKAPI_ATTR VkResult VKAPI_CALL queueSubmit2(VkQueue queue, uint32_t count, const VkSubmitInfo2* infos, VkFence fence)
     {
+        // Also when it fails: that is told late, of work that was running.
+        for (uint32_t i = 0; i < count && faults.bufferMarkers; i++)
+        {
+            std::lock_guard lock(marksMutex);
+            for (uint32_t j = 0; j < infos[i].commandBufferInfoCount; j++)
+            {
+                for (const Mark& mark : marks[infos[i].pCommandBufferInfos[j].commandBuffer])
+                {
+                    uint32_t& left = mark.start ? faults.startsLeft : faults.endsLeft;
+                    if (left > 0)
+                    {
+                        *mark.at = mark.value;
+                        left -= left != UINT32_MAX ? 1 : 0;
+                    }
+                }
+            }
+        }
         return faults.queueSubmit != VK_SUCCESS ? faults.queueSubmit : nextDevice<PFN_vkQueueSubmit2>("vkQueueSubmit2")(queue, count, infos, fence);
     }
 
@@ -368,6 +423,13 @@ namespace
     VKAPI_ATTR VkResult VKAPI_CALL waitSemaphores(VkDevice device, const VkSemaphoreWaitInfo* info, uint64_t timeout)
     {
         return faults.waitSemaphores != VK_SUCCESS ? faults.waitSemaphores : nextDevice<PFN_vkWaitSemaphores>("vkWaitSemaphores")(device, info, timeout);
+    }
+
+    VKAPI_ATTR VkResult VKAPI_CALL semaphoreValue(VkDevice device, VkSemaphore semaphore, uint64_t* value)
+    {
+        const VkResult result = nextDevice<PFN_vkGetSemaphoreCounterValue>("vkGetSemaphoreCounterValue")(device, semaphore, value);
+        *value = faults.nothingDone ? 0 : *value;
+        return result;
     }
 
     VKAPI_ATTR void VKAPI_CALL cmdSetEvent(VkCommandBuffer commandBuffer, VkEvent event, VkPipelineStageFlags stages)
@@ -429,9 +491,13 @@ namespace
         { "vkCreateCommandPool", any(&createCommandPool) },
         { "vkAllocateCommandBuffers", any(&allocateCommandBuffers) },
         { "vkBeginCommandBuffer", any(&beginCommandBuffer) },
+        { "vkCmdPipelineBarrier2", any(&cmdPipelineBarrier2) },
+        { "vkCmdWriteBufferMarker2AMD", any(&cmdWriteBufferMarker2) },
         { "vkQueueSubmit2", any(&queueSubmit2) },
         { "vkQueueSubmit2KHR", any(&queueSubmit2) },
         { "vkQueuePresentKHR", any(&queuePresent) },
+        { "vkGetSemaphoreCounterValue", any(&semaphoreValue) },
+        { "vkGetSemaphoreCounterValueKHR", any(&semaphoreValue) },
         { "vkWaitSemaphores", any(&waitSemaphores) },
         { "vkWaitSemaphoresKHR", any(&waitSemaphores) },
         { "vkCmdSetEvent", any(&cmdSetEvent) },
