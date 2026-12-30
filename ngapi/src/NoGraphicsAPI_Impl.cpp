@@ -3,6 +3,7 @@
 #include "VkBootstrap.h"
 
 #include "Config.h"
+#include "DeviceFault.h"
 #include "PatchDescriptors.h"
 #include "PatchDescriptorsSpv.h"
 #include "RangeAllocator.h"
@@ -853,6 +854,7 @@ struct VulkanInstance
     std::vector<GpuDeviceDesc> deviceDescs;
     bool windowing = false; // has the surface extensions; false on a headless host
     bool saidNoDevices = false;
+    bool mayAskForReports = true; // with VK_KHR_device_fault: an older validation layer would complain about it
 
     // The devices the API can run on, in gpuCreateDevice's index order.
     auto selectDevices() const
@@ -978,6 +980,16 @@ struct VulkanInstance
         // ~10us per recorded command, which both serializes multithreaded
         // recording and dominates single-threaded recording time.
         const bool enableValidation = isOn("NGAPI_VALIDATION");
+        if (enableValidation && systemInfoRet.has_value())
+        {
+            for (const VkLayerProperties& layer : systemInfoRet->available_layers)
+            {
+                if (std::strcmp(layer.layerName, "VK_LAYER_KHRONOS_validation") == 0)
+                {
+                    inst->mayAskForReports = layer.specVersion >= DEVICE_FAULT_SINCE;
+                }
+            }
+        }
 
         auto instanceRet = instanceBuilder
                                .request_validation_layers(enableValidation)
@@ -1060,10 +1072,12 @@ struct VulkanDevice
     std::vector<VkSemaphore> acquireFreeList;
     std::atomic<bool> lost = false;
     std::atomic<bool> saidLost = false;
-    std::atomic<bool> driverNoticed = true; // that the device is lost, if it is: see askDriver
-    bool tellsFaults = false;               // the device has VK_EXT_device_fault: see whyLost
-    bool marksParts = false;                // and VK_AMD_buffer_marker: see mark
-    std::string whereLost;                  // for the message about that; not changed once `lost` is set
+    std::atomic<bool> driverNoticed = true; // that the device is lost, if it is: see haveDriverNotice
+    // For whyLost: the device has VK_KHR_device_fault, or else VK_EXT_device_fault.
+    PFN_vkGetDeviceFaultReportsKHR getDeviceFaultReports = nullptr;
+    bool tellsFaults = false;
+    bool marksParts = false; // the device has VK_AMD_buffer_marker: see mark
+    std::string whereLost;   // for the message about that; not changed once `lost` is set
     VkSampler defaultSampler = VK_NULL_HANDLE;
     std::map<VkPipelineBindPoint, VkPipelineLayout> layout;
     VkDescriptorSetLayout textureSetLayout = VK_NULL_HANDLE;
@@ -1307,10 +1321,16 @@ struct VulkanDevice
         // For gpuSetBlendState. Optional too.
         VkPhysicalDeviceExtendedDynamicState3FeaturesEXT supportedState3 = {};
         supportedState3.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT;
-        // For whyLost. Optional too.
+        // For whyLost. Optional too, and newer drivers have the second, which can tell more.
         VkPhysicalDeviceFaultFeaturesEXT supportedFaults = {};
         supportedFaults.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT;
         supportedState3.pNext = &supportedFaults;
+        VkPhysicalDeviceFaultFeaturesKHR supportedReports = {};
+        supportedReports.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_KHR;
+        if (vulkanInstance->mayAskForReports && vulkanDevice->physicalDevice.is_extension_present(VK_KHR_DEVICE_FAULT_EXTENSION_NAME))
+        {
+            supportedFaults.pNext = &supportedReports;
+        }
         supported.pNext = &supportedState3;
         VkPhysicalDeviceFeatures2 supported2 = {};
         supported2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
@@ -1332,7 +1352,12 @@ struct VulkanDevice
         VkPhysicalDeviceFaultFeaturesEXT faultFeatures = {};
         faultFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT;
         faultFeatures.deviceFault = VK_TRUE;
-        vulkanDevice->tellsFaults = supportedFaults.deviceFault && vulkanDevice->physicalDevice.enable_extension_if_present(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+        VkPhysicalDeviceFaultFeaturesKHR reportFeatures = {};
+        reportFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_KHR;
+        reportFeatures.deviceFault = VK_TRUE;
+        reportFeatures.deviceFaultReportMasked = supportedReports.deviceFaultReportMasked; // also those the driver doesn't count as a loss
+        const bool tellsReports = supportedReports.deviceFault && vulkanDevice->physicalDevice.enable_extension_if_present(VK_KHR_DEVICE_FAULT_EXTENSION_NAME);
+        vulkanDevice->tellsFaults = !tellsReports && supportedFaults.deviceFault && vulkanDevice->physicalDevice.enable_extension_if_present(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
 
         vulkanDevice->marksParts = vulkanDevice->physicalDevice.enable_extension_if_present(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
 
@@ -1423,6 +1448,10 @@ struct VulkanDevice
         {
             deviceBuilder.add_pNext(&faultFeatures);
         }
+        if (tellsReports)
+        {
+            deviceBuilder.add_pNext(&reportFeatures);
+        }
 #ifdef GPU_RAY_TRACING_EXTENSION
         deviceBuilder
             .add_pNext(&rayQueryFeatures)
@@ -1437,6 +1466,11 @@ struct VulkanDevice
         }
         vulkanDevice->device = deviceRet.value();
         vulkanDevice->dispatchTable = vulkanDevice->device.make_table();
+        if (tellsReports)
+        {
+            vulkanDevice->getDeviceFaultReports = reinterpret_cast<PFN_vkGetDeviceFaultReportsKHR>(
+                vulkanDevice->device.fp_vkGetDeviceProcAddr(vulkanDevice->device.device, "vkGetDeviceFaultReportsKHR"));
+        }
 
         // VK_EXT_debug_utils is an instance extension whose command-buffer label
         // functions are device-dispatchable. Load them lazily only when the user
@@ -2082,36 +2116,78 @@ struct VulkanDevice
     std::string whyLost()
     {
         constexpr uint32_t MOST = 8;
-        VkDeviceFaultCountsEXT counts = { .sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT };
-        if (tellsFaults && !driverNoticed)
+        std::vector<VkDeviceFaultAddressInfoEXT> addresses;
+        std::vector<std::string> descriptions; // in the driver's own words
+        if (getDeviceFaultReports != nullptr)
         {
-            return "\n  the driver didn't notice, so it can't say why"; // and mustn't be asked
+            // Without waiting for one. This may be asked at any time, so also if the driver didn't notice.
+            std::vector<VkDeviceFaultInfoKHR> reports(MOST, { .sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_KHR });
+            uint32_t count = MOST;
+            const VkResult result = getDeviceFaultReports(device.device, 0, &count, reports.data());
+            if (result != VK_SUCCESS && result != VK_INCOMPLETE && result != VK_TIMEOUT)
+            {
+                return "";
+            }
+            reports.resize(result == VK_TIMEOUT ? 0 : count); // TIMEOUT: there is none
+            for (const VkDeviceFaultInfoKHR& fault : reports)
+            {
+                if ((fault.flags & VK_DEVICE_FAULT_FLAG_MEMORY_ADDRESS_KHR) != 0)
+                {
+                    addresses.push_back(fault.faultAddressInfo);
+                }
+                descriptions.push_back(fault.description);
+                if ((fault.flags & VK_DEVICE_FAULT_FLAG_VENDOR_KHR) != 0)
+                {
+                    descriptions.push_back(fault.vendorInfo.description);
+                }
+            }
         }
-        if (!tellsFaults || dispatchTable.getDeviceFaultInfoEXT(&counts, nullptr) != VK_SUCCESS)
+        else if (tellsFaults)
         {
-            return "";
+            if (!driverNoticed)
+            {
+                return "\n  the driver didn't notice, so it can't say why"; // and mustn't be asked
+            }
+            VkDeviceFaultCountsEXT counts = { .sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT };
+            if (dispatchTable.getDeviceFaultInfoEXT(&counts, nullptr) != VK_SUCCESS)
+            {
+                return "";
+            }
+            counts.addressInfoCount = std::min(counts.addressInfoCount, MOST);
+            counts.vendorInfoCount = std::min(counts.vendorInfoCount, MOST);
+            addresses.resize(counts.addressInfoCount);
+            std::vector<VkDeviceFaultVendorInfoEXT> details(counts.vendorInfoCount);
+            std::vector<uint8_t> dump(counts.vendorBinarySize); // unused, but RADV_DEBUG=hang makes RADV write it unasked
+            VkDeviceFaultInfoEXT info = { .sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT };
+            info.pAddressInfos = addresses.data();
+            info.pVendorInfos = details.data();
+            info.pVendorBinaryData = dump.data();
+            const VkResult result = dispatchTable.getDeviceFaultInfoEXT(&counts, &info);
+            if (result != VK_SUCCESS && result != VK_INCOMPLETE)
+            {
+                return "";
+            }
+            addresses.resize(counts.addressInfoCount);
+            descriptions.push_back(info.description);
+            for (uint32_t i = 0; i < counts.vendorInfoCount; i++)
+            {
+                descriptions.push_back(details[i].description);
+            }
         }
-        counts.addressInfoCount = std::min(counts.addressInfoCount, MOST);
-        counts.vendorInfoCount = std::min(counts.vendorInfoCount, MOST);
-        std::vector<VkDeviceFaultAddressInfoEXT> addresses(counts.addressInfoCount);
-        std::vector<VkDeviceFaultVendorInfoEXT> details(counts.vendorInfoCount);
-        std::vector<uint8_t> dump(counts.vendorBinarySize); // unused, but RADV_DEBUG=hang makes RADV write it unasked
-        VkDeviceFaultInfoEXT info = { .sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT };
-        info.pAddressInfos = addresses.data();
-        info.pVendorInfos = details.data();
-        info.pVendorBinaryData = dump.data();
-        const VkResult result = dispatchTable.getDeviceFaultInfoEXT(&counts, &info);
-        if (result != VK_SUCCESS && result != VK_INCOMPLETE)
+        else
         {
             return "";
         }
 
         std::string lines;
-        for (uint32_t i = 0; i < counts.addressInfoCount; i++)
+        const auto add = [&](const std::string& line)
+        {
+            lines += lines.find(line) == std::string::npos ? line : "";
+        };
+        for (const VkDeviceFaultAddressInfoEXT& address : addresses)
         {
             // An instruction's address says nothing to the app. RADV has type NONE for GPUs that don't tell reads from writes.
             static constexpr const char* did[] = { "used", "read", "wrote to", "ran" };
-            const VkDeviceFaultAddressInfoEXT& address = addresses[i];
             const bool isAccess = address.addressType != VK_DEVICE_FAULT_ADDRESS_TYPE_NONE_EXT || address.addressPrecision != 0;
             if (address.addressType >= std::size(did) || !isAccess)
             {
@@ -2121,8 +2197,7 @@ struct VulkanDevice
             const VkDeviceAddress first = address.reportedAddress & ~rest;
             char where[64];
             std::snprintf(where, sizeof(where), rest == 0 ? "0x%llx" : "0x%llx to 0x%llx", static_cast<unsigned long long>(first), static_cast<unsigned long long>(first + rest));
-            const std::string line = "\n  it " + std::string(did[address.addressType]) + " " + where + ": " + placeOf(first, first + rest);
-            lines += lines.find(line) == std::string::npos ? line : "";
+            add("\n  it " + std::string(did[address.addressType]) + " " + where + ": " + placeOf(first, first + rest));
         }
         if (!lines.empty())
         {
@@ -2130,14 +2205,9 @@ struct VulkanDevice
         }
 
         lines = "\n  the driver knows of no bad address: a shader that doesn't end can be the reason";
-        const auto add = [&](const char* description)
+        for (const std::string& description : descriptions)
         {
-            lines += description[0] != '\0' ? "\n  the driver says: " + std::string(description) : "";
-        };
-        add(info.description);
-        for (uint32_t i = 0; i < counts.vendorInfoCount; i++)
-        {
-            add(details[i].description);
+            add(description.empty() ? "" : "\n  the driver says: " + description);
         }
         return lines;
     }
@@ -4300,7 +4370,7 @@ static VkSemaphoreSubmitInfo semaphoreSubmitInfo(VkSemaphore semaphore, uint64_t
     return info;
 }
 
-static void askDriver(VulkanDevice* vulkanDevice, DeviceQueue* queue);
+static void haveDriverNotice(VulkanDevice* vulkanDevice, DeviceQueue* queue);
 
 // Takes back what the queue's submissions that are done used, and returns their pools
 // (recycleCommandPools). With submitMutex held.
@@ -4333,9 +4403,12 @@ static std::vector<CommandPool> takeFinished(VulkanDevice* vulkanDevice, DeviceQ
     }
     if (cutShort && !vulkanDevice->lost)
     {
-        // As in reportFailure. Before the driver is asked: one that knows of the loss doesn't wait.
+        // As in reportFailure. Before the driver notices: one that knows of the loss doesn't wait.
         vulkanDevice->dispatchTable.deviceWaitIdle();
-        askDriver(vulkanDevice, queue);
+        if (vulkanDevice->tellsFaults)
+        {
+            haveDriverNotice(vulkanDevice, queue);
+        }
         vulkanDevice->whereLost = whereLost(vulkanDevice, pools);
         vulkanDevice->lost = true;
     }
@@ -4507,9 +4580,9 @@ static VkResult submitToQueue(VulkanDevice* vulkanDevice, DeviceQueue* queue, Su
     return VK_SUCCESS;
 }
 
-// Has the driver notice that it reset the GPU, as it only says why once it told us that the
-// device is lost. RADV tells the next submission, so this makes one, of nothing.
-static void askDriver(VulkanDevice* vulkanDevice, DeviceQueue* queue)
+// Has the driver notice that it reset the GPU, as with VK_EXT_device_fault it only says why once it
+// told us that the device is lost. RADV tells the next submission, so this makes one, of nothing.
+static void haveDriverNotice(VulkanDevice* vulkanDevice, DeviceQueue* queue)
 {
     CommandPool pool;
     VkResult result = beginCommandPool(vulkanDevice, queue, &pool);

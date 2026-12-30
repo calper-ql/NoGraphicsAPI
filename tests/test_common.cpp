@@ -159,7 +159,6 @@ namespace test
 
     void beginValidationCapture()
     {
-        g_validationFailed = false;
         g_instance = static_cast<VkInstance>(gpuVulkanInstance());
 
         auto create = reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(

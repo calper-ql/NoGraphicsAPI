@@ -3,6 +3,8 @@
 // For one instance and one device at a time.
 #include "faults_layer.h"
 
+#include "DeviceFault.h"
+
 #include <vulkan/vk_layer.h>
 
 #include <algorithm>
@@ -31,6 +33,7 @@ namespace
     std::map<VkBuffer, std::pair<VkDeviceMemory, VkDeviceSize>> boundTo; // for where the CPU has what is marked
     std::map<VkDeviceMemory, uint8_t*> mapped;
     bool tellsFaults = false; // theDevice was created with VK_EXT_device_fault and its feature
+    uint32_t reported = 0;    // how many of the faults it told, with VK_KHR_device_fault
 
     template <typename Function>
     Function nextInstance(const char* name)
@@ -88,35 +91,49 @@ namespace
         // Without what only this layer has. The chain is as it was afterwards.
         VkDeviceCreateInfo changed = *info;
         std::vector<const char*> extensions(info->ppEnabledExtensionNames, info->ppEnabledExtensionNames + info->enabledExtensionCount);
-        VkBaseOutStructure* before = nullptr;
-        VkBaseOutStructure* removed = nullptr;
+        const auto remove = [&](const char* name)
+        {
+            return std::erase_if(extensions, [&](const char* extension)
+                                 { return std::strcmp(extension, name) == 0; }) != 0;
+        };
         if (faults.bufferMarkers)
         {
-            std::erase_if(extensions, [](const char* extension)
-                          { return std::strcmp(extension, VK_AMD_BUFFER_MARKER_EXTENSION_NAME) == 0; });
+            remove(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
         }
-        const size_t withFaults = extensions.size();
-        tellsFaults = false;
-        if (faults.faultExtension)
+        const bool withFaults = faults.faultExtension && remove(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+        const bool withReports = faults.reportExtension && remove(VK_KHR_DEVICE_FAULT_EXTENSION_NAME);
+        tellsFaults = faults.reports = false;
+        reported = 0;
+        std::vector<std::pair<VkBaseOutStructure*, VkBaseOutStructure*>> removed; // with what was before each
+        for (auto before = reinterpret_cast<VkBaseOutStructure*>(&changed); before->pNext != nullptr;)
         {
-            std::erase_if(extensions, [](const char* extension)
-                          { return std::strcmp(extension, VK_EXT_DEVICE_FAULT_EXTENSION_NAME) == 0; });
-            before = reinterpret_cast<VkBaseOutStructure*>(&changed);
-            while (before->pNext != nullptr && before->pNext->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT)
+            VkBaseOutStructure* const next = before->pNext;
+            const bool ofFaults = next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT && withFaults;
+            const bool ofReports = next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_KHR && withReports;
+            if (!ofFaults && !ofReports)
             {
-                before = before->pNext;
+                before = next;
+                continue;
             }
-            removed = before->pNext;
-            tellsFaults = extensions.size() < withFaults && removed != nullptr &&
-                          reinterpret_cast<VkPhysicalDeviceFaultFeaturesEXT*>(removed)->deviceFault;
-            before->pNext = removed != nullptr ? removed->pNext : nullptr;
+            if (ofFaults)
+            {
+                tellsFaults = reinterpret_cast<VkPhysicalDeviceFaultFeaturesEXT*>(next)->deviceFault;
+            }
+            else
+            {
+                // Without the second it needn't tell about a crash that it took care of itself.
+                const auto features = reinterpret_cast<VkPhysicalDeviceFaultFeaturesKHR*>(next);
+                faults.reports = features->deviceFault && features->deviceFaultReportMasked;
+            }
+            removed.emplace_back(before, next);
+            before->pNext = next->pNext;
         }
         changed.enabledExtensionCount = static_cast<uint32_t>(extensions.size());
         changed.ppEnabledExtensionNames = extensions.data();
         const VkResult result = reinterpret_cast<PFN_vkCreateDevice>(instanceProcAddr(theInstance, "vkCreateDevice"))(physicalDevice, &changed, allocator, device);
-        if (removed != nullptr)
+        for (auto last = removed.rbegin(); last != removed.rend(); ++last)
         {
-            before->pNext = removed;
+            last->first->pNext = last->second;
         }
         theDevice = *device;
         return result;
@@ -130,6 +147,11 @@ namespace
             if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT && faults.faultExtension)
             {
                 reinterpret_cast<VkPhysicalDeviceFaultFeaturesEXT*>(next)->deviceFault = faults.faultFeature;
+            }
+            if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_KHR && faults.reportExtension)
+            {
+                const auto reports = reinterpret_cast<VkPhysicalDeviceFaultFeaturesKHR*>(next);
+                reports->deviceFault = reports->deviceFaultReportMasked = faults.reportFeature;
             }
         }
     }
@@ -168,6 +190,57 @@ namespace
         return all ? VK_SUCCESS : VK_INCOMPLETE;
     }
 
+    // Each fault once, and at the end the loss of the device. What a report doesn't have isn't zero.
+    VKAPI_ATTR VkResult VKAPI_CALL getFaultReports(VkDevice, uint64_t timeout, uint32_t* count, VkDeviceFaultInfoKHR* infos)
+    {
+        if (!faults.reports || timeout != 0) // it would wait, for ever if there is none
+        {
+            return VK_ERROR_UNKNOWN;
+        }
+        if (faults.getFaultInfo != VK_SUCCESS)
+        {
+            return faults.getFaultInfo;
+        }
+        const bool says = faults.description[0] != '\0' || faults.vendorDescription != nullptr;
+        const uint32_t left = faults.addressCount + (says ? 1 : 0) - reported;
+        if (left == 0)
+        {
+            return VK_TIMEOUT; // with the count as it was, as RADV does
+        }
+        const uint32_t given = infos != nullptr ? std::min(*count, left) : left;
+        *count = given;
+        for (uint32_t i = 0; i < given && infos != nullptr; i++, reported++)
+        {
+            VkDeviceFaultInfoKHR& info = infos[i];
+            if (info.sType != VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_KHR || info.pNext != nullptr)
+            {
+                return VK_ERROR_UNKNOWN;
+            }
+            const VkDeviceFaultAddressInfoKHR notSet = { VK_DEVICE_FAULT_ADDRESS_TYPE_READ_INVALID_EXT, 0xBAD, 1 };
+            info.flags = 0;
+            info.groupId = 1;
+            info.faultAddressInfo = info.instructionAddressInfo = notSet;
+            std::strcpy(info.description, "");
+            std::strcpy(info.vendorInfo.description, "not set");
+            if (reported < faults.addressCount)
+            {
+                const VkDeviceFaultAddressInfoEXT& address = faults.addresses[reported];
+                const bool isInstruction = address.addressType >= VK_DEVICE_FAULT_ADDRESS_TYPE_INSTRUCTION_POINTER_UNKNOWN_EXT;
+                info.flags = isInstruction ? VK_DEVICE_FAULT_FLAG_INSTRUCTION_ADDRESS_KHR : VK_DEVICE_FAULT_FLAG_MEMORY_ADDRESS_KHR;
+                (isInstruction ? info.instructionAddressInfo : info.faultAddressInfo) = address;
+                continue;
+            }
+            info.flags = VK_DEVICE_FAULT_FLAG_DEVICE_LOST_KHR;
+            std::strncpy(info.description, faults.description, sizeof(info.description) - 1);
+            if (faults.vendorDescription != nullptr)
+            {
+                info.flags |= VK_DEVICE_FAULT_FLAG_VENDOR_KHR;
+                std::strncpy(info.vendorInfo.description, faults.vendorDescription, sizeof(info.vendorInfo.description) - 1);
+            }
+        }
+        return given < left ? VK_INCOMPLETE : VK_SUCCESS;
+    }
+
     VKAPI_ATTR VkDeviceAddress VKAPI_CALL bufferAddress(VkDevice device, const VkBufferDeviceAddressInfo* info)
     {
         const VkDeviceAddress address = nextDevice<PFN_vkGetBufferDeviceAddress>("vkGetBufferDeviceAddress")(device, info) + faults.addressOffset;
@@ -191,10 +264,14 @@ namespace
                       {
                           const auto is = [&](const char* name)
                           { return name != nullptr && std::strcmp(extension.extensionName, name) == 0; };
-                          return is(faults.missingExtension) || is(VK_EXT_DEVICE_FAULT_EXTENSION_NAME) || is(VK_AMD_BUFFER_MARKER_EXTENSION_NAME); });
+                          return is(faults.missingExtension) || is(VK_EXT_DEVICE_FAULT_EXTENSION_NAME) || is(VK_KHR_DEVICE_FAULT_EXTENSION_NAME) || is(VK_AMD_BUFFER_MARKER_EXTENSION_NAME); });
         if (faults.faultExtension)
         {
             all.push_back({ VK_EXT_DEVICE_FAULT_EXTENSION_NAME, VK_EXT_DEVICE_FAULT_SPEC_VERSION });
+        }
+        if (faults.reportExtension)
+        {
+            all.push_back({ VK_KHR_DEVICE_FAULT_EXTENSION_NAME, VK_KHR_DEVICE_FAULT_SPEC_VERSION });
         }
         if (faults.bufferMarkers)
         {
@@ -514,6 +591,7 @@ namespace
         { "vkGetBufferDeviceAddress", any(&bufferAddress) },
         { "vkGetBufferDeviceAddressKHR", any(&bufferAddress) },
         { "vkGetDeviceFaultInfoEXT", any(&getFaultInfo) },
+        { "vkGetDeviceFaultReportsKHR", any(&getFaultReports) },
     };
 
     PFN_vkVoidFunction find(const std::map<std::string, PFN_vkVoidFunction>& functions, const char* name)

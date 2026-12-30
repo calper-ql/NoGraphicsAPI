@@ -2,9 +2,10 @@
 // freeze for a while, or stay black. Nothing runs this by itself, and it does nothing without being
 // told how and on which GPU:
 //
-//   crash --device N HOW [--overlap] [--compute]
+//   crash --device N HOW... [--overlap] [--compute]
 //
-// The bad work is a named part of a frame, with good ones before and after it.
+// The bad work is a named part of a frame, with good ones before and after it. More than one HOW is
+// one after the other, each on a new device: does it work again, and is only the new crash blamed?
 //
 // On lavapipe the GPU is this process, which crashes then, or never ends.
 #include "Utilities.h" // loadIR
@@ -12,12 +13,14 @@
 #include "shaders/Crash.h"
 #include "shaders/HeapProbe.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
 
 namespace
 {
@@ -39,7 +42,7 @@ namespace
 
     int usage()
     {
-        std::printf("crash --device N HOW [--overlap] [--compute]: crashes that GPU. The screen can freeze, so save your work first.\n\nHOW is one of\n");
+        std::printf("crash --device N HOW... [--overlap] [--compute]: crashes that GPU, once for each HOW. The screen can freeze, so save your work first.\n\nHOW is one of\n");
         for (const How& how : hows)
         {
             std::printf("  %-12s %s\n", how.name, how.what);
@@ -98,33 +101,16 @@ namespace
             return true;
         }
     };
+
+    bool isPixel(const How* how)
+    {
+        return std::strcmp(how->name, "pixel") == 0;
+    }
 } // namespace
 
-int main(int argc, char** argv)
+static void crash(int device, const How* how, bool overlap, bool compute)
 {
-    const How* how = nullptr;
-    int device = -1;
-    bool overlap = false;
-    bool compute = false;
-    for (int i = 1; i < argc; i++)
-    {
-        if (std::strcmp(argv[i], "--device") == 0 && i + 1 < argc)
-        {
-            device = std::atoi(argv[++i]);
-        }
-        overlap = overlap || std::strcmp(argv[i], "--overlap") == 0;
-        compute = compute || std::strcmp(argv[i], "--compute") == 0;
-        for (const How& each : hows)
-        {
-            how = std::strcmp(argv[i], each.name) == 0 ? &each : how;
-        }
-    }
-    gpuCreateInstance();
-    const bool inPass = how != nullptr && std::strcmp(how->name, "pixel") == 0;
-    if (how == nullptr || device < 0 || device >= static_cast<int>(gpuDeviceCount()) || (inPass && (overlap || compute)))
-    {
-        return usage();
-    }
+    const bool inPass = isPixel(how);
     const char* const full = std::getenv("NGAPI_FULL_BARRIERS");
     const bool waits = full != nullptr && std::strcmp(full, "1") == 0;
     std::printf("crash: %s %s\ncrash: the message should have: %s\ncrash: and where it has VK_AMD_buffer_marker: it was in \"frame > %s\"%s\n", gpuDeviceDesc(device).name, how->what, how->message,
@@ -138,9 +124,6 @@ int main(int argc, char** argv)
     {
         std::printf("crash: or an earlier or later part than that: they run at the same time\n");
     }
-    std::fflush(stdout);
-    std::setvbuf(stdout, nullptr, _IONBF, 0);
-    gpuSetMessageHook(onMessage);
 
     Gpu gpu = { gpuCreateDevice(device) };
     gpu.queue = gpuCreateQueue(gpu.device, compute ? QUEUE_COMPUTE : QUEUE_GRAPHICS);
@@ -282,7 +265,49 @@ int main(int argc, char** argv)
     gpuDestroySemaphore(gpu.semaphore);
     gpuDestroyQueue(gpu.queue);
     gpuDestroyDevice(gpu.device);
+}
+
+int main(int argc, char** argv)
+{
+    std::vector<const How*> chosen;
+    int device = -1;
+    bool overlap = false;
+    bool compute = false;
+    bool ok = true;
+    for (int i = 1; i < argc; i++)
+    {
+        const std::string argument = argv[i];
+        if (argument == "--device" && i + 1 < argc)
+        {
+            device = std::atoi(argv[++i]);
+            continue;
+        }
+        const auto how = std::find_if(std::begin(hows), std::end(hows), [&](const How& each)
+                                      { return argument == each.name; });
+        if (how != std::end(hows))
+        {
+            chosen.push_back(how);
+        }
+        overlap = overlap || argument == "--overlap";
+        compute = compute || argument == "--compute";
+        ok = ok && (how != std::end(hows) || argument == "--overlap" || argument == "--compute");
+    }
+    gpuCreateInstance();
+    ok = ok && !chosen.empty() && device >= 0 && device < static_cast<int>(gpuDeviceCount());
+    if (!ok || ((overlap || compute) && std::any_of(chosen.begin(), chosen.end(), isPixel)))
+    {
+        return usage();
+    }
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    gpuSetMessageHook(onMessage);
+    bool all = true;
+    for (const How* how : chosen)
+    {
+        crashed = false;
+        crash(device, how, overlap, compute);
+        all = all && crashed;
+    }
     gpuDestroyInstance();
     std::printf("crash: everything is destroyed\n");
-    return crashed ? 0 : 1;
+    return all ? 0 : 1;
 }

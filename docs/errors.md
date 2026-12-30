@@ -71,7 +71,8 @@ Destroy the swapchain and the surface, and make new ones.
 After the GPU crashed or hung, `gpuSubmit` and `gpuWaitSemaphore` return
 `RESULT_FAILURE`, and a message comes once. That includes waiting for the work that
 crashed, so what the GPU should have written isn't used by mistake. The message says
-where the GPU went wrong, if the driver can tell (`VK_EXT_device_fault`):
+where the GPU went wrong, if the driver can tell (`VK_KHR_device_fault`, or the older
+`VK_EXT_device_fault`):
 
 ```
 NoGraphicsAPI: the device is lost: the GPU crashed or hung, and does no more work
@@ -93,12 +94,15 @@ be two: the first and the last it can be. After them comes
 | `in or near "old level", which was freed` | Memory was used after `gpuFree`, or freed before the GPU was done with it |
 | `nowhere near any memory from gpuMalloc` | The memory the pointer is in was never written, or was overwritten |
 | `the driver knows of no bad address` | A shader that doesn't end, or takes longer than the driver allows |
-| `the driver didn't notice` | Any of these: the GPU stopped before the work's end, but the driver called it done |
+| `the driver didn't notice` | Any of these: the GPU stopped before the work's end, but the driver called it done. Only without `VK_KHR_device_fault` |
 
 - [Give allocations names](memory.md#allocating) to know them in the message.
 - The one it names is the nearest, which needn't be the one that was meant. An
   index that is only a bit too large seldom crashes the GPU: it reads the next
   allocation, as they come from large blocks.
+- With `NGAPI_VALIDATION=1`, a validation layer from before Vulkan 1.4.347 doesn't know
+  `VK_KHR_device_fault`, and the library does without. If the driver then didn't notice,
+  try it without validation.
 
 The last lines say how far the GPU got in the frame, if its parts have names:
 

@@ -4,7 +4,8 @@
 #define GPU_EXPOSE_INTERNAL // gpuCreateSurface
 #include "test_common.h"
 
-#include "Utilities.h" // loadIR
+#include "DeviceFault.h" // DEVICE_FAULT_SINCE
+#include "Utilities.h"   // loadIR
 #include "faults_layer.h"
 #include "window.h"
 
@@ -731,17 +732,33 @@ namespace
         messages.clear();
     }
 
-    void testWhyLost(uint32_t deviceIndex)
+    // Whether validation is from before VK_KHR_device_fault. It would complain about that, so the
+    // library does without then.
+    bool validationIsOlder()
     {
+        uint32_t count = 0;
+        vkEnumerateInstanceLayerProperties(&count, nullptr);
+        std::vector<VkLayerProperties> layers(count);
+        vkEnumerateInstanceLayerProperties(&count, layers.data());
+        return std::any_of(layers.begin(), layers.end(), [](const VkLayerProperties& layer)
+                           { return std::strcmp(layer.layerName, "VK_LAYER_KHRONOS_validation") == 0 && layer.specVersion < DEVICE_FAULT_SINCE; });
+    }
+
+    // `reports`: with VK_KHR_device_fault, and not VK_EXT_device_fault.
+    void testWhyLost(uint32_t deviceIndex, bool reports)
+    {
+        bool& extension = reports ? faults->reportExtension : faults->faultExtension;
+        bool& feature = reports ? faults->reportFeature : faults->faultFeature;
+        std::cout << (reports ? "  why the device is lost, from VK_KHR_device_fault\n" : "  why the device is lost, from VK_EXT_device_fault\n");
         const auto expect = [&](const std::string& what, const std::string& expected, auto how)
         { lose(deviceIndex, what, expected, how); };
         const auto null = [](Crash& crash)
         { crash.at(nullptr); };
 
         expect("a device that doesn't tell why it is lost", "", null);
-        faults->faultExtension = true;
+        extension = true;
         expect("one with only the extension for it", "", null);
-        faults->faultFeature = true;
+        feature = true;
         faults->getFaultInfo = VK_ERROR_OUT_OF_HOST_MEMORY;
         expect("one that fails to", "", null);
         faults->getFaultInfo = VK_SUCCESS;
@@ -890,7 +907,22 @@ namespace
                    crash.at(nullptr);
                    crash.at(nullptr, 1, VK_DEVICE_FAULT_ADDRESS_TYPE_WRITE_INVALID_EXT);
                    crash.at(nullptr); });
-        faults->faultExtension = faults->faultFeature = false;
+        extension = feature = false;
+    }
+
+    // Which of the two the library asks, where a device has both.
+    void testWhichReports(uint32_t deviceIndex, bool mayReport)
+    {
+        const auto null = [](Crash& crash)
+        { crash.at(nullptr); };
+        const std::string why = "\n  it read 0x0: a null pointer";
+        faults->faultExtension = faults->faultFeature = faults->reportExtension = true;
+        lose(deviceIndex, "VK_KHR_device_fault without its feature: the other one is asked", why, null);
+        check(!faults->reports, "  and that isn't turned on");
+        faults->reportFeature = true;
+        lose(deviceIndex, "both", why, null);
+        check(faults->reports == mayReport, mayReport ? "  VK_KHR_device_fault is asked" : "  VK_KHR_device_fault isn't asked, as validation doesn't know it");
+        faults->faultExtension = faults->faultFeature = faults->reportExtension = faults->reportFeature = false;
     }
 
     // Freeing a texture heap that is still used would crash the GPU, which not every driver notices.
@@ -1005,10 +1037,11 @@ namespace
     }
 
     // As on a GPU that crashed and was reset, which the driver doesn't tell: work that was cut short
-    // counts as done.
-    void testCutShort(uint32_t deviceIndex, bool driverNotices, bool noticedByWait)
+    // counts as done. With VK_KHR_device_fault (`reports`) it still says why.
+    void testCutShort(uint32_t deviceIndex, bool driverNotices, bool noticedByWait, bool reports = false)
     {
         faults->faultExtension = faults->faultFeature = true;
+        faults->reportExtension = faults->reportFeature = reports;
         faults->addressCount = 1;
         faults->addresses[0] = { VK_DEVICE_FAULT_ADDRESS_TYPE_READ_INVALID_EXT, 0, 4096 };
         auto device = gpuCreateDevice(deviceIndex);
@@ -1064,9 +1097,10 @@ namespace
             check(!ok, "submitting after work that was cut short fails");
         }
         check(faults->idleWaits == idleWaits + 1, "  once nothing runs any more");
-        const std::string why = driverNotices ? "\n  it read 0x0 to 0xfff: a null pointer, or close to one" : "\n  the driver didn't notice, so it can't say why";
+        const std::string why = driverNotices || reports ? "\n  it read 0x0 to 0xfff: a null pointer, or close to one" : "\n  the driver didn't notice, so it can't say why";
         check(messages == std::vector<std::string>{ "the device is lost: the GPU crashed or hung, and does no more work" + why },
-              driverNotices ? "  and then the driver says why" : "  also if the driver never notices");
+              driverNotices ? "  and then the driver says why" : reports ? "  also if the driver never notices, and it says why"
+                                                                         : "  also if the driver never notices");
         messages.clear();
         check(!submit(queue) && gpuWaitSemaphore(semaphore, submitted) == RESULT_FAILURE && gpuWaitSemaphore(semaphore, 1) == RESULT_FAILURE && messages.empty(),
               "  nothing works from then on, and it isn't said again");
@@ -1082,7 +1116,7 @@ namespace
         gpuDestroyDevice(device);
         check(messages.empty(), "  and everything can be destroyed");
         faults->addressCount = 0;
-        faults->faultExtension = faults->faultFeature = false;
+        faults->faultExtension = faults->faultFeature = faults->reportExtension = faults->reportFeature = false;
     }
 
     // Which part of a frame, named with gpuBeginMarker, the message says the GPU was in.
@@ -1443,7 +1477,8 @@ int main(int argc, char** argv)
     test::beginValidationCapture();
     testLittleMemory(args.device);
     testSpares(args.device);
-    testWhyLost(args.device);
+    testWhyLost(args.device, false);
+    testWhichReports(args.device, !validationIsOlder());
     testHeapInUse(args.device);
     testParts(args.device, false);
     for (int part = 0; part < 4; part++)
@@ -1478,6 +1513,28 @@ int main(int argc, char** argv)
     test::endValidationCapture();
     ngapi::destroyWindow(window);
     gpuDestroyInstance();
+
+    // VK_KHR_device_fault, without validation if that is too old for it.
+    const std::string layers = std::getenv("VK_INSTANCE_LAYERS");
+    const bool validates = !validationIsOlder();
+    if (!validates)
+    {
+        setenv("VK_INSTANCE_LAYERS", "VK_LAYER_NGAPI_faults_layer", 1);
+        setenv("NGAPI_VALIDATION", "0", 1);
+    }
+    gpuCreateInstance();
+    if (validates)
+    {
+        test::beginValidationCapture();
+    }
+    testWhyLost(args.device, true);
+    testWhichReports(args.device, true);
+    testCutShort(args.device, false, true, true);
+    testCutShort(args.device, false, false, true);
+    test::endValidationCapture();
+    gpuDestroyInstance();
+    setenv("VK_INSTANCE_LAYERS", layers.c_str(), 1);
+    setenv("NGAPI_VALIDATION", "1", 1);
 
     // With queues that lavapipe doesn't have.
     test::useLayer("VK_LAYER_NGAPI_queues_layer", NGAPI_TEST_LAYER_DIR);

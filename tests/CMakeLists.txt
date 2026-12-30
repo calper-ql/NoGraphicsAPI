@@ -101,9 +101,11 @@ if(NGAPI_BUILD_SAMPLES)
     # What the library does when something fails, which a Vulkan layer makes it do.
     if(UNIX AND NOT APPLE)
         add_test_layer(faults_layer "Calls that fail when a test says so")
+        target_include_directories(faults_layer PRIVATE "${PROJECT_SOURCE_DIR}/ngapi/src")
         add_render_test(test_errors test_errors.cpp samples/common) # no golden
         add_dependencies(test_errors faults_layer queues_layer)
         target_link_libraries(test_errors PRIVATE ngapi-platform ${CMAKE_DL_LIBS})
+        target_include_directories(test_errors PRIVATE "${PROJECT_SOURCE_DIR}/ngapi/src")
         target_compile_definitions(test_errors PRIVATE
             NGAPI_TEST_FAULTS_LAYER="$<TARGET_FILE:faults_layer>"
             NGAPI_TEST_LAYER_DIR="${TEST_LAYER_DIR}")

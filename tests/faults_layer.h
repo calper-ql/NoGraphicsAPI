@@ -32,9 +32,11 @@ struct Faults
     const char* missingExtension = nullptr;        // that no device has
     bool cutShort = false;                         // commands to set events don't, as when the GPU is reset before it gets there
 
-    // What the driver tells about a crash of the GPU, if it has VK_EXT_device_fault.
+    // What the driver tells about a crash of the GPU, if it has VK_EXT_device_fault or VK_KHR_device_fault.
     bool faultExtension = false;
     bool faultFeature = false;
+    bool reportExtension = false;
+    bool reportFeature = false;
     VkResult getFaultInfo = VK_SUCCESS;
     uint32_t addressCount = 0;
     VkDeviceFaultAddressInfoEXT addresses[12] = {};
@@ -51,6 +53,7 @@ struct Faults
     bool nothingDone = false; // semaphores tell no progress
 
     bool validation = false; // whether the library asked for the validation layer
+    bool reports = false;    // whether the device is to report what goes wrong, with VK_KHR_device_fault
 
     // How often these were called.
     uint32_t swapchainsCreated = 0;
