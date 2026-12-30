@@ -86,6 +86,7 @@ target_include_directories(test_memory PRIVATE "${PROJECT_SOURCE_DIR}/ngapi/src"
 # Needs a window system, and the windowing backend that comes with the samples.
 if(NGAPI_BUILD_SAMPLES)
     add_render_test(test_swapchain test_swapchain.cpp samples/common)
+    target_sources(test_swapchain PRIVATE test_window.cpp)
     target_link_libraries(test_swapchain PRIVATE ngapi-platform)
 
     # All of it at once, as in a game, for as long as asked.
@@ -104,6 +105,7 @@ if(NGAPI_BUILD_SAMPLES)
         add_test_layer(faults_layer "Calls that fail when a test says so")
         target_include_directories(faults_layer PRIVATE "${PROJECT_SOURCE_DIR}/ngapi/src")
         add_render_test(test_errors test_errors.cpp samples/common) # no golden
+        target_sources(test_errors PRIVATE test_window.cpp)
         add_dependencies(test_errors faults_layer queues_layer)
         target_link_libraries(test_errors PRIVATE ngapi-platform ${CMAKE_DL_LIBS})
         target_include_directories(test_errors PRIVATE "${PROJECT_SOURCE_DIR}/ngapi/src")

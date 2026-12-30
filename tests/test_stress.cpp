@@ -814,16 +814,10 @@ namespace
         if (options.window)
         {
             testWindow = std::make_unique<TestWindow>(device, "NoGraphicsAPI - stress test",
-                                                      "This is a test of NoGraphicsAPI, a library for drawing with the GPU. It does everything at once, as a\n"
-                                                      "game does, and checks every pixel. It should look like noise that changes its size all the time.\n"
-                                                      "Nothing is wrong with this computer. To stop the test, close this window or press Escape.");
+                                                      "It does everything at once, as a game does, and checks every pixel.\n"
+                                                      "It should look like noise that changes its size all the time.");
             size = largest = { TestWindow::INNER_WIDTH, TestWindow::INNER_HEIGHT };
-            window = ngapi::createWindowIn(testWindow->window, TestWindow::INNER_X, TestWindow::INNER_Y, static_cast<int>(size.x), static_cast<int>(size.y));
-            if (window == nullptr)
-            {
-                fail("there are only windows inside a window on X11 and Wayland");
-                return;
-            }
+            window = testWindow->open(TestWindow::INNER_WIDTH, TestWindow::INNER_HEIGHT);
             surface = ngapi::createSurface(window);
             swapchain = gpuCreateSwapchain(device, surface, 0, PRESENT_MODE_MAILBOX);
         }

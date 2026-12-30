@@ -1,6 +1,7 @@
 // Swapchain checks. Unlike the other tests this one needs a window system;
 // ci-run.sh gives it a virtual one (Xvfb).
 #include "test_common.h"
+#include "test_window.h"
 
 #include "Utilities.h" // loadIR
 #include "shaders/Commands.h"
@@ -10,6 +11,7 @@
 #include <atomic>
 #include <cstring>
 #include <iostream>
+#include <memory>
 #include <set>
 #include <string>
 #include <thread>
@@ -41,7 +43,10 @@ int main(int argc, char** argv)
         std::cerr << "FAIL [swapchain]: no suitable device at index " << args.device << "\n";
         return 1;
     }
-    auto window = ngapi::createWindow("NoGraphicsAPI - swapchain test", 64, 64);
+    auto testWindow = std::make_unique<TestWindow>(device, "NoGraphicsAPI - swapchain test",
+                                                   "It shows pictures in all the ways that there are, and in several sizes.\n"
+                                                   "It should look like a red square that is sometimes larger.");
+    auto window = testWindow->open(64, 64);
     auto surface = ngapi::createSurface(window);
     auto queue = gpuCreateQueue(device);
     {
@@ -73,6 +78,7 @@ int main(int argc, char** argv)
         size_t defaultImages = 0;
         for (const Case& c : cases)
         {
+            testWindow->show(std::string("Right now: ") + c.name);
             auto swapchain = gpuCreateSwapchain(device, surface, c.images, c.mode);
             const FORMAT format = gpuSwapchainDesc(swapchain).format;
             auto formats = gpuSurfaceFormats(device, surface);
@@ -86,7 +92,7 @@ int main(int argc, char** argv)
             std::set<GpuTexture> images;
             for (uint64_t frame = 1; frame <= 32; frame++)
             {
-                ngapi::pollEvents(window);
+                testWindow->stopIfClosed(failures > 0);
                 GpuTexture image = gpuSwapchainImage(swapchain);
                 images.insert(image);
                 auto cb = gpuStartCommandRecording(queue);
@@ -125,6 +131,7 @@ int main(int argc, char** argv)
         for (PRESENT_MODE mode : { PRESENT_MODE_FIFO, PRESENT_MODE_MAILBOX })
         {
             const std::string name = mode == PRESENT_MODE_FIFO ? "FIFO" : "MAILBOX";
+            testWindow->show("Right now: " + name + ", with the CPU ahead of the GPU");
             auto swapchain = gpuCreateSwapchain(device, surface, 3, mode);
             auto semaphore = gpuCreateSemaphore(device, 0);
             ColorTarget colorTarget = { .format = gpuSwapchainDesc(swapchain).format };
@@ -149,7 +156,7 @@ int main(int argc, char** argv)
             };
             const auto waitForOlder = [&]
             {
-                ngapi::pollEvents(window);
+                testWindow->stopIfClosed(failures > 0);
                 if (submitted > 4)
                 {
                     gpuWaitSemaphore(semaphore, submitted - 4);
@@ -191,7 +198,7 @@ int main(int argc, char** argv)
             check(!test::validationFailed(), name + ": presenting without submitting anything");
 
             bool resized = true;
-            for (int size : { 300, 200, 240 }) // a title bar can keep a window from being narrower
+            for (int size : { 300, 200, 240 })
             {
                 ngapi::resizeWindow(window, size, size);
                 for (int frame = 0; frame < 20; frame++)
@@ -219,9 +226,10 @@ int main(int argc, char** argv)
     }
     gpuDestroyQueue(queue);
     ngapi::destroySurface(window, surface);
+    ngapi::destroyWindow(window);
+    testWindow.reset();
     gpuDestroyDevice(device);
     test::endValidationCapture();
-    ngapi::destroyWindow(window);
     gpuDestroyInstance();
 
     if (test::validationFailed())

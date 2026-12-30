@@ -1,6 +1,6 @@
 // A Vulkan layer that makes calls fail when a test says so (Faults), as they seldom do by
 // themselves. Below the validation layer, which then checks what the library does next.
-// For one instance and one device at a time.
+// For one instance at a time. Its devices are all of the same GPU, and the newest one is tested.
 #include "faults_layer.h"
 
 #include "DeviceFault.h"
@@ -20,7 +20,7 @@ namespace
     PFN_vkGetInstanceProcAddr nextInstanceProcAddr = nullptr;
     PFN_vkGetDeviceProcAddr nextDeviceProcAddr = nullptr;
     VkInstance theInstance = VK_NULL_HANDLE;
-    VkDevice theDevice = VK_NULL_HANDLE;
+    std::vector<VkDevice> devices; // the newest last
     std::mutex memorySizesMutex;
     std::map<VkDeviceMemory, VkDeviceSize> memorySizes; // for `faults.memoryLeft`
     struct Mark
@@ -32,7 +32,7 @@ namespace
     std::map<VkCommandBuffer, std::vector<Mark>> marks;
     std::map<VkBuffer, std::pair<VkDeviceMemory, VkDeviceSize>> boundTo; // for where the CPU has what is marked
     std::map<VkDeviceMemory, uint8_t*> mapped;
-    bool tellsFaults = false; // theDevice was created with VK_EXT_device_fault and its feature
+    bool tellsFaults = false; // the newest device was created with VK_EXT_device_fault and its feature
     uint32_t reported = 0;    // how many of the faults it told, with VK_KHR_device_fault
 
     template <typename Function>
@@ -44,7 +44,7 @@ namespace
     template <typename Function>
     Function nextDevice(const char* name)
     {
-        return reinterpret_cast<Function>(nextDeviceProcAddr(theDevice, name));
+        return reinterpret_cast<Function>(nextDeviceProcAddr(devices.back(), name)); // the same for each
     }
 
     // The loader's link to what comes after this layer.
@@ -135,8 +135,21 @@ namespace
         {
             last->first->pNext = last->second;
         }
-        theDevice = *device;
+        if (result == VK_SUCCESS)
+        {
+            devices.push_back(*device);
+        }
         return result;
+    }
+
+    VKAPI_ATTR void VKAPI_CALL destroyDevice(VkDevice device, const VkAllocationCallbacks* allocator)
+    {
+        if (device != VK_NULL_HANDLE)
+        {
+            const auto next = nextDevice<PFN_vkDestroyDevice>("vkDestroyDevice");
+            std::erase(devices, device);
+            next(device, allocator);
+        }
     }
 
     VKAPI_ATTR void VKAPI_CALL deviceFeatures(VkPhysicalDevice device, VkPhysicalDeviceFeatures2* features)
@@ -561,6 +574,7 @@ namespace
     };
     const std::map<std::string, PFN_vkVoidFunction> deviceFunctions = {
         { "vkGetDeviceProcAddr", any(&getDeviceProcAddr) },
+        { "vkDestroyDevice", any(&destroyDevice) },
         { "vkCreateSampler", any(&createSampler) },
         { "vkCreateDescriptorSetLayout", any(&createDescriptorSetLayout) },
         { "vkCreatePipelineLayout", any(&createPipelineLayout) },

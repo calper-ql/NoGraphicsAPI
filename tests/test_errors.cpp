@@ -3,6 +3,7 @@
 // layer (faults_layer.cpp) makes the calls fail. Needs a window system, as test_swapchain.
 #define GPU_EXPOSE_INTERNAL // gpuCreateSurface
 #include "test_common.h"
+#include "test_window.h"
 
 #include "DeviceFault.h" // DEVICE_FAULT_SINCE
 #include "Utilities.h"   // loadIR
@@ -18,6 +19,7 @@
 #include <cstdio>
 #include <cstring>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -429,7 +431,7 @@ namespace
     // An app's frames, that go on drawing when there is no image.
     struct Frames
     {
-        ngapi::Window* window;
+        TestWindow& testWindow;
         GpuQueue queue;
         GpuSwapchain swapchain;
         GpuSemaphore semaphore;
@@ -442,7 +444,7 @@ namespace
             images = 0;
             for (int i = 0; i < count && submitted == RESULT_SUCCESS; i++)
             {
-                ngapi::pollEvents(window);
+                testWindow.stopIfClosed(failures > 0);
                 auto cb = gpuStartCommandRecording(queue);
                 if (GpuTexture image = gpuSwapchainImage(swapchain))
                 {
@@ -463,7 +465,7 @@ namespace
         }
     };
 
-    void testSwapchain(GpuDevice device, ngapi::Window* window, GpuSurface surface)
+    void testSwapchain(GpuDevice device, TestWindow& testWindow, ngapi::Window* window, GpuSurface surface)
     {
         auto queue = gpuCreateQueue(device);
         const auto create = [&]()
@@ -477,9 +479,8 @@ namespace
         check(create() == nullptr && said({ "can't create a swapchain", "surface is lost" }), "a swapchain that can't be created");
         faults->createSwapchain = VK_SUCCESS;
 
-        Frames frames = { window, queue, create(), gpuCreateSemaphore(device, 0) };
+        Frames frames = { testWindow, queue, create(), gpuCreateSemaphore(device, 0) };
         const GpuTextureDesc desc = gpuSwapchainDesc(frames.swapchain);
-        // A window manager can give the window another size than was asked for, some time later.
         const auto size = [&]
         {
             const uint3 dimensions = gpuSwapchainDesc(frames.swapchain).dimensions;
@@ -632,7 +633,7 @@ namespace
         frames.swapchain = create();
         check(size() == last, "a surface that doesn't report its size has the window's");
         bool followed = true;
-        for (int width : { 400, 300, 350 }) // a desktop may not allow small ones
+        for (int width : { 400, 300, 350 })
         {
             ngapi::resizeWindow(window, width, 64);
             for (int i = 0; i < 100 && size() != std::to_string(width) + " x 64"; i++)
@@ -1438,10 +1439,10 @@ namespace
     };
 
     // Everything fails from some frame on, as when the GPU hangs.
-    void testLost(GpuDevice device, ngapi::Window* window, GpuSurface surface, Notices first)
+    void testLost(GpuDevice device, TestWindow& testWindow, GpuSurface surface, Notices first)
     {
         auto queue = gpuCreateQueue(device);
-        Frames frames = { window, queue, gpuCreateSwapchain(device, surface, 2, PRESENT_MODE_FIFO), gpuCreateSemaphore(device, 0) };
+        Frames frames = { testWindow, queue, gpuCreateSwapchain(device, surface, 2, PRESENT_MODE_FIFO), gpuCreateSemaphore(device, 0) };
         frames.draw(5);
         faults->queueSubmit = faults->waitSemaphores = faults->createSwapchain = VK_ERROR_DEVICE_LOST;
         if (first == Notices::Swapchain)
@@ -1498,7 +1499,17 @@ int main(int argc, char** argv)
     {
         testCutShort(args.device, part % 2 == 0, part < 2);
     }
-    auto window = ngapi::createWindow("NoGraphicsAPI - errors test", 350, 64);
+    // On a device of its own, and only drawn between the tests: what they make fail isn't for this window.
+    auto windowsDevice = gpuCreateDevice(args.device);
+    if (!windowsDevice)
+    {
+        std::cerr << "FAIL [errors]: no suitable device at index " << args.device << "\n";
+        return 1;
+    }
+    auto testWindow = std::make_unique<TestWindow>(windowsDevice, "NoGraphicsAPI - errors test",
+                                                   "It pretends that things go wrong, such as a GPU that crashes, to see what the library does then.\n"
+                                                   "It should look like a black rectangle that is sometimes larger, or not there.");
+    auto window = testWindow->open(350, 64);
     auto surface = ngapi::createSurface(window);
     for (int part = 0; part < 4; part++)
     {
@@ -1508,23 +1519,26 @@ int main(int argc, char** argv)
             std::cerr << "FAIL [errors]: no suitable device at index " << args.device << "\n";
             return 1;
         }
+        testWindow->show(part == 0 ? "Right now: pictures that can't be shown, and no memory left" : "Right now: a GPU that crashes, but not really");
         if (part == 0)
         {
             testPipelines(device);
             testCommandBuffers(device); // first: the device has no command buffers yet
             testObjects(device);
-            testSwapchain(device, window, surface);
+            testSwapchain(device, *testWindow, window, surface);
         }
         else
         {
-            testLost(device, window, surface, part == 1 ? Notices::Submit : part == 2 ? Notices::Swapchain
-                                                                                      : Notices::Wait);
+            testLost(device, *testWindow, surface, part == 1 ? Notices::Submit : part == 2 ? Notices::Swapchain
+                                                                                           : Notices::Wait);
         }
         gpuDestroyDevice(device);
     }
     ngapi::destroySurface(window, surface);
-    test::endValidationCapture();
     ngapi::destroyWindow(window);
+    testWindow.reset();
+    gpuDestroyDevice(windowsDevice);
+    test::endValidationCapture();
     gpuDestroyInstance();
 
     // VK_KHR_device_fault, without validation if that is too old for it.
