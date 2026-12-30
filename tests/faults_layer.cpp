@@ -29,6 +29,8 @@ namespace
     };
     std::mutex marksMutex;
     std::map<VkCommandBuffer, std::vector<Mark>> marks;
+    std::map<VkBuffer, std::pair<VkDeviceMemory, VkDeviceSize>> boundTo; // for where the CPU has what is marked
+    std::map<VkDeviceMemory, uint8_t*> mapped;
     bool tellsFaults = false; // theDevice was created with VK_EXT_device_fault and its feature
 
     template <typename Function>
@@ -176,7 +178,7 @@ namespace
     VKAPI_ATTR VkResult VKAPI_CALL deviceExtensions(VkPhysicalDevice device, const char* layer, uint32_t* count, VkExtensionProperties* properties)
     {
         const auto next = nextInstance<PFN_vkEnumerateDeviceExtensionProperties>("vkEnumerateDeviceExtensionProperties");
-        if (layer != nullptr || (faults.missingExtension == nullptr && !faults.faultExtension && !faults.bufferMarkers))
+        if (layer != nullptr)
         {
             return next(device, layer, count, properties);
         }
@@ -185,7 +187,8 @@ namespace
         std::vector<VkExtensionProperties> all(total);
         next(device, nullptr, &total, all.data());
         std::erase_if(all, [](const VkExtensionProperties& extension)
-                      { return faults.missingExtension != nullptr && std::strcmp(extension.extensionName, faults.missingExtension) == 0; });
+                      { return (faults.missingExtension != nullptr && std::strcmp(extension.extensionName, faults.missingExtension) == 0) ||
+                               std::strcmp(extension.extensionName, VK_AMD_BUFFER_MARKER_EXTENSION_NAME) == 0; }); // the driver's
         if (faults.faultExtension)
         {
             all.push_back({ VK_EXT_DEVICE_FAULT_EXTENSION_NAME, VK_EXT_DEVICE_FAULT_SPEC_VERSION });
@@ -288,12 +291,22 @@ namespace
 
     VKAPI_ATTR VkResult VKAPI_CALL bindBufferMemory(VkDevice device, VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize offset)
     {
+        {
+            std::lock_guard lock(marksMutex);
+            boundTo[buffer] = { memory, offset };
+        }
         return outOfMemory() ? VK_ERROR_OUT_OF_DEVICE_MEMORY : nextDevice<PFN_vkBindBufferMemory>("vkBindBufferMemory")(device, buffer, memory, offset);
     }
 
     VKAPI_ATTR VkResult VKAPI_CALL mapMemory(VkDevice device, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize size, VkMemoryMapFlags flags, void** result)
     {
-        return outOfMemory() ? VK_ERROR_OUT_OF_DEVICE_MEMORY : nextDevice<PFN_vkMapMemory>("vkMapMemory")(device, memory, offset, size, flags, result);
+        const VkResult mapping = outOfMemory() ? VK_ERROR_OUT_OF_DEVICE_MEMORY : nextDevice<PFN_vkMapMemory>("vkMapMemory")(device, memory, offset, size, flags, result);
+        if (mapping == VK_SUCCESS)
+        {
+            std::lock_guard lock(marksMutex);
+            mapped[memory] = static_cast<uint8_t*>(*result) - offset;
+        }
+        return mapping;
     }
 
     VKAPI_ATTR VkResult VKAPI_CALL createComputePipelines(VkDevice device, VkPipelineCache cache, uint32_t count, const VkComputePipelineCreateInfo* infos, const VkAllocationCallbacks* allocator, VkPipeline* pipelines)
@@ -383,12 +396,9 @@ namespace
 
     VKAPI_ATTR void VKAPI_CALL cmdWriteBufferMarker2(VkCommandBuffer commandBuffer, VkPipelineStageFlags2 stage, VkBuffer buffer, VkDeviceSize offset, uint32_t value)
     {
-        VkBufferDeviceAddressInfo info = {};
-        info.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
-        info.buffer = buffer;
-        const VkDeviceAddress address = nextDevice<PFN_vkGetBufferDeviceAddress>("vkGetBufferDeviceAddress")(theDevice, &info); // on lavapipe the CPU's
         std::lock_guard lock(marksMutex);
-        marks[commandBuffer].push_back({ reinterpret_cast<uint32_t*>(address + offset), value, stage == VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT });
+        const auto& [memory, at] = boundTo.at(buffer);
+        marks[commandBuffer].push_back({ reinterpret_cast<uint32_t*>(mapped.at(memory) + at + offset), value, stage == VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT });
     }
 
     VKAPI_ATTR VkResult VKAPI_CALL queueSubmit2(VkQueue queue, uint32_t count, const VkSubmitInfo2* infos, VkFence fence)
