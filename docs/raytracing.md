@@ -78,7 +78,8 @@ gpuBarrier(commandBuffer, STAGE_ACCELERATION_STRUCTURE_BUILD, STAGE_COMPUTE, HAZ
 - To move things, write the new transforms and build the top level again with
   `MODE_UPDATE`. It is faster, and needs `updateScratchSize`.
 - Free the scratch memory when the build has run. The structures' memory, and
-  the instances if you update them, has to stay.
+  the instances if you update them, has to stay. Destroy a structure before
+  freeing its memory.
 
 ## Tracing
 

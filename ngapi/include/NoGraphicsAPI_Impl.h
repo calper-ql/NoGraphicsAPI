@@ -627,8 +627,9 @@ void* gpuHostToDevicePointer(GpuDevice device, void* ptr);
 
 // MEMORY_DEFAULT, MEMORY_GPU and MEMORY_READBACK each have a pool of a few large blocks. An allocation
 // is a range of one, at a multiple of 256 bytes or more. A pool with no room makes another block, which
-// takes the driver some time: gpuReserveMemory makes them up front, `bytes` in all. MEMORY_DESCRIPTOR
-// has no pool. Freed memory isn't cleared, and is handed out again with what was in it.
+// takes the driver some time: gpuReserveMemory makes them up front, `bytes` in all, which stay. Other
+// blocks go back to the driver when all in them is freed, but for a spare one. MEMORY_DESCRIPTOR has
+// no pool. Freed memory isn't cleared, and is handed out again with what was in it.
 struct GpuMemoryStats
 {
     uint64_t reserved = 0;    // bytes in the pool's blocks

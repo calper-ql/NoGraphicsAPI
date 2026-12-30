@@ -88,7 +88,7 @@ be two: the first and the last it can be. After them comes
 | `in or near "particles", but at the CPU's address` | `gpuHostToDevicePointer` was forgotten |
 | `about 64 KB past the end of "particles"` | An index is too large |
 | `past the end of the library's copy of a texture heap` | An index into the texture heap is too large. Some GPUs need their own copy of it |
-| `in or near "old heap", which was freed` | A pointer into a texture heap was used after the heap was freed |
+| `in or near "old level", which was freed` | Memory was used after `gpuFree`, or freed before the GPU was done with it |
 | `nowhere near any memory from gpuMalloc` | The memory the pointer is in was never written, or was overwritten |
 | `the driver knows of no bad address` | A shader that doesn't end, or takes longer than the driver allows |
 | `the driver didn't notice` | Any of these: the GPU stopped before the work's end, but the driver called it done |

@@ -24,6 +24,7 @@
 #include <deque>
 #include <mutex>
 #include <optional>
+#include <ranges>
 #include <shared_mutex>
 #include <string>
 #include <thread>
@@ -335,6 +336,7 @@ static std::string forName(const char* name)
 // The name of what the library allocates for itself.
 static constexpr const char* librarysOwn = "NoGraphicsAPI";
 static constexpr const char* librarysHeap = "NoGraphicsAPI texture heap"; // DeviceQueue::patchedDescriptors
+static constexpr const char* librarysBlock = "NoGraphicsAPI block";       // all of a pool's block, once it is freed
 static bool isLibrarys(const std::string& name)
 {
     return name == librarysOwn || name == librarysHeap;
@@ -762,7 +764,7 @@ VkStencilOp gpuOpToVkStencilOp(OP op)
 // A buffer over the whole of its own VkDeviceMemory, bound at its start: a pool's block, or an
 // allocation of its own (descriptor heaps). `address` and `ptr` are the buffer's start, so a pointer
 // into it is at offset (pointer - address) both in the buffer and in the memory.
-struct MemoryBlock;
+struct MemoryPool;
 struct Allocation
 {
     VkBuffer buffer = VK_NULL_HANDLE;
@@ -771,14 +773,14 @@ struct Allocation
     VkDeviceAddress address = 0;
     void* ptr = nullptr;
     VkBufferUsageFlags usage = 0;
-    MemoryBlock* block = nullptr; // a pool's block: what's in it handed out by range
+    MemoryPool* pool = nullptr; // whose block it is, if it is one: what's in it is handed out by range
 };
 
 // gpuMalloc's pools. A buffer with memory of its own takes the driver 50 to 100 us, so each kind of
 // memory is a few large blocks, made up front (gpuReserveMemory) or when the pool runs out. An
 // allocation is a range of one. Its pointer is the block's plus an offset, and any pointer into it
-// leads back to the block by the block's start. Blocks stay until the device is destroyed.
-struct MemoryPool;
+// leads back to the block by the block's start. A block that nothing is left in goes back to the
+// driver (poolFree), so only what holds the pool's mutex may point to one.
 struct NamedBytes
 {
     uint64_t bytes = 0;
@@ -796,7 +798,7 @@ struct MemoryBlock
     Allocation alloc;
     RangeAllocator ranges;
     std::map<uint64_t, NamedBytes> live; // by offset
-    MemoryPool* pool = nullptr;
+    std::deque<NamedMemory> freed;       // the last few that were, the latest first
 };
 struct MemoryPool
 {
@@ -805,8 +807,15 @@ struct MemoryPool
     VkBufferUsageFlags usage = 0;
     VkMemoryPropertyFlags properties = 0;
     VkDeviceSize blockSize = 0;
+    VkDeviceSize keep = 0; // gpuReserveMemory's bytes, which stay
     const char* name = "";
     GpuMemoryStats stats = {};
+
+    auto blockAt(VkDeviceAddress start)
+    {
+        return std::find_if(blocks.begin(), blocks.end(), [&](const auto& block)
+                            { return block->alloc.address == start; });
+    }
 };
 
 struct VulkanInstance
@@ -1063,7 +1072,7 @@ struct VulkanDevice
     std::map<uintptr_t, Allocation> allocationsByPtr;
     // MEMORY_DESCRIPTOR allocations, which have no pool. Shared with the command buffers that use them.
     std::map<VkDeviceAddress, std::shared_ptr<const NamedBytes>> liveDescriptors;
-    std::deque<NamedMemory> freedDescriptors; // the last few that were: the GPU can crash there, as it can't in a pool
+    std::deque<NamedMemory> freedMemory; // what was in the last few that were freed, the latest first: the GPU can crash there
     Allocation samplerDescriptors;
     // gpuMalloc's pools, by MEMORY: DEFAULT, GPU, READBACK (MEMORY_DESCRIPTOR: allocations of their own).
     MemoryPool pools[3];
@@ -1574,16 +1583,22 @@ struct VulkanDevice
         return key < reinterpret_cast<uintptr_t>(it->second.ptr) + it->second.size ? it->second : Allocation{};
     }
 
-    void freeAllocation(Allocation alloc)
+    // `had` is what was in a pool's block, for messages.
+    void freeAllocation(Allocation alloc, std::deque<NamedMemory> had = {})
     {
+        if (alloc.pool != nullptr)
+        {
+            had.push_back({ alloc.pool->name, alloc.address, 0, { alloc.size, librarysBlock } });
+        }
         {
             std::unique_lock lock(allocationsMutex);
             if (const auto descriptors = liveDescriptors.find(alloc.address); descriptors != liveDescriptors.end())
             {
-                freedDescriptors.push_front({ "MEMORY_DESCRIPTOR", alloc.address, 0, *descriptors->second });
-                freedDescriptors.resize(std::min<size_t>(freedDescriptors.size(), 16));
+                had.push_back({ "MEMORY_DESCRIPTOR", alloc.address, 0, *descriptors->second });
                 liveDescriptors.erase(descriptors);
             }
+            freedMemory.insert(freedMemory.begin(), had.begin(), had.end());
+            freedMemory.resize(std::min<size_t>(freedMemory.size(), 256));
             allocationsByAddress.erase(alloc.address);
             if (alloc.ptr)
             {
@@ -1609,7 +1624,7 @@ struct VulkanDevice
 
     // A buffer over memory of its own; none if there isn't that much. `shift` (when asked for) is how far past its start the first
     // byte at `alignment` is; the buffer is that much longer.
-    Allocation createAllocation(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties, VkDeviceSize alignment, VkDeviceSize* shift = nullptr)
+    Allocation createAllocation(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties, VkDeviceSize alignment, VkDeviceSize* shift = nullptr, MemoryPool* pool = nullptr)
     {
         // Compared before they are added, which could wrap around.
         const VkDeviceSize most = mostBytes(usage);
@@ -1620,7 +1635,7 @@ struct VulkanDevice
 
         // (Room for the shift: the buffer's start is aligned to its own requirement only.)
         const VkDeviceSize room = size + (alignment > 1 ? alignment - 1 : 0);
-        Allocation alloc = { .size = room, .usage = usage };
+        Allocation alloc = { .size = room, .usage = usage, .pool = pool };
 
         VkBufferCreateInfo bufferInfo = {};
         bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -1677,6 +1692,8 @@ struct VulkanDevice
 
         {
             std::unique_lock lock(allocationsMutex);
+            std::erase_if(freedMemory, [&](const NamedMemory& memory)
+                          { return memory.address < alloc.address + alloc.size && alloc.address < memory.address + memory.range.bytes; });
             allocationsByAddress[alloc.address] = alloc;
             if (alloc.ptr)
             {
@@ -1735,27 +1752,37 @@ struct VulkanDevice
         }
         align = std::max(align, grain);
         bytes = (std::max<VkDeviceSize>(bytes, 1) + grain - 1) & ~(grain - 1);
-        std::scoped_lock lock(pool.mutex);
-        for (auto& block : pool.blocks)
+        const VkDeviceSize blockBytes = std::clamp<VkDeviceSize>((bytes + align + (1ull << 20) - 1) & ~((1ull << 20) - 1), pool.blockSize, most);
+        while (true)
         {
-            if (block->ranges.largestFree() < bytes)
             {
-                continue;
+                std::scoped_lock lock(pool.mutex);
+                for (auto& block : pool.blocks)
+                {
+                    if (block->ranges.largestFree() < bytes)
+                    {
+                        continue;
+                    }
+                    const uint64_t at = block->ranges.allocate(bytes, align);
+                    if (at != RangeAllocator::kNone)
+                    {
+                        return poolTake(pool, *block, at, bytes, name, out, offset);
+                    }
+                }
+                if (MemoryBlock* block = addBlock(pool, blockBytes); block != nullptr)
+                {
+                    pool.stats.grown++;
+                    const uint64_t at = block->ranges.allocate(bytes, align);
+                    return at != RangeAllocator::kNone && poolTake(pool, *block, at, bytes, name, out, offset);
+                }
             }
-            const uint64_t at = block->ranges.allocate(bytes, align);
-            if (at != RangeAllocator::kNone)
+            if (!freeSpares())
             {
-                return poolTake(pool, *block, at, bytes, name, out, offset);
+                std::scoped_lock lock(pool.mutex);
+                reportNoMemory(pool, blockBytes, name);
+                return false;
             }
         }
-        MemoryBlock* block = addBlock(pool, std::clamp<VkDeviceSize>((bytes + align + (1ull << 20) - 1) & ~((1ull << 20) - 1), pool.blockSize, most), name);
-        if (block == nullptr)
-        {
-            return false;
-        }
-        pool.stats.grown++;
-        const uint64_t at = block->ranges.allocate(bytes, align);
-        return at != RangeAllocator::kNone && poolTake(pool, *block, at, bytes, name, out, offset);
     }
 
     bool poolTake(MemoryPool& pool, MemoryBlock& block, uint64_t at, VkDeviceSize bytes, const char* name, Allocation* out, VkDeviceSize* offset)
@@ -1769,51 +1796,112 @@ struct VulkanDevice
         return true;
     }
 
-    // A block of `bytes` in the pool (its mutex held).
-    MemoryBlock* addBlock(MemoryPool& pool, VkDeviceSize bytes, const char* name = nullptr)
+    // (The pool's mutex held.)
+    static void reportNoMemory(const MemoryPool& pool, VkDeviceSize bytes, const char* name = nullptr)
+    {
+        report("%s: there is no memory left for another %llu MB (%llu MB in %zu blocks)%s", pool.name,
+               static_cast<unsigned long long>(bytes >> 20), static_cast<unsigned long long>(pool.stats.reserved >> 20), pool.blocks.size(), forName(name).c_str());
+    }
+
+    // A block of `bytes` in the pool (its mutex held), or null if there is no memory for it.
+    MemoryBlock* addBlock(MemoryPool& pool, VkDeviceSize bytes)
     {
         NGAPI_PROFILE("gpu.pool_block");
         auto block = std::make_unique<MemoryBlock>();
-        block->alloc = createAllocation(bytes, pool.usage, pool.properties, 1);
+        block->alloc = createAllocation(bytes, pool.usage, pool.properties, 1, nullptr, &pool);
         if (block->alloc.buffer == VK_NULL_HANDLE)
         {
-            report("%s: there is no memory left for another %llu MB (%llu MB in %zu blocks)%s", pool.name,
-                   static_cast<unsigned long long>(bytes >> 20), static_cast<unsigned long long>(pool.stats.reserved >> 20), pool.blocks.size(), forName(name).c_str());
             return nullptr;
         }
-        block->alloc.block = block.get();
         block->ranges = RangeAllocator(bytes);
-        block->pool = &pool;
-        {
-            std::unique_lock lock(allocationsMutex);
-            allocationsByAddress[block->alloc.address].block = block.get();
-            if (block->alloc.ptr)
-            {
-                allocationsByPtr[reinterpret_cast<uintptr_t>(block->alloc.ptr)].block = block.get();
-            }
-        }
         pool.stats.reserved += bytes;
         pool.stats.blocks++;
         pool.blocks.push_back(std::move(block));
         return pool.blocks.back().get();
     }
 
+    // Takes the blocks that nothing is left in out of the pool (its mutex held), except for what
+    // gpuReserveMemory was asked for, and one spare of the usual size if `keepSpare`. Without that, an app
+    // that allocates and frees a little where a block is just full would have the driver make one each time.
+    // The last ones made go first: a large one shouldn't stay in place of those that were reserved.
+    static std::vector<std::unique_ptr<MemoryBlock>> takeUnused(MemoryPool& pool, bool keepSpare)
+    {
+        std::vector<std::unique_ptr<MemoryBlock>> unused;
+        for (auto& block : std::views::reverse(pool.blocks))
+        {
+            if (!block->live.empty() || pool.stats.reserved - block->alloc.size < pool.keep)
+            {
+                continue;
+            }
+            if (keepSpare && block->alloc.size == pool.blockSize)
+            {
+                keepSpare = false;
+                continue;
+            }
+            pool.stats.reserved -= block->alloc.size;
+            pool.stats.blocks--;
+            unused.push_back(std::move(block));
+        }
+        std::erase(pool.blocks, nullptr);
+        return unused;
+    }
+
+    // Gives blocks back to the driver. Without the pool's mutex: it can take a while, and other threads would wait.
+    void freeBlocks(std::vector<std::unique_ptr<MemoryBlock>> blocks)
+    {
+        for (auto& block : blocks)
+        {
+            NGAPI_PROFILE("gpu.free_pool_block");
+            freeAllocation(block->alloc, std::move(block->freed));
+        }
+    }
+
+    // For when there is no memory left. False if no pool had a spare block.
+    bool freeSpares()
+    {
+        bool any = false;
+        for (MemoryPool& pool : pools)
+        {
+            std::unique_lock lock(pool.mutex);
+            auto unused = takeUnused(pool, false);
+            lock.unlock();
+            any = any || !unused.empty();
+            freeBlocks(std::move(unused));
+        }
+        return any;
+    }
+
     // Gives a pooled range back: `alloc` the block it's in, `offset` where in it. False when no range
-    // starts there.
+    // starts there. The driver gets the block back if nothing is left in it.
     bool poolFree(const Allocation& alloc, VkDeviceSize offset)
     {
-        MemoryBlock& block = *alloc.block;
-        MemoryPool& pool = *block.pool;
-        std::scoped_lock lock(pool.mutex);
-        auto it = block.live.find(offset);
-        if (it == block.live.end())
+        MemoryPool& pool = *alloc.pool;
+        std::vector<std::unique_ptr<MemoryBlock>> unused;
         {
-            return false;
+            std::scoped_lock lock(pool.mutex);
+            const auto found = pool.blockAt(alloc.address);
+            if (found == pool.blocks.end())
+            {
+                return false;
+            }
+            MemoryBlock& block = **found;
+            const auto it = block.live.find(offset);
+            if (it == block.live.end())
+            {
+                return false;
+            }
+            block.ranges.free(it->first, it->second.bytes);
+            pool.stats.used -= it->second.bytes;
+            pool.stats.allocations--;
+            block.freed.push_front({ pool.name, alloc.address + offset, 0, std::move(it->second) });
+            block.freed.resize(std::min<size_t>(block.freed.size(), 64));
+            block.live.erase(it);
+            if (block.live.empty())
+            {
+                unused = takeUnused(pool, true);
+            }
         }
-        block.ranges.free(it->first, it->second.bytes);
-        pool.stats.used -= it->second.bytes;
-        pool.stats.allocations--;
-        block.live.erase(it);
+        freeBlocks(std::move(unused));
         return true;
     }
 
@@ -1821,14 +1909,19 @@ struct VulkanDevice
     std::string nameAt(VkDeviceAddress address)
     {
         const Allocation alloc = findAllocation(address);
-        if (alloc.block == nullptr)
+        if (alloc.pool == nullptr)
         {
             std::shared_lock lock(allocationsMutex);
             const auto found = liveDescriptors.find(alloc.address);
             return found != liveDescriptors.end() ? found->second->name : "";
         }
-        std::scoped_lock lock(alloc.block->pool->mutex);
-        const auto& live = alloc.block->live;
+        std::scoped_lock lock(alloc.pool->mutex);
+        const auto block = alloc.pool->blockAt(alloc.address);
+        if (block == alloc.pool->blocks.end())
+        {
+            return "";
+        }
+        const auto& live = (*block)->live;
         auto after = live.upper_bound(address - alloc.address);
         if (after == live.begin())
         {
@@ -1868,10 +1961,11 @@ struct VulkanDevice
         const std::vector<NamedMemory> all = everyAllocation();
         const auto called = [](const NamedMemory& memory)
         {
-            return memory.range.name == librarysHeap  ? "the library's copy of a texture heap"
-                   : memory.range.name == librarysOwn ? "the library's own memory"
-                                                      : (memory.range.name.empty() ? "memory without a name" : "\"" + memory.range.name + "\"") +
-                                                            " (" + std::to_string(memory.range.bytes) + " bytes of " + memory.memory + ")";
+            return memory.range.name == librarysHeap    ? "the library's copy of a texture heap"
+                   : memory.range.name == librarysOwn   ? "the library's own memory"
+                   : memory.range.name == librarysBlock ? std::string("a block of ") + memory.memory
+                                                        : (memory.range.name.empty() ? "memory without a name" : "\"" + memory.range.name + "\"") +
+                                                              " (" + std::to_string(memory.range.bytes) + " bytes of " + memory.memory + ")";
         };
         const auto overlaps = [&](uint64_t start, uint64_t bytes)
         {
@@ -1903,7 +1997,7 @@ struct VulkanDevice
         }
         {
             std::shared_lock lock(allocationsMutex);
-            for (const NamedMemory& memory : freedDescriptors)
+            for (const NamedMemory& memory : freedMemory)
             {
                 if (overlaps(memory.address, memory.range.bytes))
                 {
@@ -2612,6 +2706,10 @@ void* gpuMallocHidden(VulkanDevice* vulkanDevice, size_t bytes, size_t align, ME
             // The descriptor heaps: few, made once, with usages of their own: allocations of their own.
             VkDeviceSize shift = 0;
             auto alloc = vulkanDevice->createAllocation(bytes, usage, properties, align, &shift);
+            if (alloc.ptr == nullptr && vulkanDevice->freeSpares())
+            {
+                alloc = vulkanDevice->createAllocation(bytes, usage, properties, align, &shift);
+            }
             if (alloc.ptr == nullptr)
             {
                 report("MEMORY_DESCRIPTOR: there is no memory left for another %llu MB, or the device doesn't allow that much%s",
@@ -2709,7 +2807,7 @@ void gpuFree(GpuDevice device, void* ptr)
     Allocation host = vulkanDevice->findAllocation(ptr);
     if (host.buffer != VK_NULL_HANDLE)
     {
-        if (host.block == nullptr)
+        if (host.pool == nullptr)
         {
             if (!isHeapInUse(vulkanDevice, host.address))
             {
@@ -2725,7 +2823,7 @@ void gpuFree(GpuDevice device, void* ptr)
     Allocation gpu = vulkanDevice->findAllocation(reinterpret_cast<VkDeviceAddress>(ptr));
     if (gpu.buffer != VK_NULL_HANDLE)
     {
-        if (gpu.block == nullptr)
+        if (gpu.pool == nullptr)
         {
             if (!isHeapInUse(vulkanDevice, gpu.address))
             {
@@ -2754,11 +2852,21 @@ void gpuReserveMemory(GpuDevice device, MEMORY memory, uint64_t bytes)
     }
     VulkanDevice* vulkanDevice = device->vulkanDevice;
     MemoryPool& pool = vulkanDevice->pools[memory];
-    std::scoped_lock lock(pool.mutex);
+    std::unique_lock lock(pool.mutex);
+    pool.keep = std::max<VkDeviceSize>(pool.keep, bytes); // already now, so that freeSpares leaves what is made here
     while (pool.stats.reserved < bytes)
     {
-        if (vulkanDevice->addBlock(pool, std::min<VkDeviceSize>(pool.blockSize, std::max<VkDeviceSize>(bytes - pool.stats.reserved, 1ull << 20))) == nullptr)
+        if (vulkanDevice->addBlock(pool, std::min<VkDeviceSize>(pool.blockSize, std::max<VkDeviceSize>(bytes - pool.stats.reserved, 1ull << 20))) != nullptr)
         {
+            continue;
+        }
+        lock.unlock();
+        const bool again = vulkanDevice->freeSpares();
+        lock.lock();
+        if (!again)
+        {
+            vulkanDevice->reportNoMemory(pool, bytes - std::min<VkDeviceSize>(bytes, pool.stats.reserved));
+            pool.keep = std::min<VkDeviceSize>(pool.keep, pool.stats.reserved);
             break;
         }
     }

@@ -191,7 +191,7 @@ int main(int argc, char** argv)
             check(!test::validationFailed(), name + ": presenting without submitting anything");
 
             bool resized = true;
-            for (int size : { 100, 40, 64 })
+            for (int size : { 300, 200, 240 }) // a title bar can keep a window from being narrower
             {
                 ngapi::resizeWindow(window, size, size);
                 for (int frame = 0; frame < 20; frame++)

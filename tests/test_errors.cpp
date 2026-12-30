@@ -206,6 +206,70 @@ namespace
         gpuDestroyDevice(device);
     }
 
+    // When a pool can't have another block, the spare ones of all pools go back first.
+    void testSpares(uint32_t deviceIndex)
+    {
+        constexpr size_t MB = 1 << 20;
+        auto device = gpuCreateDevice(deviceIndex);
+        const auto reserved = [&](MEMORY memory)
+        { return gpuMemoryStats(device, memory).reserved; };
+        const uint64_t before = reserved(MEMORY_DEFAULT);
+        const auto leaveSpares = [&]
+        {
+            // Too large for what is left of the first block.
+            gpuFree(device, gpuMalloc(device, 60 * MB, MEMORY_DEFAULT));
+            gpuFree(device, gpuMalloc(device, 60 * MB, MEMORY_GPU));
+            gpuFree(device, gpuMalloc(device, 1 * MB, MEMORY_READBACK));
+        };
+        leaveSpares();
+        const uint64_t spares = reserved(MEMORY_DEFAULT) - before + reserved(MEMORY_GPU) + reserved(MEMORY_READBACK);
+        messages.clear();
+
+        // Room for a block of 601 MB, but only once the spares are gone.
+        const uint64_t left = faults->memoryLeft;
+        faults->memoryLeft = 610 * MB - spares;
+        void* large = gpuMalloc(device, 600 * MB, MEMORY_GPU);
+        check(spares >= 256 * MB && large != nullptr && messages.empty() && reserved(MEMORY_DEFAULT) == before && reserved(MEMORY_READBACK) == 0,
+              "the spare blocks of all pools go back when there is no memory for another");
+        check(gpuMalloc(device, 600 * MB, MEMORY_GPU, "too much") == nullptr && messages.size() == 1 && messages[0].find("no memory left") != std::string::npos && messages[0].find("\"too much\"") != std::string::npos,
+              "  and if that isn't enough, it is said once");
+        gpuFree(device, large);
+
+        // What was reserved isn't given up for that.
+        messages.clear();
+        faults->memoryLeft = left;
+        gpuReserveMemory(device, MEMORY_READBACK, 40 * MB);
+        leaveSpares();
+        faults->memoryLeft = 0;
+        const uint64_t readback = reserved(MEMORY_READBACK);
+        check(gpuMalloc(device, 1000 * MB, MEMORY_GPU) == nullptr && messages.size() == 1 && readback >= 40 * MB && reserved(MEMORY_READBACK) >= 40 * MB && reserved(MEMORY_GPU) == 0,
+              "  but what was reserved stays");
+        gpuReserveMemory(device, MEMORY_READBACK, 1000 * MB);
+        check(messages.size() == 2, "there is a message when there isn't as much as is to be reserved");
+        const uint64_t most = reserved(MEMORY_READBACK);
+        faults->memoryLeft = left;
+        gpuFree(device, gpuMalloc(device, 100 * MB, MEMORY_READBACK));
+        check(most < 1000 * MB && reserved(MEMORY_READBACK) == most, "  and as much as there was stays, but no more");
+
+        // The others that need new memory give the spares back too: 256 MB of MEMORY_GPU here.
+        messages.clear();
+        faults->memoryLeft = left;
+        leaveSpares();
+        faults->memoryLeft = 1 * MB;
+        void* heap = gpuMalloc(device, 32 * MB, MEMORY_DESCRIPTOR);
+        check(heap != nullptr && messages.empty() && reserved(MEMORY_GPU) == 0, "the spares go back for a texture heap");
+        gpuFree(device, heap);
+        faults->memoryLeft = left;
+        leaveSpares();
+        faults->memoryLeft = 70 * MB;
+        const uint64_t more = reserved(MEMORY_READBACK) + 200 * MB; // the first blocks of it fit without the spares
+        gpuReserveMemory(device, MEMORY_READBACK, more);
+        check(messages.empty() && reserved(MEMORY_READBACK) >= more && reserved(MEMORY_GPU) == 0, "  and for gpuReserveMemory");
+        faults->memoryLeft = left;
+        gpuDestroyDevice(device);
+        check(messages.empty(), "the device can be destroyed after that");
+    }
+
     void testPipelines(GpuDevice device)
     {
         auto compute = shader("compute/Compute");
@@ -721,6 +785,45 @@ namespace
                    crash.at(static_cast<char*>(gpuHostToDevicePointer(crash.device, heap)) + 32);
                    gpuFree(crash.device, heap); });
 
+        // Larger than a pool's blocks, so it has one of its own, which goes back when it is freed.
+        constexpr size_t LEVEL = 300 << 20;
+        const auto oldLevel = [](size_t offset)
+        {
+            return [offset](Crash& crash)
+            {
+                void* level = gpuMalloc(crash.device, LEVEL, MEMORY_GPU, "old level");
+                crash.at(static_cast<char*>(level) + offset);
+                gpuFree(crash.device, level);
+            };
+        };
+        expect("  of a pool", "\n  it read @: in \"old level\" (314572800 bytes of MEMORY_GPU), which was freed", oldLevel(12345));
+        expect("  beside it in its block", "\n  it read @: in a block of MEMORY_GPU, which was freed", oldLevel(LEVEL + 100));
+        expect("  many in a block", "\n  it read @: in \"new\" (1048576 bytes of MEMORY_GPU), which was freed", [](Crash& crash)
+               {
+                   // Two blocks, and the first goes back: the second is the spare.
+                   void* large = gpuMalloc(crash.device, 200 << 20, MEMORY_GPU);
+                   std::vector<void*> all;
+                   for (int i = 0; i < 100; i++)
+                   {
+                       all.push_back(gpuMalloc(crash.device, 1 << 20, MEMORY_GPU, "old"));
+                   }
+                   void* old = all.front(); // in the first block
+                   gpuFree(crash.device, old);
+                   all.front() = gpuMalloc(crash.device, 1 << 20, MEMORY_GPU, "new");
+                   crash.at(static_cast<char*>(old) + 5);
+                   const bool same = all.front() == old;
+                   gpuFree(crash.device, large);
+                   for (void* ptr : all)
+                   {
+                       gpuFree(crash.device, ptr);
+                   }
+                   check(same && gpuMemoryStats(crash.device, MEMORY_GPU).blocks == 1, "  (one block went back)"); });
+        expect("  whose address is used again", "\n  it read @: 100 bytes past the end of \"new level\" (314572800 bytes of MEMORY_GPU)", [&](Crash& crash)
+               {
+                   oldLevel(0)(crash);
+                   faults->addressCount = 0;
+                   crash.at(crash.allocate(LEVEL, MEMORY_GPU, "new level") + LEVEL + 100); });
+
         bool copiesHeaps = false;
         lose(deviceIndex, "the device", "\n  it read 0x0: a null pointer", [&](Crash& crash)
              {
@@ -1041,6 +1144,7 @@ int main(int argc, char** argv)
     gpuCreateInstance();
     test::beginValidationCapture();
     testLittleMemory(args.device);
+    testSpares(args.device);
     testWhyLost(args.device);
     testHeapInUse(args.device);
     for (int part = 0; part < 4; part++)

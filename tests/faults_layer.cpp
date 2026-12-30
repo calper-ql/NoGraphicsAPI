@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -18,7 +19,9 @@ namespace
     PFN_vkGetDeviceProcAddr nextDeviceProcAddr = nullptr;
     VkInstance theInstance = VK_NULL_HANDLE;
     VkDevice theDevice = VK_NULL_HANDLE;
-    bool tellsFaults = false; // theDevice was created with VK_EXT_device_fault and its feature
+    std::mutex memorySizesMutex;
+    std::map<VkDeviceMemory, VkDeviceSize> memorySizes; // for `faults.memoryLeft`
+    bool tellsFaults = false;                           // theDevice was created with VK_EXT_device_fault and its feature
 
     template <typename Function>
     Function nextInstance(const char* name)
@@ -240,7 +243,29 @@ namespace
 
     VKAPI_ATTR VkResult VKAPI_CALL allocateMemory(VkDevice device, const VkMemoryAllocateInfo* info, const VkAllocationCallbacks* allocator, VkDeviceMemory* result)
     {
-        return outOfMemory() ? VK_ERROR_OUT_OF_DEVICE_MEMORY : nextDevice<PFN_vkAllocateMemory>("vkAllocateMemory")(device, info, allocator, result);
+        std::lock_guard lock(memorySizesMutex);
+        if (outOfMemory() || info->allocationSize > faults.memoryLeft)
+        {
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+        const VkResult allocated = nextDevice<PFN_vkAllocateMemory>("vkAllocateMemory")(device, info, allocator, result);
+        if (allocated == VK_SUCCESS)
+        {
+            faults.memoryLeft -= info->allocationSize;
+            memorySizes[*result] = info->allocationSize;
+        }
+        return allocated;
+    }
+
+    VKAPI_ATTR void VKAPI_CALL freeMemory(VkDevice device, VkDeviceMemory memory, const VkAllocationCallbacks* allocator)
+    {
+        std::lock_guard lock(memorySizesMutex);
+        if (const auto size = memorySizes.find(memory); size != memorySizes.end())
+        {
+            faults.memoryLeft += size->second;
+            memorySizes.erase(size);
+        }
+        nextDevice<PFN_vkFreeMemory>("vkFreeMemory")(device, memory, allocator);
     }
 
     VKAPI_ATTR VkResult VKAPI_CALL bindBufferMemory(VkDevice device, VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize offset)
@@ -392,6 +417,7 @@ namespace
         { "vkCreateShaderModule", any(&createShaderModule) },
         { "vkCreateBuffer", any(&createBuffer) },
         { "vkAllocateMemory", any(&allocateMemory) },
+        { "vkFreeMemory", any(&freeMemory) },
         { "vkBindBufferMemory", any(&bindBufferMemory) },
         { "vkMapMemory", any(&mapMemory) },
         { "vkCreateComputePipelines", any(&createComputePipelines) },

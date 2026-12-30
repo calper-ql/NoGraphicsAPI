@@ -1,16 +1,20 @@
 // Headless checks of gpuMalloc's pools: the range allocator they hand memory
 // out with (on its own, against a plain model of the same block), then
-// gpuReserveMemory and gpuMemoryStats.
+// gpuReserveMemory and gpuMemoryStats, and when a block goes back to the driver.
 #include "test_common.h"
 
 #include "RangeAllocator.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <iterator>
 #include <map>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace
@@ -183,6 +187,172 @@ namespace
         lastMessage = message;
     }
 
+    // A block that nothing is left in goes back to the driver, except for one spare and what was reserved.
+    void testGivenBack(uint32_t deviceIndex)
+    {
+        gpuSetMessageHook(onMessage);
+        messages = 0;
+        auto device = gpuCreateDevice(deviceIndex);
+        constexpr size_t MB = 1 << 20;
+        const std::pair<MEMORY, const char*> kinds[] = { { MEMORY_DEFAULT, "MEMORY_DEFAULT" }, { MEMORY_GPU, "MEMORY_GPU" }, { MEMORY_READBACK, "MEMORY_READBACK" } };
+        std::mt19937 random(7);
+        for (const auto& [memory, kind] : kinds)
+        {
+            const std::string name = kind;
+            const auto stats = [&, memory = memory]
+            { return gpuMemoryStats(device, memory); };
+            const GpuMemoryStats before = stats();
+            const auto fill = [&, memory = memory](uint64_t blocks)
+            {
+                std::vector<void*> all;
+                while (stats().blocks < blocks)
+                {
+                    all.push_back(gpuMalloc(device, 5 * MB, memory));
+                }
+                std::shuffle(all.begin(), all.end(), random);
+                return all;
+            };
+
+            std::vector<void*> level = fill(before.blocks + 4);
+            const GpuMemoryStats full = stats();
+            void* last = level.back(); // stays, with what is in it
+            level.pop_back();
+            void* lastGpu = memory == MEMORY_GPU ? last : gpuHostToDevicePointer(device, last);
+            if (memory != MEMORY_GPU)
+            {
+                memset(last, 0x5a, 5 * MB);
+            }
+            for (void* ptr : level)
+            {
+                gpuFree(device, ptr);
+            }
+            const GpuMemoryStats one = stats();
+            const auto* bytes = static_cast<const uint8_t*>(last);
+            check(one.blocks <= before.blocks + 2 && one.reserved < full.reserved && one.allocations == before.allocations + 1, name + ": blocks that nothing is left in go back");
+            check(memory == MEMORY_GPU || (gpuHostToDevicePointer(device, last) == lastGpu && std::all_of(bytes, bytes + 5 * MB, [](uint8_t byte)
+                                                                                                          { return byte == 0x5a; })),
+                  name + ": and one that something is left in doesn't");
+            gpuFree(device, last);
+            const GpuMemoryStats none = stats();
+            check(none.used == before.used && none.blocks == before.blocks + 1 && none.reserved < full.reserved, name + ": one is kept as a spare");
+
+            // Just more than what there is room for, again and again.
+            level = fill(none.blocks + 1);
+            const uint64_t grown = stats().grown;
+            void* more = level.back();
+            for (int i = 0; i < 100; i++)
+            {
+                gpuFree(device, more);
+                more = gpuMalloc(device, 5 * MB, memory);
+            }
+            level.back() = more;
+            check(stats().grown <= grown + 1, name + ": which saves making one again and again");
+            for (void* ptr : level)
+            {
+                gpuFree(device, ptr);
+            }
+            check(stats().reserved == none.reserved && stats().blocks == none.blocks, name + ": there is never more than one spare");
+
+            void* large = gpuMalloc(device, 300 * MB, memory);
+            const bool made = large != nullptr && stats().blocks == none.blocks + 1 && stats().reserved >= none.reserved + 300 * MB;
+            gpuFree(device, large);
+            check(made && stats().reserved == none.reserved, name + ": one larger than usual goes back at once");
+            check(memory == MEMORY_GPU || gpuHostToDevicePointer(device, large) == nullptr, name + ": and its pointers aren't known any more");
+
+            const uint64_t reserve = none.reserved * 2 + 3 * MB;
+            gpuReserveMemory(device, memory, reserve);
+            gpuReserveMemory(device, memory, MB);
+            const uint64_t reserved = stats().reserved;
+            level = fill(stats().blocks + 3);
+            for (void* ptr : level)
+            {
+                gpuFree(device, ptr);
+            }
+            check(stats().reserved >= reserve && stats().reserved <= reserved + (none.reserved - before.reserved) && stats().used == before.used, name + ": what was reserved stays");
+        }
+
+        // The block went back before, so there is nothing that knows this pointer.
+        void* large = gpuMalloc(device, 300 * MB, MEMORY_GPU);
+        gpuFree(device, large);
+        check(messages == 0, "freeing says nothing");
+        gpuFree(device, large);
+        check(messages == 1 && lastMessage.find("freed twice") != std::string::npos, "but when it is done twice, though the block is gone");
+        gpuDestroyDevice(device);
+        check(messages == 1 && !test::validationFailed(), "the device can be destroyed after that");
+        gpuSetMessageHook(nullptr);
+    }
+
+    // Threads that make blocks come and go below each other.
+    void testThreads(uint32_t deviceIndex)
+    {
+        auto device = gpuCreateDevice(deviceIndex);
+        GpuMemoryStats before[3];
+        for (int memory = 0; memory < 3; memory++)
+        {
+            before[memory] = gpuMemoryStats(device, static_cast<MEMORY>(memory));
+        }
+        std::atomic<int> wrong = 0;
+        std::vector<std::thread> threads;
+        for (uint32_t t = 0; t < 8; t++)
+        {
+            threads.emplace_back([&, t]
+                                 {
+                struct Range
+                {
+                    uint32_t* ptr;
+                    void* gpu;
+                    size_t last; // index
+                    uint32_t value;
+                };
+                std::mt19937 random(t);
+                std::vector<Range> ranges;
+                for (uint32_t step = 0; step < 400; step++)
+                {
+                    if (ranges.size() < 3 && step < 390)
+                    {
+                        const auto memory = static_cast<MEMORY>(random() % 3);
+                        const size_t bytes = 4096 + random() % (30u << 20) / 4 * 4;
+                        void* ptr = gpuMalloc(device, bytes, memory);
+                        wrong += ptr == nullptr;
+                        if (ptr == nullptr)
+                        {
+                            continue;
+                        }
+                        ranges.push_back(memory == MEMORY_GPU ? Range{ nullptr, ptr } : Range{ static_cast<uint32_t*>(ptr), gpuHostToDevicePointer(device, ptr), bytes / 4 - 1, t << 16 | step });
+                        if (const Range& range = ranges.back(); range.ptr != nullptr)
+                        {
+                            range.ptr[0] = range.ptr[range.last] = range.value;
+                        }
+                    }
+                    else if (!ranges.empty())
+                    {
+                        std::swap(ranges[random() % ranges.size()], ranges.back());
+                        const Range range = ranges.back();
+                        ranges.pop_back();
+                        if (range.ptr != nullptr)
+                        {
+                            wrong += range.ptr[0] != range.value || range.ptr[range.last] != range.value || gpuHostToDevicePointer(device, range.ptr) != range.gpu;
+                        }
+                        gpuFree(device, range.ptr != nullptr ? range.ptr : range.gpu);
+                    }
+                } });
+        }
+        for (std::thread& thread : threads)
+        {
+            thread.join();
+        }
+        bool back = true;
+        uint64_t grown = 0;
+        for (int memory = 0; memory < 3; memory++)
+        {
+            const GpuMemoryStats after = gpuMemoryStats(device, static_cast<MEMORY>(memory));
+            back = back && after.used == before[memory].used && after.blocks <= before[memory].blocks + 1;
+            grown += after.grown;
+        }
+        check(wrong == 0 && back && !test::validationFailed(), "8 threads: every range is its own, while " + std::string(grown > 20 ? "many" : "few") + " blocks come and go");
+        gpuDestroyDevice(device);
+    }
+
     // More than there can be: refused with a message, and without asking Vulkan for what it doesn't allow.
     void testTooMuch(GpuDevice device)
     {
@@ -298,6 +468,8 @@ int main(int argc, char** argv)
     testPools(device);
     testTooMuch(device);
     gpuDestroyDevice(device);
+    testGivenBack(args.device);
+    testThreads(args.device);
     testNames(args.device);
     test::endValidationCapture();
     gpuDestroyInstance();

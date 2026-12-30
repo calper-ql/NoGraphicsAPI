@@ -42,6 +42,15 @@ works for a pointer into the middle of an allocation too.
 - Allocations are cheap. They come from large blocks, and start at a multiple of
   at least 256 bytes. `gpuReserveMemory` makes the blocks up front, and
   `gpuMemoryStats` tells how full they are.
+- When everything in a block is freed, the driver gets it back. Each kind of
+  memory keeps one spare block, and what `gpuReserveMemory` was asked for.
+  Freeing a block and making another can have the GPU finish its work first. To
+  avoid that, reserve the most that you will need.
+- So using memory after `gpuFree` can crash the GPU. Destroy a texture or an
+  acceleration structure before freeing the memory it is in.
+- An allocation larger than a block has one of its own, which goes back as soon
+  as it is freed. That takes time, so don't do it in every frame. Blocks are 64 MB
+  for `MEMORY_DEFAULT`, 256 MB for `MEMORY_GPU` and 16 MB for `MEMORY_READBACK`.
 
 To fill `MEMORY_GPU`, copy into it:
 

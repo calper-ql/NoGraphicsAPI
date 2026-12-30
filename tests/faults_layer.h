@@ -23,13 +23,14 @@ struct Faults
     VkResult queueSubmit = VK_SUCCESS;
     VkResult queuePresent = VK_SUCCESS; // after presenting, as its semaphores are waited for either way
     VkResult waitSemaphores = VK_SUCCESS;
-    std::atomic<uint32_t> creations = UINT32_MAX; // how many more objects and allocations there is memory for
-    uint32_t outOfDate = 0;                       // acquiring an image fails with that this often, and then works
-    bool minimized = false;                       // windows have no size, as on Windows
-    uint32_t minimizedAfter = UINT32_MAX;         // or have no more, once their size was asked for this often
-    VkExtent2D size = { 0, 0 };                   // what windows report as theirs, unless 0; UINT32_MAX: none, as on Wayland
-    const char* missingExtension = nullptr;       // that no device has
-    bool cutShort = false;                        // commands to set events don't, as when the GPU is reset before it gets there
+    std::atomic<uint32_t> creations = UINT32_MAX;  // how many more objects and allocations there is memory for
+    std::atomic<uint64_t> memoryLeft = 1ull << 60; // bytes that allocations can still have, and freeing gives back
+    uint32_t outOfDate = 0;                        // acquiring an image fails with that this often, and then works
+    bool minimized = false;                        // windows have no size, as on Windows
+    uint32_t minimizedAfter = UINT32_MAX;          // or have no more, once their size was asked for this often
+    VkExtent2D size = { 0, 0 };                    // what windows report as theirs, unless 0; UINT32_MAX: none, as on Wayland
+    const char* missingExtension = nullptr;        // that no device has
+    bool cutShort = false;                         // commands to set events don't, as when the GPU is reset before it gets there
 
     // What the driver tells about a crash of the GPU, if it has VK_EXT_device_fault.
     bool faultExtension = false;
