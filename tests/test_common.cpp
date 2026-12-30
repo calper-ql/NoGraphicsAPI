@@ -104,6 +104,11 @@ namespace test
         return img;
     }
 
+    bool saysFullBarriers(const char* message)
+    {
+        return std::strstr(message, "NGAPI_FULL_BARRIERS is on") != nullptr;
+    }
+
     // ---- validation capture -------------------------------------------------
     static bool g_validationFailed = false;
     static VkInstance g_instance = VK_NULL_HANDLE;

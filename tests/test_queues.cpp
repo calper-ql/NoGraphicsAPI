@@ -624,12 +624,18 @@ namespace
     // Also counts the commands that wait for all before them, if the layer is there to see them.
     void testFullBarriers(uint32_t deviceIndex, const QueuesLayerLog* log)
     {
+        static uint32_t said;
         for (const char* value : { "0", "1" })
         {
             const bool on = *value == '1';
             setenv("NGAPI_FULL_BARRIERS", value, 1);
+            said = 0;
+            gpuSetMessageHook([](const char* message)
+                              { said += test::saysFullBarriers(message) ? 1 : 100; });
             auto device = gpuCreateDevice(deviceIndex);
+            gpuSetMessageHook(nullptr);
             unsetenv("NGAPI_FULL_BARRIERS");
+            check(said == (on ? 1 : 0), "NGAPI_FULL_BARRIERS=" + std::string(value) + (on ? ": a message says that it is on" : ": no message"));
             {
                 Context ctx(device);
                 for (QUEUE kind : { QUEUE_GRAPHICS, QUEUE_COMPUTE, QUEUE_TRANSFER })

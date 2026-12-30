@@ -1417,6 +1417,10 @@ struct VulkanDevice
         }
 
         vulkanDevice->fullBarriers = isOn("NGAPI_FULL_BARRIERS");
+        if (vulkanDevice->fullBarriers)
+        {
+            report("NGAPI_FULL_BARRIERS is on: every command waits for all before it, which is slow");
+        }
 
         VkSemaphoreTypeCreateInfo timelineInfo = {};
         timelineInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;

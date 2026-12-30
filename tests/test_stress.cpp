@@ -88,6 +88,10 @@ namespace
 
     void onMessage(const char* message)
     {
+        if (test::saysFullBarriers(message))
+        {
+            return;
+        }
         fail(std::string("the library says: ") + message);
     }
 

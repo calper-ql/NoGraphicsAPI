@@ -175,6 +175,10 @@ namespace
 
     void onMessage(const char* message)
     {
+        if (test::saysFullBarriers(message))
+        {
+            return;
+        }
         messages++;
         lastMessage = message;
     }

@@ -59,6 +59,10 @@ namespace test
     // non-zero = mismatch / missing golden / error.
     // On mismatch, writes <name>_actual.png and <name>_diff.png in the current directory.
     int finalize(const Args& args, const std::string& name, const Image& actual);
+
+    // Whether the library only says that NGAPI_FULL_BARRIERS is on. The tests can be run with
+    // it too, and those that look at every message leave this one out.
+    bool saysFullBarriers(const char* message);
 } // namespace test
 
 #endif // NGAPI_TEST_COMMON_H

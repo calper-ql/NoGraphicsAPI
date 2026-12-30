@@ -193,7 +193,8 @@ A missing barrier often seems to work on one GPU and not on another. If somethin
 flickers, or is only right sometimes, set the environment variable
 `NGAPI_FULL_BARRIERS=1`. Every copy, dispatch, build and render pass then waits
 for all that came before it on its queue. If that helps, a barrier is most likely
-missing, or lacks a stage or a hazard. It is slow, so only use it to find out.
+missing, or lacks a stage or a hazard. It is slow, so only use it to find out. A
+message says when it is on.
 
 It makes no difference if
 

@@ -43,6 +43,10 @@ namespace
 
     void onMessage(const char* message)
     {
+        if (test::saysFullBarriers(message))
+        {
+            return;
+        }
         static std::mutex mutex; // it comes on the thread that made the mistake
         std::lock_guard lock(mutex);
         messages.push_back(message);
