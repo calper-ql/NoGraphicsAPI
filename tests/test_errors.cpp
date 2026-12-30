@@ -96,7 +96,8 @@ namespace
         {
             setenv("NGAPI_VALIDATION", value, 1);
             gpuCreateInstance();
-            check(faults->validation == (*value == '1'), "NGAPI_VALIDATION=" + std::string(value) + (*value == '1' ? " turns validation on" : " doesn't turn validation on"));
+            const bool mayBeMissing = *value == '1' && std::getenv("NGAPI_TEST_ALLOW_NO_VALIDATION") != nullptr;
+            check(mayBeMissing || faults->validation == (*value == '1'), "NGAPI_VALIDATION=" + std::string(value) + (*value == '1' ? " turns validation on" : " doesn't turn validation on"));
             gpuDestroyInstance();
         }
 

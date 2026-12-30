@@ -9,18 +9,35 @@
 #
 #   tests/ci-run.sh              configure, build, compare against goldens
 #   tests/ci-run.sh --generate   same, but (re)write the golden PNGs instead
+#   tests/ci-run.sh --sanitize address   the same tests, looking for wrong uses of memory, leaks
+#                                        and undefined behaviour (AddressSanitizer and UBSan)
+#   tests/ci-run.sh --sanitize thread    or for data races (ThreadSanitizer)
 #
 # Extra args after the mode are forwarded to each test (e.g. --threshold 8).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BUILD="${NGAPI_BUILD_DIR:-$ROOT/build-ci}"
 
 MODE_ARGS=()
+SANITIZE=""
+CONFIGURE=(-DCMAKE_BUILD_TYPE=Release)
 if [[ "${1:-}" == "--generate" ]]; then
     MODE_ARGS+=(--generate)
     shift
+elif [[ "${1:-}" == "--sanitize" ]]; then
+    SANITIZE="${2:-}"
+    case "$SANITIZE" in
+        address) flags="-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer" ;;
+        thread) flags="-fsanitize=thread" ;;
+        *)
+            echo "usage: $0 --sanitize address|thread"
+            exit 2
+            ;;
+    esac
+    CONFIGURE=(-DCMAKE_BUILD_TYPE=RelWithDebInfo "-DCMAKE_CXX_FLAGS=$flags")
+    shift 2
 fi
+BUILD="${NGAPI_BUILD_DIR:-$ROOT/build-ci${SANITIZE:+-$SANITIZE}}"
 EXTRA_ARGS=("$@")
 
 # Deterministic floating point from lavapipe's rasteriser.
@@ -30,7 +47,7 @@ export LP_NUM_THREADS="${LP_NUM_THREADS:-1}"
 # (they are run further down).
 echo "==> Configure (core + tests + samples)"
 cmake -S "$ROOT" -B "$BUILD" -G Ninja \
-    -DCMAKE_BUILD_TYPE=Release \
+    "${CONFIGURE[@]}" \
     -DNGAPI_BUILD_SAMPLES=ON \
     -DNGAPI_BUILD_TESTS=ON
 
@@ -45,6 +62,22 @@ if [[ -n "${VK_LAYER_PATH:-}" ]]; then # the loader ignores the other one then
 else
     export VK_ADD_LAYER_PATH="${VK_ADD_LAYER_PATH:+$VK_ADD_LAYER_PATH:}$BUILD/tests/layers"
 fi
+
+case "$SANITIZE" in
+    address)
+        # The driver stays loaded: what it keeps until the end would look like leaks otherwise.
+        export VK_LOADER_DISABLE_DYNAMIC_LIBRARY_UNLOADING=1
+        export UBSAN_OPTIONS=print_stacktrace=1
+        ;;
+    thread)
+        # Without validation, which the other runs have: it takes a lock in every call to Vulkan,
+        # and that hides races between the threads that make them.
+        export VK_INSTANCE_LAYERS="VK_LAYER_NGAPI_alignment_layer"
+        export VK_LOADER_LAYERS_DISABLE="VK_LAYER_KHRONOS_validation"
+        export NGAPI_TEST_ALLOW_NO_VALIDATION=1
+        export TSAN_OPTIONS="suppressions=$ROOT/tests/tsan.supp"
+        ;;
+esac
 
 # Run from the bin dir: failure artifacts (<name>_actual.png / <name>_diff.png)
 # are written to the working directory, and CI collects them from build-ci/bin.
@@ -70,7 +103,9 @@ fi
 
 # Without a window system (no surface extensions) offscreen work must still run.
 echo "==> test_api without window-system extensions"
-if ! no_wsi_out="$(LD_PRELOAD="$(find "$BUILD" -name libno_wsi.so | head -1)" ./test_api 2>&1)"; then
+preload="$(ldd ./test_api | awk '/lib[at]san/ { print $3 ":" }')" # a sanitizer's library has to come first
+if ! no_wsi_out="$(LD_PRELOAD="$preload$(find "$BUILD" -name libno_wsi.so | head -1)" ./test_api 2>&1)"; then
+    echo "FAIL [no_wsi]: test_api failed"
     status=1
 elif ! grep -q "no_wsi: hid" <<< "$no_wsi_out"; then
     echo "FAIL [no_wsi]: the shim hid no surface extensions"
@@ -121,11 +156,15 @@ if command -v Xvfb > /dev/null; then
         wait "${pids[$i]}" || result=$?
         if [[ $result -ne 124 ]]; then # 124: timeout had to stop it
             echo "FAIL [$s sample]: exited by itself with status $result"
-            tail -n 20 "sample_$s.log"
+            tail -n 60 "sample_$s.log"
             status=1
         elif grep -qE "Validation (Error|Warning)" "sample_$s.log"; then
             echo "FAIL [$s sample]: Vulkan validation messages were emitted"
             grep -E -A 1 "Validation (Error|Warning)" "sample_$s.log" | head -n 10
+            status=1
+        elif grep -qE "WARNING: ThreadSanitizer" "sample_$s.log"; then # the others end the program
+            echo "FAIL [$s sample]: ThreadSanitizer found something"
+            grep -A 30 "WARNING: ThreadSanitizer" "sample_$s.log" | head -n 60
             status=1
         else
             echo "PASS [$s sample]"

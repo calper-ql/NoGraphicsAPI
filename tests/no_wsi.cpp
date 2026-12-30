@@ -5,6 +5,7 @@
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -66,13 +67,23 @@ namespace
 
 extern "C" void* dlsym(void* handle, const char* name) noexcept
 {
+    // A sanitizer calls this while it starts up, when next to nothing works yet: not even strcmp,
+    // or the lock of a static that is initialized here.
     using Dlsym = void* (*)(void*, const char*);
+    static std::atomic<Dlsym> realDlsym = nullptr;
+    if (realDlsym == nullptr)
+    {
 #if defined(__aarch64__)
-    static const auto realDlsym = reinterpret_cast<Dlsym>(dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.17"));
+        realDlsym = reinterpret_cast<Dlsym>(dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.17"));
 #else
-    static const auto realDlsym = reinterpret_cast<Dlsym>(dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.2.5"));
+        realDlsym = reinterpret_cast<Dlsym>(dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.2.5"));
 #endif
-    void* symbol = realDlsym(handle, name);
+    }
+    void* symbol = realDlsym.load()(handle, name);
+    if (handle == RTLD_NEXT || handle == RTLD_DEFAULT)
+    {
+        return symbol;
+    }
 
     // Only the loader's: the loader itself looks this name up in the layers.
     Dl_info info = {};

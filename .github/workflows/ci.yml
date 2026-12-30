@@ -34,3 +34,18 @@ jobs:
             build-ci/bin/*_actual.png
             build-ci/bin/*_diff.png
           if-no-files-found: ignore
+
+  # The same tests in the same image, built to find what they can't see by themselves:
+  # wrong uses of memory, leaks and undefined behaviour, and data races between threads.
+  sanitizers:
+    name: Sanitizer (${{ matrix.sanitizer }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitizer: [address, thread]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build image and run the tests with the sanitizer
+        run: ./test.sh --sanitize ${{ matrix.sanitizer }}

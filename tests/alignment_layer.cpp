@@ -27,8 +27,12 @@ namespace
     template <typename Function>
     Function nextDevice(VkDevice device, const char* name)
     {
-        std::lock_guard lock(mutex);
-        return reinterpret_cast<Function>(devices.at(dispatchKey(device))(device, name));
+        PFN_vkGetDeviceProcAddr next = nullptr;
+        {
+            std::lock_guard lock(mutex); // not while the loader takes a lock of its own
+            next = devices.at(dispatchKey(device));
+        }
+        return reinterpret_cast<Function>(next(device, name));
     }
 
     template <typename Link>

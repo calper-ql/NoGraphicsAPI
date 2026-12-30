@@ -127,4 +127,5 @@ if(UNIX AND NOT APPLE)
     add_library(no_wsi MODULE no_wsi.cpp)
     target_include_directories(no_wsi PRIVATE $<TARGET_PROPERTY:Vulkan::Vulkan,INTERFACE_INCLUDE_DIRECTORIES>)
     target_link_libraries(no_wsi PRIVATE ${CMAKE_DL_LIBS})
+    target_compile_options(no_wsi PRIVATE -fno-sanitize=all) # see its dlsym
 endif()

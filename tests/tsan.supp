@@ -1,0 +1,9 @@
+# What ThreadSanitizer reports that isn't the library's fault: see ci-run.sh --sanitize thread.
+
+# The driver isn't built for it and has locks that it can't see. This is about accesses that the
+# driver makes itself; those of the library, in the same threads, are still reported.
+race:libvulkan_lvp.so
+
+# The layer calls the Vulkan loader with its lock held, and the loader calls the layer with its own
+# held to create a device. That is never at the same time, as there is one device at a time.
+deadlock:libqueues_layer.so
