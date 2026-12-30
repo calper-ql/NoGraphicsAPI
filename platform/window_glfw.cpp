@@ -1,10 +1,18 @@
 #define GPU_EXPOSE_INTERNAL
 #include "window.h"
+#include "inner_window.h"
 
 // Vulkan only: without GLFW_INCLUDE_NONE, glfw3.h also pulls in GL/gl.h.
 #define GLFW_INCLUDE_NONE
 #define GLFW_INCLUDE_VULKAN
 #include <GLFW/glfw3.h>
+#ifdef NGAPI_WAYLAND
+#define GLFW_EXPOSE_NATIVE_WAYLAND
+#endif
+#ifdef NGAPI_X11
+#define GLFW_EXPOSE_NATIVE_X11
+#endif
+#include <GLFW/glfw3native.h>
 
 #include <array>
 #include <cstddef>
@@ -14,6 +22,8 @@ namespace ngapi
     struct Window
     {
         GLFWwindow* handle = nullptr;
+        InnerWindow* inner = nullptr; // instead of `handle`: see createWindowIn
+        int width = 0, height = 0;    // of `inner`
         GpuSurface surface = nullptr;
         std::array<bool, static_cast<size_t>(Key::Count)> down{};
         std::array<bool, static_cast<size_t>(Key::Count)> pressed{};
@@ -65,6 +75,12 @@ namespace ngapi
         {
             return;
         }
+        if (window->inner != nullptr)
+        {
+            destroyInnerWindow(window->inner);
+            delete window;
+            return;
+        }
         if (window->handle != nullptr)
         {
             glfwDestroyWindow(window->handle);
@@ -73,23 +89,60 @@ namespace ngapi
         glfwTerminate();
     }
 
-    void resizeWindow(Window* window, int width, int height)
-    {
-        glfwSetWindowSize(window->handle, width, height);
-    }
-
     // So that the swapchain has the window's size where the surface doesn't report it (Wayland).
     static void updateSurfaceSize(Window* window)
     {
-        int width = 0, height = 0;
-        glfwGetFramebufferSize(window->handle, &width, &height);
+        int width = window->width, height = window->height;
+        if (window->inner == nullptr)
+        {
+            glfwGetFramebufferSize(window->handle, &width, &height);
+        }
         gpuSetSurfaceSize(window->surface, static_cast<uint32_t>(width), static_cast<uint32_t>(height));
+    }
+
+    void resizeWindow(Window* window, int width, int height)
+    {
+        if (window->inner != nullptr)
+        {
+            resizeInnerWindow(window->inner, width, height);
+            window->width = width;
+            window->height = height;
+            return updateSurfaceSize(window);
+        }
+        glfwSetWindowSize(window->handle, width, height);
+    }
+
+    Window* createWindowIn(Window* parent, int x, int y, int width, int height)
+    {
+        NativeWindow native;
+#ifdef NGAPI_WAYLAND
+        if (glfwGetPlatform() == GLFW_PLATFORM_WAYLAND)
+        {
+            native = { .waylandDisplay = glfwGetWaylandDisplay(), .waylandSurface = glfwGetWaylandWindow(parent->handle) };
+        }
+#endif
+#ifdef NGAPI_X11
+        if (glfwGetPlatform() == GLFW_PLATFORM_X11)
+        {
+            native = { .x11Display = glfwGetX11Display(), .x11Window = glfwGetX11Window(parent->handle) };
+        }
+#endif
+        InnerWindow* inner = createInnerWindow(native, x, y, width, height);
+        return inner != nullptr ? new Window{ .inner = inner, .width = width, .height = height } : nullptr;
     }
 
     GpuSurface createSurface(Window* window)
     {
         VkSurfaceKHR surface = VK_NULL_HANDLE;
-        glfwCreateWindowSurface(static_cast<VkInstance>(gpuVulkanInstance()), window->handle, nullptr, &surface);
+        const auto instance = static_cast<VkInstance>(gpuVulkanInstance());
+        if (window->inner != nullptr)
+        {
+            surface = createInnerSurface(instance, window->inner);
+        }
+        else
+        {
+            glfwCreateWindowSurface(instance, window->handle, nullptr, &surface);
+        }
         window->surface = gpuCreateSurface(surface);
         updateSurfaceSize(window);
         return window->surface;

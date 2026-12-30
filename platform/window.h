@@ -27,6 +27,12 @@ namespace ngapi
     // Initializes the windowing backend (idempotent) and opens a window.
     Window* createWindow(const char* title, int width, int height);
     void destroyWindow(Window* window);
+
+    // Opens a window inside `parent`, at x, y in it: it has no title bar, and what the user does there
+    // goes to `parent`, which is the one to poll and to ask. Destroy it before `parent`.
+    // nullptr if the system is neither X11 nor Wayland.
+    Window* createWindowIn(Window* parent, int x, int y, int width, int height);
+
     void resizeWindow(Window* window, int width, int height);
 
     // Creates / destroys a Vulkan surface for the window using the instance from

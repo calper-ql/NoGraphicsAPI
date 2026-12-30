@@ -90,6 +90,7 @@ if(NGAPI_BUILD_SAMPLES)
 
     # All of it at once, as in a game, for as long as asked.
     add_render_test(test_stress test_stress.cpp samples/common) # no golden
+    target_sources(test_stress PRIVATE test_window.cpp)
     target_link_libraries(test_stress PRIVATE ngapi-platform)
     if(UNIX AND NOT APPLE)
         add_dependencies(test_stress queues_layer)

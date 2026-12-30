@@ -1,11 +1,12 @@
 // What a game does, all at once and for as long as asked: textures come and go while other threads
 // record what is drawn with them, a simulation runs on the compute queue, pipelines are replaced and
-// the window changes its size. Every pixel is checked, and every number of the simulation.
+// the picture changes its size. Every pixel is checked, and every number of the simulation.
 //
 //   test_stress                     5 seconds, without a window
 //     --seconds N, --frames N       how long
 //     --seed N                      other sizes, textures and orders
-//     --window                      show it, in a window whose size changes
+//     --window                      show it, in a window that says what it is. Closing that ends the
+//                                   test, with exit code 130 if nothing had failed.
 //     --queues "gct1 ct4 t1"        with these queues instead of the device's (see queues_layer.cpp)
 //     --without PART                streaming, threads, compute, pipelines or resizing: to find out
 //                                   which one a failure needs. More than once for more of them.
@@ -16,6 +17,7 @@
 // validation layer makes it grow too, by 1 MB or so a second on a GPU. To measure without it, set
 // NGAPI_TEST_ALLOW_NO_VALIDATION=1 and VK_LOADER_LAYERS_DISABLE=VK_LAYER_KHRONOS_validation.
 #include "test_common.h"
+#include "test_window.h"
 
 #include "Utilities.h" // loadIR
 #include "queues_layer.h"
@@ -32,6 +34,7 @@
 #include <atomic>
 #include <barrier>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -74,6 +77,7 @@ namespace
 
     std::atomic<uint64_t> currentFrame = 0;
     std::atomic<bool> stop = false;
+    bool closed = false; // by the user, before the time was up
     std::atomic<int> failures = 0;
 
     // From any thread. The test then ends, and says no more after a few of them.
@@ -794,18 +798,32 @@ namespace
         uint64_t frames = UINT64_MAX;
         bool window = false;
         const char* queues = nullptr;
+        std::string deviceName;
     };
 
     void run(const Options& options)
     {
         Random random(seed * 100 + 99);
 
-        ngapi::Window* window = nullptr;
+        uint2 size = { 640, 400 };
+        uint2 largest = { 900, 600 };
+        std::unique_ptr<TestWindow> testWindow;
+        ngapi::Window* window = nullptr; // inside that one
         GpuSurface surface = nullptr;
         GpuSwapchain swapchain = nullptr;
         if (options.window)
         {
-            window = ngapi::createWindow("NoGraphicsAPI - stress test", 640, 400);
+            testWindow = std::make_unique<TestWindow>(device, "NoGraphicsAPI - stress test",
+                                                      "This is a test of NoGraphicsAPI, a library for drawing with the GPU. It does everything at once, as a\n"
+                                                      "game does, and checks every pixel. It should look like noise that changes its size all the time.\n"
+                                                      "Nothing is wrong with this computer. To stop the test, close this window or press Escape.");
+            size = largest = { TestWindow::INNER_WIDTH, TestWindow::INNER_HEIGHT };
+            window = ngapi::createWindowIn(testWindow->window, TestWindow::INNER_X, TestWindow::INNER_Y, static_cast<int>(size.x), static_cast<int>(size.y));
+            if (window == nullptr)
+            {
+                fail("there are only windows inside a window on X11 and Wayland");
+                return;
+            }
             surface = ngapi::createSurface(window);
             swapchain = gpuCreateSwapchain(device, surface, 0, PRESENT_MODE_MAILBOX);
         }
@@ -910,14 +928,20 @@ namespace
         const auto start = std::chrono::steady_clock::now();
         const auto elapsed = [&]
         { return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(); };
-        uint2 size = { 640, 400 };
         uint32_t resizes = 0;
+        double shownAt = -1; // in the test's window
+        uint2 shownSize = {};
         uint64_t drawnTextures = 0;
         double worstFrame = 0;
         double lastTime = 0;
         uint64_t number = 1;
         for (; !stop && number <= options.frames && elapsed() < options.seconds; number++)
         {
+            if (testWindow != nullptr && testWindow->closed())
+            {
+                closed = true;
+                break;
+            }
             currentFrame = number;
             if (number > FRAMES_IN_FLIGHT)
             {
@@ -967,13 +991,12 @@ namespace
             // The window's size, which it may take from the next frame on.
             if (window != nullptr)
             {
-                ngapi::pollEvents(window);
                 const uint3 now = gpuSwapchainDesc(swapchain).dimensions;
                 size = now.x != 0 && now.y != 0 ? uint2{ now.x, now.y } : size;
             }
             if (has("resizing") && pick(random, 25) == 0)
             {
-                const uint2 next = { 1 + pick(random, 900), 1 + pick(random, 600) };
+                const uint2 next = { 1 + pick(random, largest.x), 1 + pick(random, largest.y) };
                 if (window != nullptr)
                 {
                     ngapi::resizeWindow(window, static_cast<int>(next.x), static_cast<int>(next.y));
@@ -1055,6 +1078,17 @@ namespace
             {
                 gpuPresent(swapchain, semaphore, number);
             }
+            // Also when the picture is smaller than before: on X11 the rest of the old one stays until then.
+            if (testWindow != nullptr && (elapsed() - shownAt > 0.1 || size.x != shownSize.x || size.y != shownSize.y))
+            {
+                shownAt = elapsed();
+                shownSize = size;
+                char doing[512];
+                std::snprintf(doing, sizeof(doing), "Frame %llu, %.0f of %s seconds, on %s\nRight now: %u x %u pixels with %zu textures, and step %llu of a simulation. No errors so far.",
+                              static_cast<unsigned long long>(number), shownAt, options.seconds < 1e9 ? std::to_string(std::lround(options.seconds)).c_str() : "any number of",
+                              options.deviceName.c_str(), size.x, size.y, textures.size(), static_cast<unsigned long long>(frame.step));
+                testWindow->show(doing);
+            }
             if (test::validationFailed())
             {
                 fail("there are Vulkan validation messages");
@@ -1127,12 +1161,9 @@ namespace
         {
             gpuDestroySwapchain(swapchain);
             ngapi::destroySurface(window, surface);
-        }
-        gpuDestroyQueue(queue);
-        if (window != nullptr)
-        {
             ngapi::destroyWindow(window);
         }
+        gpuDestroyQueue(queue);
     }
 } // namespace
 
@@ -1190,7 +1221,8 @@ int main(int argc, char** argv)
         std::cerr << "FAIL [stress]: no suitable device at index " << args.device << "\n";
         return 1;
     }
-    std::cout << "stress: seed " << seed << ", " << gpuDeviceDesc(args.device).name << (options.window ? ", in a window" : "")
+    options.deviceName = gpuDeviceDesc(args.device).name;
+    std::cout << "stress: seed " << seed << ", " << options.deviceName << (options.window ? ", in a window" : "")
               << (options.queues != nullptr ? std::string(", queues ") + options.queues : "") << std::endl;
     const std::string shaders = std::string(NGAPI_TEST_SHADER_DIR) + "/tests/";
     stressIR = loadIR(shaders + "Stress.spv");
@@ -1251,6 +1283,11 @@ int main(int argc, char** argv)
     {
         std::cerr << "FAIL [stress]: seed " << seed << ", " << failures << " failure(s)\n";
         return 1;
+    }
+    if (closed)
+    {
+        std::cout << "stopped: its window was closed. Nothing had failed until then\n";
+        return TestWindow::EXIT_CODE_CLOSED;
     }
     std::cout << "PASS [stress]\n";
     return 0;
