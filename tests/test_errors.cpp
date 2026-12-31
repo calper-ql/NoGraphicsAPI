@@ -786,26 +786,28 @@ namespace
         expect("  before it", "\n  it read @: 1 byte before " + itsName, shadowMap(-1));
         expect("nowhere", "\n  it read @: nowhere near any memory from gpuMalloc", [](Crash& crash)
                { crash.at(reinterpret_cast<void*>(0x4141414141414141)); });
-        expect("memory without a name", "\n  it read @: in memory without a name (256 bytes of MEMORY_GPU)", [](Crash& crash)
-               { crash.at(crash.allocate(100, MEMORY_GPU, nullptr)); });
-        const std::string small = "\"small\" (256 bytes of MEMORY_GPU)";
+        // Sizes are rounded up to 256 bytes, and to 1024 on NVIDIA's GPUs: these come out the same.
+        expect("memory without a name", "\n  it read @: in memory without a name (1024 bytes of MEMORY_GPU)", [](Crash& crash)
+               { crash.at(crash.allocate(1000, MEMORY_GPU, nullptr)); });
+        constexpr size_t PAGE = 16384;
+        const std::string small = "\"small\" (1024 bytes of MEMORY_GPU)";
         expect("many in the same page", "\n  it read @: in or near " + small + ", " + small + ", " + small + " or 13 more", [](Crash& crash)
                {
-                   const char* first = crash.allocate(256, MEMORY_GPU, "small");
+                   const char* first = crash.allocate(1024, MEMORY_GPU, "small");
                    for (int i = 0; i < 40; i++)
                    {
-                       crash.allocate(256, MEMORY_GPU, "small");
+                       crash.allocate(1024, MEMORY_GPU, "small");
                    }
-                   crash.at(first + 4096, 4096); });
-        expect("  what has the most of the page first", "\n  it read @: in or near \"particles\" (65536 bytes of MEMORY_GPU), \"large\" (1024 bytes of MEMORY_GPU), \"before\" (4352 bytes of MEMORY_GPU) or 2 more", [](Crash& crash)
+                   crash.at(first + PAGE, PAGE); });
+        expect("  what has the most of the page first", "\n  it read @: in or near \"particles\" (65536 bytes of MEMORY_GPU), \"large\" (4096 bytes of MEMORY_GPU), \"before\" (17408 bytes of MEMORY_GPU) or 2 more", [](Crash& crash)
                {
                    // A page with the end of one, two small ones, a larger one, and the start of the one that it was.
-                   void* before = crash.memory.emplace_back(gpuMalloc(crash.device, 4096 + 256, 4096, MEMORY_GPU, "before"));
-                   crash.allocate(256, MEMORY_GPU, "small");
-                   crash.allocate(256, MEMORY_GPU, "small");
-                   crash.allocate(1024, MEMORY_GPU, "large");
+                   void* before = crash.memory.emplace_back(gpuMalloc(crash.device, PAGE + 1024, PAGE, MEMORY_GPU, "before"));
+                   crash.allocate(1024, MEMORY_GPU, "small");
+                   crash.allocate(1024, MEMORY_GPU, "small");
+                   crash.allocate(4096, MEMORY_GPU, "large");
                    crash.allocate(65536, MEMORY_GPU, "particles");
-                   crash.at(static_cast<char*>(before) + 4096, 4096); });
+                   crash.at(static_cast<char*>(before) + PAGE, PAGE); });
         expect("freed memory", "\n  it read @: in \"old heap\" (32768 bytes of MEMORY_DESCRIPTOR), which was freed", [](Crash& crash)
                {
                    void* heap = gpuMalloc(crash.device, 32768, MEMORY_DESCRIPTOR, "old heap");
@@ -872,15 +874,15 @@ namespace
             expect("  the GPU's", particles, [kind](Crash& crash)
                    { crash.at(gpuHostToDevicePointer(crash.device, crash.allocate(1024, kind, "particles") + 512)); });
         }
-        const std::string tiny = "\"tiny\" (256 bytes of MEMORY_DEFAULT)";
+        const std::string tiny = "\"tiny\" (1024 bytes of MEMORY_DEFAULT)";
         expect("  many in the same page", "\n  it read @: in or near " + tiny + ", " + tiny + ", " + tiny + " or 13 more, but at the CPU's address: gpuHostToDevicePointer has the GPU's", [](Crash& crash)
                {
-                   const char* first = crash.allocate(256, MEMORY_DEFAULT, "tiny");
+                   const char* first = crash.allocate(1024, MEMORY_DEFAULT, "tiny");
                    for (int i = 0; i < 40; i++)
                    {
-                       crash.allocate(256, MEMORY_DEFAULT, "tiny");
+                       crash.allocate(1024, MEMORY_DEFAULT, "tiny");
                    }
-                   crash.at(first + 4096, 4096); });
+                   crash.at(first + PAGE, PAGE); });
         faults->addressOffset = 0;
 
         const std::string unknown = "\n  the driver knows of no bad address: a shader that doesn't end can be the reason";

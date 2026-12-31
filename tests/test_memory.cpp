@@ -417,8 +417,9 @@ namespace
         check(gpuCreateTexture(device, desc, memory + align / 2) == nullptr && messages == 3 && has("\"a texture's\""), "names: in the message about a texture's alignment");
         gpuFree(device, memory);
 
+        // Sizes are rounded up to 256 bytes, and to 1024 on NVIDIA's GPUs: these come out the same.
         gpuMalloc(device, 300000, 4096, MEMORY_DEFAULT, "vertices");
-        gpuMalloc(device, 100, MEMORY_READBACK);
+        gpuMalloc(device, 1000, MEMORY_READBACK);
         gpuMalloc(device, 700000, MEMORY_DESCRIPTOR, "texture heap");
         gpuFree(device, gpuMalloc(device, 100000, MEMORY_DEFAULT, "freed"));
         gpuFree(device, gpuMalloc(device, 100000, MEMORY_DESCRIPTOR, "freed"));
@@ -427,7 +428,7 @@ namespace
                                               "\n  \"texture heap\", 700000 bytes of MEMORY_DESCRIPTOR"
                                               "\n  \"vertices\", 300032 bytes of MEMORY_DEFAULT"
                                               "\n  \"shadow map\", 5120 bytes of MEMORY_GPU"
-                                              "\n  without a name, 256 bytes of MEMORY_READBACK",
+                                              "\n  without a name, 1024 bytes of MEMORY_READBACK",
               "names: what was never freed is listed, the largest first");
 
         device = gpuCreateDevice(deviceIndex);
