@@ -3591,8 +3591,16 @@ void gpuSetBlendState(GpuCommandBuffer cb, GpuBlendState state)
     cb->stateChanged = true;
 }
 
+// How much a command does. Only the GPU knows that of an indirect one, which may be nothing.
+enum class Amount
+{
+    NONE,
+    SOME,
+    UNKNOWN
+};
+
 // Ready to dispatch; nil, having said why, if it can't be.
-static id<MTL4ComputeCommandEncoder> beginDispatch(GpuCommandBuffer cb, void* dataGpu, const char* function, bool anyGroups = true)
+static id<MTL4ComputeCommandEncoder> beginDispatch(GpuCommandBuffer cb, void* dataGpu, const char* function, Amount groups)
 {
     if (!runsOn(cb, QUEUE_COMPUTE, function) || !outsideRenderPass(cb, function))
     {
@@ -3603,11 +3611,11 @@ static id<MTL4ComputeCommandEncoder> beginDispatch(GpuCommandBuffer cb, void* da
         report("%s does nothing: there is no compute pipeline set", function);
         return nil;
     }
-    if (!anyGroups)
+    if (groups == Amount::NONE)
     {
         return nil;
     }
-    beforeWork(cb, MTLStageDispatch);
+    beforeWork(cb, groups == Amount::SOME ? MTLStageDispatch : 0);
     const id<MTL4ComputeCommandEncoder> encoder = computeEncoder(cb);
     if (!tellShader(cb, dataGpu))
     {
@@ -3625,7 +3633,7 @@ void gpuDispatch(GpuCommandBuffer cb, void* dataGpu, uint3 gridDimensions)
 {
     @autoreleasepool
     {
-        const id<MTL4ComputeCommandEncoder> encoder = beginDispatch(cb, dataGpu, "gpuDispatch", gridDimensions.x != 0 && gridDimensions.y != 0 && gridDimensions.z != 0);
+        const id<MTL4ComputeCommandEncoder> encoder = beginDispatch(cb, dataGpu, "gpuDispatch", gridDimensions.x != 0 && gridDimensions.y != 0 && gridDimensions.z != 0 ? Amount::SOME : Amount::NONE);
         if (encoder != nil)
         {
             [encoder dispatchThreadgroups:{ gridDimensions.x, gridDimensions.y, gridDimensions.z } threadsPerThreadgroup:cb->computePipeline->threads];
@@ -3637,7 +3645,7 @@ void gpuDispatchIndirect(GpuCommandBuffer cb, void* dataGpu, void* gridDimension
 {
     @autoreleasepool
     {
-        const id<MTL4ComputeCommandEncoder> encoder = beginDispatch(cb, dataGpu, "gpuDispatchIndirect");
+        const id<MTL4ComputeCommandEncoder> encoder = beginDispatch(cb, dataGpu, "gpuDispatchIndirect", Amount::UNKNOWN);
         if (encoder == nil)
         {
             return;
@@ -3954,7 +3962,7 @@ struct DrawData
 };
 
 // Ready to draw; nil if there is nothing to draw to, or if it can't be, having said why.
-static id<MTL4RenderCommandEncoder> beginDraw(GpuCommandBuffer cb, const DrawData& data, const char* function, bool draws = true)
+static id<MTL4RenderCommandEncoder> beginDraw(GpuCommandBuffer cb, const DrawData& data, const char* function, Amount draws)
 {
     if (!runsOn(cb, QUEUE_GRAPHICS, function) || !insideRenderPass(cb, function) || cb->render == nil)
     {
@@ -3966,11 +3974,11 @@ static id<MTL4RenderCommandEncoder> beginDraw(GpuCommandBuffer cb, const DrawDat
         report("%s does nothing: there is no graphics pipeline set", function);
         return nil;
     }
-    if (pipeline->cullAll || !draws || !tellShader(cb, data))
+    if (pipeline->cullAll || draws == Amount::NONE || !tellShader(cb, data))
     {
         return nil;
     }
-    beforeWork(cb, pipeline->meshlets ? MTLStageMesh : MTLStageVertex);
+    beforeWork(cb, draws == Amount::UNKNOWN ? 0 : pipeline->meshlets ? MTLStageMesh : MTLStageVertex);
     if (cb->stateChanged)
     {
         const id<MTLRenderPipelineState> state = blendedPipeline(pipeline, cb->blend);
@@ -4001,7 +4009,7 @@ void gpuDrawIndexedInstanced(GpuCommandBuffer cb, void* vertexDataGpu, void* pix
 {
     @autoreleasepool
     {
-        const id<MTL4RenderCommandEncoder> encoder = beginDraw(cb, { vertexDataGpu, pixelDataGpu, 0 }, "gpuDrawIndexedInstanced", indexCount != 0 && instanceCount != 0);
+        const id<MTL4RenderCommandEncoder> encoder = beginDraw(cb, { vertexDataGpu, pixelDataGpu, 0 }, "gpuDrawIndexedInstanced", indexCount != 0 && instanceCount != 0 ? Amount::SOME : Amount::NONE);
         if (encoder != nil)
         {
             [encoder drawIndexedPrimitives:cb->graphicsPipeline->primitive
@@ -4018,7 +4026,7 @@ void gpuDrawIndexedInstancedIndirect(GpuCommandBuffer cb, void* vertexDataGpu, v
 {
     @autoreleasepool
     {
-        const id<MTL4RenderCommandEncoder> encoder = beginDraw(cb, { vertexDataGpu, pixelDataGpu, 0 }, "gpuDrawIndexedInstancedIndirect");
+        const id<MTL4RenderCommandEncoder> encoder = beginDraw(cb, { vertexDataGpu, pixelDataGpu, 0 }, "gpuDrawIndexedInstancedIndirect", Amount::UNKNOWN);
         if (encoder != nil)
         {
             [encoder drawIndexedPrimitives:cb->graphicsPipeline->primitive
@@ -4045,7 +4053,7 @@ void gpuDrawIndexedInstancedIndirectMulti(
     @autoreleasepool
     {
         const DrawData data = { dataVxGpu, dataPxGpu, vxStride | (static_cast<uint64_t>(pxStride) << 32) };
-        id<MTL4RenderCommandEncoder> encoder = beginDraw(cb, data, "gpuDrawIndexedInstancedIndirectMulti");
+        id<MTL4RenderCommandEncoder> encoder = beginDraw(cb, data, "gpuDrawIndexedInstancedIndirectMulti", Amount::UNKNOWN);
         // Each is a call here, so not more than there is memory for.
         MetalDevice* metalDevice = cb->device->metalDevice;
         maxDrawCount = static_cast<uint32_t>(std::min<uint64_t>(maxDrawCount, metalDevice->roomInRange(argsGpu) / sizeof(GpuIndirectDrawArgs)));
@@ -4071,7 +4079,7 @@ void gpuDrawIndexedInstancedIndirectMulti(
         [encoder drawPrimitives:MTLPrimitiveTypePoint vertexStart:0 vertexCount:maxDrawCount];
         [encoder barrierAfterEncoderStages:MTLStageVertex beforeEncoderStages:MTLStageVertex visibilityOptions:visible];
         cb->stateChanged = true;
-        encoder = beginDraw(cb, data, "gpuDrawIndexedInstancedIndirectMulti");
+        encoder = beginDraw(cb, data, "gpuDrawIndexedInstancedIndirectMulti", Amount::UNKNOWN);
         const uint64_t room = metalDevice->room(indicesGpu);
         for (uint32_t i = 0; i < maxDrawCount; i++)
         {
@@ -4088,7 +4096,7 @@ void gpuDrawMeshlets(GpuCommandBuffer cb, void* meshletDataGpu, void* pixelDataG
 {
     @autoreleasepool
     {
-        const id<MTL4RenderCommandEncoder> encoder = beginDraw(cb, { meshletDataGpu, pixelDataGpu, 0 }, "gpuDrawMeshlets", dim.x != 0 && dim.y != 0 && dim.z != 0);
+        const id<MTL4RenderCommandEncoder> encoder = beginDraw(cb, { meshletDataGpu, pixelDataGpu, 0 }, "gpuDrawMeshlets", dim.x != 0 && dim.y != 0 && dim.z != 0 ? Amount::SOME : Amount::NONE);
         if (encoder != nil)
         {
             [encoder drawMeshThreadgroups:{ dim.x, dim.y, dim.z } threadsPerObjectThreadgroup:{ 1, 1, 1 } threadsPerMeshThreadgroup:cb->graphicsPipeline->threads];
@@ -4100,7 +4108,7 @@ void gpuDrawMeshletsIndirect(GpuCommandBuffer cb, void* meshletDataGpu, void* pi
 {
     @autoreleasepool
     {
-        const id<MTL4RenderCommandEncoder> encoder = beginDraw(cb, { meshletDataGpu, pixelDataGpu, 0 }, "gpuDrawMeshletsIndirect");
+        const id<MTL4RenderCommandEncoder> encoder = beginDraw(cb, { meshletDataGpu, pixelDataGpu, 0 }, "gpuDrawMeshletsIndirect", Amount::UNKNOWN);
         if (encoder != nil)
         {
             [encoder drawMeshThreadgroupsWithIndirectBuffer:reinterpret_cast<uint64_t>(dimGpu)

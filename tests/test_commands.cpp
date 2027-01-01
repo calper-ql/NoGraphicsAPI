@@ -942,6 +942,26 @@ namespace
         }
         checkValid(waited, "a barrier waits for what the last command buffer's barrier waited for");
 
+        // Here by way of a dispatch that the GPU finds to be empty.
+        waited = true;
+        *grid.cpu = { 0, 1, 1 };
+        for (int i = 0; i < 20; i++)
+        {
+            *counter.cpu = 0;
+            auto copied = ctx.readback.allocate<uint32_t>();
+            ctx.run([&](GpuCommandBuffer cb)
+                    {
+                        gpuSetPipeline(cb, countThreads);
+                        gpuDispatch(cb, countData.gpu, { GROUPS, GROUPS, 4 });
+                        gpuBarrier(cb, STAGE_COMPUTE, STAGE_PIXEL_SHADER);
+                        gpuBarrier(cb, STAGE_PIXEL_SHADER, STAGE_COMPUTE);
+                        gpuDispatchIndirect(cb, countData.gpu, grid.gpu);
+                        gpuBarrier(cb, STAGE_COMPUTE, STAGE_TRANSFER);
+                        gpuMemCpy(cb, copied.gpu, counter.gpu, sizeof(uint32_t)); });
+            waited = waited && *copied.cpu == GROUPS * GROUPS * 4 * 4;
+        }
+        checkValid(waited, "and for what an empty indirect dispatch waited for");
+
         gpuFreeDepthStencilState(noDepth);
     }
 
