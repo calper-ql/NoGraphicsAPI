@@ -44,6 +44,109 @@
 
 #else
 
+#ifdef NGAPI_METAL
+// On Metal an entry of the heap holds the texture itself, as 8 of its 32 bytes, and the heap is a
+// pointer to the app's own memory. (compile_shader defines NGAPI_METAL.) The library gives every
+// shader this, next to its data:
+struct NgapiHeaps
+{
+    void* textures;
+    void* samplers;
+};
+ConstantBuffer<NgapiHeaps> ngapiHeaps;
+
+struct NgapiTextureEntry<T : IOpaqueDescriptor>
+{
+    DescriptorHandle<T> texture;
+    uint64_t unused[3];
+};
+// What a heap hands out, and which texture of Metal's that is made of: itself, but for 1D ones.
+interface INgapiTexture
+{
+    associatedtype Held : IOpaqueDescriptor;
+    __init(Held held);
+}
+extension<T : IOpaqueDescriptor> T : INgapiTexture
+{
+    typealias Held = T;
+    __init(Held held) { this = held; }
+}
+struct NgapiTextureHeap<T : INgapiTexture>
+{
+    __subscript(uint index)->T
+    {
+        get { return T(*((NgapiTextureEntry<T.Held>*)ngapiHeaps.textures)[index].texture); }
+    }
+};
+
+// Metal's own 1D textures have no mips and can't be drawn to. So the library makes them 2D ones that are
+// a texel high, and these look like the 1D ones in slang.
+struct NgapiTexture1D<T : ITexelElement> : INgapiTexture
+{
+    typealias Held = Texture2D<T>;
+    Held held;
+    __init(Held texture) { held = texture; }
+    T Load(int2 at) { return held.Load(int3(at.x, 0, at.y)); }
+    T Sample(SamplerState sampler, float u) { return held.Sample(sampler, float2(u, 0.5)); }
+    T SampleLevel(SamplerState sampler, float u, float lod) { return held.SampleLevel(sampler, float2(u, 0.5), lod); }
+    __subscript(uint x)->T
+    {
+        get { return held[uint2(x, 0)]; }
+    }
+};
+struct NgapiTexture1DArray<T : ITexelElement> : INgapiTexture
+{
+    typealias Held = Texture2DArray<T>;
+    Held held;
+    __init(Held texture) { held = texture; }
+    T Load(int3 at) { return held.Load(int4(at.x, 0, at.y, at.z)); }
+    T Sample(SamplerState sampler, float2 at) { return held.Sample(sampler, float3(at.x, 0.5, at.y)); }
+    T SampleLevel(SamplerState sampler, float2 at, float lod) { return held.SampleLevel(sampler, float3(at.x, 0.5, at.y), lod); }
+    __subscript(uint2 at)->T
+    {
+        get { return held[uint3(at.x, 0, at.y)]; }
+    }
+};
+struct NgapiRWTexture1D<T : ITexelElement> : INgapiTexture
+{
+    typealias Held = RWTexture2D<T>;
+    Held held;
+    __init(Held texture) { held = texture; }
+    __subscript(uint x)->T
+    {
+        get { return held[uint2(x, 0)]; }
+        [nonmutating] set { held[uint2(x, 0)] = newValue; }
+    }
+};
+struct NgapiRWTexture1DArray<T : ITexelElement> : INgapiTexture
+{
+    typealias Held = RWTexture2DArray<T>;
+    Held held;
+    __init(Held texture) { held = texture; }
+    __subscript(uint2 at)->T
+    {
+        get { return held[uint3(at.x, 0, at.y)]; }
+        [nonmutating] set { held[uint3(at.x, 0, at.y)] = newValue; }
+    }
+};
+#define Texture1D NgapiTexture1D
+#define Texture1DArray NgapiTexture1DArray
+#define RWTexture1D NgapiRWTexture1D
+#define RWTexture1DArray NgapiRWTexture1DArray
+
+// Metal doesn't number the draws of a gpuDrawIndexedInstancedIndirectMulti, so the library puts the
+// number in each one's firstInstance.
+#define SV_DrawIndex SV_StartInstanceLocation
+// Nothing to mark: a texture there is a value like any other.
+#define NonUniformResourceIndex(index) (index)
+
+#define NGAPI_ONE_TEXTURE_HEAP(type, name) static const NgapiTextureHeap<type> name = {};
+#define NGAPI_TEXTURE_HEAP(texture, name, nameUint, nameInt) \
+    NGAPI_ONE_TEXTURE_HEAP(texture<float4>, name)            \
+    NGAPI_ONE_TEXTURE_HEAP(texture<uint4>, nameUint)         \
+    NGAPI_ONE_TEXTURE_HEAP(texture<int4>, nameInt)
+#define NGAPI_RW_TEXTURE_HEAP NGAPI_TEXTURE_HEAP
+#else
 // The heaps: one array of descriptors, declared once for each type of texture in it. Slang would warn
 // that they overlap, which is the idea.
 #define NGAPI_TEXTURE_HEAP(texture, name, nameUint, nameInt) \
@@ -54,6 +157,8 @@
     [[vk::binding(0, 1)]] [[vk::image_format("unknown")]] texture<float4> name[];    \
     [[vk::binding(0, 1)]] [[vk::image_format("unknown")]] texture<uint4> nameUint[]; \
     [[vk::binding(0, 1)]] [[vk::image_format("unknown")]] texture<int4> nameInt[];
+#define NGAPI_ONE_TEXTURE_HEAP(type, name) [[vk::binding(0, 0)]] type name[];
+#endif // NGAPI_METAL
 
 #pragma warning(push)
 #pragma warning(disable : 39001)
@@ -63,8 +168,8 @@ NGAPI_TEXTURE_HEAP(Texture2D,      textureHeap,        textureHeapUint,        t
 NGAPI_TEXTURE_HEAP(Texture3D,      textureHeap3D,      textureHeap3DUint,      textureHeap3DInt)
 NGAPI_TEXTURE_HEAP(Texture1DArray, textureHeap1DArray, textureHeap1DArrayUint, textureHeap1DArrayInt)
 NGAPI_TEXTURE_HEAP(Texture2DArray, textureHeap2DArray, textureHeap2DArrayUint, textureHeap2DArrayInt)
-[[vk::binding(0, 0)]] TextureCube<float4> textureHeapCube[];
-[[vk::binding(0, 0)]] TextureCubeArray<float4> textureHeapCubeArray[];
+NGAPI_ONE_TEXTURE_HEAP(TextureCube<float4>, textureHeapCube)
+NGAPI_ONE_TEXTURE_HEAP(TextureCubeArray<float4>, textureHeapCubeArray)
 
 NGAPI_RW_TEXTURE_HEAP(RWTexture1D,      rwTextureHeap1D,      rwTextureHeap1DUint,      rwTextureHeap1DInt)
 NGAPI_RW_TEXTURE_HEAP(RWTexture2D,      rwTextureHeap,        rwTextureHeapUint,        rwTextureHeapInt)

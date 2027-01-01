@@ -113,7 +113,13 @@ int main(int argc, char** argv)
             else if (c.mode == PRESENT_MODE_FIFO)
             {
                 // FIFO goes round all of them.
-                check(images.size() >= c.images && images.size() > defaultImages, std::string(c.name) + ": the swapchain has the images asked for");
+#ifdef NGAPI_METAL
+                // All a CAMetalLayer has are 3, also by default. A covered window gets other ones all the time.
+                check(images.size() >= 3 && defaultImages >= 3,
+#else
+                check(images.size() >= c.images && images.size() > defaultImages,
+#endif
+                      std::string(c.name) + ": the swapchain has the images asked for");
             }
             check(!test::validationFailed(), std::string(c.name) + ": drawing and presenting is valid");
 

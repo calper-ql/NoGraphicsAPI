@@ -13,7 +13,9 @@ struct VertexOut
     SetMeshOutputCounts(4, 2);
     for (uint i = 0; i < 4; i++)
     {
-        vertices[i].position = rectCorner(data + group.x, i);
+        VertexOut vertex;
+        vertex.position = rectCorner(data + group.x, i);
+        vertices[i] = vertex; // as a whole: slang can't write a member alone for Metal
     }
     triangles[0] = uint3(0, 1, 2);
     triangles[1] = uint3(2, 1, 3);

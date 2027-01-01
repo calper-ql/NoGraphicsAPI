@@ -4,7 +4,9 @@
 #include "stb_image.h"
 #include "stb_image_write.h"
 
+#ifndef NGAPI_METAL
 #include <vulkan/vulkan.h>
+#endif
 
 #include <algorithm>
 #include <cstdlib>
@@ -111,6 +113,15 @@ namespace test
 
     // ---- validation capture -------------------------------------------------
     static bool g_validationFailed = false;
+#ifdef NGAPI_METAL
+    // There is nothing to capture, as Metal's validation ends the program with the first message.
+    void beginValidationCapture()
+    {
+    }
+    void endValidationCapture()
+    {
+    }
+#else
     static VkInstance g_instance = VK_NULL_HANDLE;
     static VkDebugUtilsMessengerEXT g_messenger = VK_NULL_HANDLE;
     static PFN_vkDestroyDebugUtilsMessengerEXT g_destroyMessenger = nullptr;
@@ -193,6 +204,7 @@ namespace test
             g_messenger = VK_NULL_HANDLE;
         }
     }
+#endif // NGAPI_METAL
 
     bool validationFailed()
     {

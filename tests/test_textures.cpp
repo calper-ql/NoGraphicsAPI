@@ -1129,7 +1129,12 @@ namespace
             // Devices that use descriptors as they are have room for more. Where the
             // library patches them, one is an offset and 0 or 1, and must be refused.
             const auto extra = gpuTextureViewDescriptor(array, { .baseLayer = 25, .layerCount = 1, .type = TEXTURE_2D });
-            check(extra.data[0] == 0 || extra.data[1] > 1, "one view more is refused where there is no room");
+#ifdef NGAPI_METAL
+            const bool room = true; // it has an ID for each texture, in a heap of its own
+#else
+            const bool room = extra.data[1] > 1;
+#endif
+            check(extra.data[0] == 0 || room, "one view more is refused where there is no room");
             check(fill(array), "and leaves those as they were");
 
             // Destroying the texture makes room for as many again.

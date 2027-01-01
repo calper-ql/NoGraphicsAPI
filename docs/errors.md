@@ -29,7 +29,7 @@ gpuCreateInstance();
 
 | Call | Why |
 | --- | --- |
-| `gpuCreateInstance` | There is no Vulkan 1.4 |
+| `gpuCreateInstance` | There is no Vulkan 1.4 (on macOS it always works) |
 | `gpuCreateDevice` | No GPU has what the library needs. The message names what each one lacks |
 | `gpuCreateQueue` | There is no memory left |
 | `gpuMalloc` | There is no memory left, or the device doesn't allow that much at once |

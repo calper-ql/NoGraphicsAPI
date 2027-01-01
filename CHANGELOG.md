@@ -8,6 +8,12 @@ The number is in [`NoGraphicsAPI.h`](ngapi/include/NoGraphicsAPI.h), as
 shaders. While it starts with 0, the middle one goes up when programs have to
 change, and the last one for everything else.
 
+## Unreleased
+
+### New
+
+- The library works on [macOS](docs/macos.md), with Metal 4.
+
 ## 0.1.2
 
 ### New

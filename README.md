@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/LeftHandDev/NoGraphicsAPI/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/LeftHandDev/NoGraphicsAPI/actions/workflows/ci.yml)
 
-A demo of the simplified graphics API from Sebastian Aaltonen's blog post [No Graphics API](https://www.sebastianaaltonen.com/blog/no-graphics-api), implemented in Vulkan. The entire API is not implemented, just enough to get some samples working.
+A demo of the simplified graphics API from Sebastian Aaltonen's blog post [No Graphics API](https://www.sebastianaaltonen.com/blog/no-graphics-api), implemented in Vulkan, and in Metal 4 on [macOS](docs/macos.md). The entire API is not implemented, just enough to get some samples working.
 
 The project started with the original header from the blog post, and built from there. The style and design attempts to match the blog post where possible.
 
@@ -33,7 +33,7 @@ target_link_libraries(your_app PRIVATE ngapi::ngapi)
 That's it — samples and tests build only when NGAPI is the top-level project,
 the one library dependency (vk-bootstrap) resolves itself (submodule or
 automatic download), and no shader compiler is required to build the library.
-You only need CMake 3.22+, a C++20 compiler and Vulkan. See
+You only need CMake 3.22+, a C++20 compiler and Vulkan (on macOS, nothing in its place). See
 [ngapi/README.md](ngapi/README.md) for the details.
 
 ## Building the samples
@@ -49,7 +49,7 @@ git submodule update --init --recursive
 Configure and build — CMake presets are provided:
 
 ```sh
-cmake --preset linux   # GLFW backend (default)
+cmake --preset linux   # GLFW backend (default); on macOS: --preset macos
 cmake --build build
 ```
 

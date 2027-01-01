@@ -883,6 +883,30 @@ namespace
                      gpuDrawIndexedInstancedIndirectMulti(cb, rects.gpu, sizeof(RectData), colors.gpu, sizeof(RectColor), ctx.indices, multiArgs.gpu, count.gpu, UINT32_MAX); });
         checkValid(filled(ctx.read(color), SIZE / 2, SIZE / 2, SIZE, SIZE, WHITE), "a maximum beyond the end of the arguments' memory");
 
+        // A draw's first vertex and instance don't count in SV_VertexID and SV_InstanceID. Each draw has
+        // a column for each of its two instances.
+        auto instances = ctx.graphics("RectInstanceVertex", "RectMultiPixel", desc);
+        constexpr uint32_t QUARTER = SIZE / 4;
+        auto columns = ctx.memory.allocate<RectData>(4);
+        for (uint32_t i = 0; i < 4; i++)
+        {
+            columns.cpu[i] = Context::pixelRect(static_cast<float>(i * QUARTER), 0, static_cast<float>((i + 1) * QUARTER), SIZE);
+        }
+        auto offsetArgs = ctx.memory.allocate<GpuIndirectDrawArgs>(2);
+        offsetArgs.cpu[0] = { .indexCount = 6, .instanceCount = 2, .vertexOffset = 7, .firstInstance = 3 };
+        offsetArgs.cpu[1] = { .indexCount = 6, .instanceCount = 2, .vertexOffset = 1, .firstInstance = 5 };
+        ctx.pass({ .color = { { color } } }, [&](GpuCommandBuffer cb)
+                 {
+                     gpuSetPipeline(cb, instances);
+                     gpuDrawIndexedInstancedIndirect(cb, columns.gpu, ctx.color(GREEN), ctx.indices, offsetArgs.gpu); });
+        checkValid(filledOnly(ctx.read(color), 0, 0, 2 * QUARTER, SIZE, GREEN), "SV_VertexID and SV_InstanceID start at 0 with a vertexOffset and firstInstance");
+        ctx.pass({ .color = { { color } } }, [&](GpuCommandBuffer cb)
+                 {
+                     gpuSetPipeline(cb, instances);
+                     gpuDrawIndexedInstancedIndirectMulti(cb, columns.gpu, 2 * sizeof(RectData), colors.gpu, sizeof(RectColor), ctx.indices, offsetArgs.gpu, nullptr, 2); });
+        image = ctx.read(color);
+        checkValid(filled(image, 0, 0, 2 * QUARTER, SIZE, GREEN) && filled(image, 2 * QUARTER, 0, SIZE, SIZE, RED), "and in every draw of a multi-draw");
+
         // 3 x 2 groups of 4 threads.
         auto countThreads = ctx.compute("countThreads");
         auto grid = ctx.memory.allocate<uint3>();
@@ -896,6 +920,47 @@ namespace
                     gpuSetPipeline(cb, countThreads);
                     gpuDispatchIndirect(cb, countData.gpu, grid.gpu); });
         checkValid(*counter.cpu == 24, "gpuDispatchIndirect runs the grid in its arguments");
+
+        // The copy waits for the dispatch by way of a stage that does nothing, and in another command buffer.
+        constexpr uint32_t GROUPS = 128;
+        bool waited = true;
+        for (int i = 0; i < 20; i++)
+        {
+            *counter.cpu = 0;
+            auto copied = ctx.readback.allocate<uint32_t>();
+            GpuCommandBuffer both[] = { gpuStartCommandRecording(ctx.queue), gpuStartCommandRecording(ctx.queue) };
+            gpuSetPipeline(both[0], countThreads);
+            gpuDispatch(both[0], countData.gpu, { GROUPS, GROUPS, 4 });
+            gpuBarrier(both[0], STAGE_COMPUTE, STAGE_PIXEL_SHADER);
+            gpuBarrier(both[1], STAGE_PIXEL_SHADER, STAGE_TRANSFER);
+            gpuMemCpy(both[1], copied.gpu, counter.gpu, sizeof(uint32_t));
+            auto semaphore = gpuCreateSemaphore(ctx.device, 0);
+            gpuSubmit(ctx.queue, Span<GpuCommandBuffer>(both, 2), semaphore, 1);
+            gpuWaitSemaphore(semaphore, 1);
+            gpuDestroySemaphore(semaphore);
+            waited = waited && *copied.cpu == GROUPS * GROUPS * 4 * 4;
+        }
+        checkValid(waited, "a barrier waits for what the last command buffer's barrier waited for");
+
+        // Here by way of a dispatch that the GPU finds to be empty.
+        waited = true;
+        *grid.cpu = { 0, 1, 1 };
+        for (int i = 0; i < 20; i++)
+        {
+            *counter.cpu = 0;
+            auto copied = ctx.readback.allocate<uint32_t>();
+            ctx.run([&](GpuCommandBuffer cb)
+                    {
+                        gpuSetPipeline(cb, countThreads);
+                        gpuDispatch(cb, countData.gpu, { GROUPS, GROUPS, 4 });
+                        gpuBarrier(cb, STAGE_COMPUTE, STAGE_PIXEL_SHADER);
+                        gpuBarrier(cb, STAGE_PIXEL_SHADER, STAGE_COMPUTE);
+                        gpuDispatchIndirect(cb, countData.gpu, grid.gpu);
+                        gpuBarrier(cb, STAGE_COMPUTE, STAGE_TRANSFER);
+                        gpuMemCpy(cb, copied.gpu, counter.gpu, sizeof(uint32_t)); });
+            waited = waited && *copied.cpu == GROUPS * GROUPS * 4 * 4;
+        }
+        checkValid(waited, "and for what an empty indirect dispatch waited for");
 
         gpuFreeDepthStencilState(noDepth);
     }

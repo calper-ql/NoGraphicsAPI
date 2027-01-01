@@ -4,7 +4,7 @@
 #include "NoGraphicsAPI.h"
 
 // A minimal, backend-agnostic window + input layer for the samples. Exactly one
-// backend (GLFW or SDL3) is compiled in, selected by the build (NGAPI_WINDOW_BACKEND).
+// backend (GLFW or SDL3) is compiled in, selected by the build (NGAPI_WINDOW_BACKEND). On macOS it is Cocoa.
 namespace ngapi
 {
     enum class Key
@@ -30,7 +30,7 @@ namespace ngapi
 
     // Opens a window inside `parent`, at x, y in it: it has no title bar, and what the user does there
     // goes to `parent`, which is the one to poll and to ask. Destroy it before `parent`.
-    // nullptr if the system is neither X11 nor Wayland.
+    // nullptr if the system is none of X11, Wayland and macOS.
     Window* createWindowIn(Window* parent, int x, int y, int width, int height);
 
     void resizeWindow(Window* window, int width, int height);

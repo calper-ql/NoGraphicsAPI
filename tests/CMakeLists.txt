@@ -4,7 +4,10 @@
 
 add_library(test-common STATIC test_common.cpp)
 target_include_directories(test-common PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(test-common PUBLIC ngapi::ngapi PRIVATE stb Vulkan::Vulkan)
+target_link_libraries(test-common PUBLIC ngapi::ngapi PRIVATE stb)
+if(NOT NGAPI_METAL_BACKEND)
+    target_link_libraries(test-common PRIVATE Vulkan::Vulkan)
+endif()
 target_compile_definitions(test-common PUBLIC
     NGAPI_TEST_REFERENCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/reference"
     NGAPI_TEST_SHADER_DIR="${NGAPI_SHADER_OUTPUT_DIR}"
@@ -44,11 +47,13 @@ add_executable(test_api test_api.cpp)
 target_link_libraries(test_api PRIVATE test-common)
 
 # Submissions, and what the library adds to them.
-add_executable(test_submit test_submit.cpp)
-target_link_libraries(test_submit PRIVATE test-common Vulkan::Vulkan ${CMAKE_DL_LIBS})
-if(UNIX AND NOT APPLE)
-    target_link_options(test_submit PRIVATE "LINKER:--wrap=dlsym") # to make submissions fail
-    target_compile_definitions(test_submit PRIVATE NGAPI_TEST_WRAP_DLSYM)
+if(NOT NGAPI_METAL_BACKEND)
+    add_executable(test_submit test_submit.cpp)
+    target_link_libraries(test_submit PRIVATE test-common Vulkan::Vulkan ${CMAKE_DL_LIBS})
+    if(UNIX AND NOT APPLE)
+        target_link_options(test_submit PRIVATE "LINKER:--wrap=dlsym") # to make submissions fail
+        target_compile_definitions(test_submit PRIVATE NGAPI_TEST_WRAP_DLSYM)
+    endif()
 endif()
 
 # Queues of every kind, signals and timestamps; also on queues made up by a Vulkan layer.
@@ -113,6 +118,10 @@ if(NGAPI_BUILD_SAMPLES)
             NGAPI_TEST_FAULTS_LAYER="$<TARGET_FILE:faults_layer>"
             NGAPI_TEST_LAYER_DIR="${TEST_LAYER_DIR}")
     endif()
+endif()
+
+if(NGAPI_METAL_BACKEND)
+    return() # the rest is about Vulkan
 endif()
 
 # The library must also compile with either extension in Config.h turned off.
