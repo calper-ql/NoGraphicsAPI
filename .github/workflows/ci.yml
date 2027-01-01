@@ -15,7 +15,7 @@ jobs:
     name: Headless render tests (lavapipe)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # The very same entry point developers run locally: build the pinned Mesa
       # lavapipe + slang image and run the tests inside it. One code path, so CI
@@ -27,10 +27,25 @@ jobs:
       # the binaries; surface them so a golden mismatch is inspectable.
       - name: Upload diff artifacts on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: render-diffs
           path: |
             build-ci/bin/*_actual.png
             build-ci/bin/*_diff.png
           if-no-files-found: ignore
+
+  # The same tests in the same image, built to find what they can't see by themselves:
+  # wrong uses of memory, leaks and undefined behaviour, and data races between threads.
+  sanitizers:
+    name: Sanitizer (${{ matrix.sanitizer }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitizer: [address, thread]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build image and run the tests with the sanitizer
+        run: ./test.sh --sanitize ${{ matrix.sanitizer }}

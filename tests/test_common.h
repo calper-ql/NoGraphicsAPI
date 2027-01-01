@@ -7,14 +7,6 @@
 #include <string>
 #include <vector>
 
-// Shader IR file extension for the active backend: SPIR-V on Vulkan, MSL source
-// on Metal. Tests concatenate this onto shader path stems.
-#ifdef GPU_METAL_BACKEND
-#define NGAPI_TEST_SHADER_EXT ".metal"
-#else
-#define NGAPI_TEST_SHADER_EXT ".spv"
-#endif
-
 // Shared helpers for the headless rendering tests. Each test renders a fixed,
 // deterministic sequence of frames into an RGBA8 capture texture, reads it back,
 // and either writes a golden PNG (--generate) or threshold-compares against the
@@ -31,6 +23,12 @@ namespace test
     };
 
     Args parseArgs(int argc, char** argv);
+
+#ifndef _WIN32
+    // Has instances created from now on use a test layer, below the validation layer: that is
+    // the one the library talks to. In addition to what the environment has already.
+    void useLayer(const std::string& name, const std::string& directory);
+#endif
 
     struct Image
     {
@@ -55,10 +53,16 @@ namespace test
     // Copies an RGBA8_UNORM texture back to CPU memory (texture must allow TRANSFER_SRC).
     Image readbackRGBA8(GpuDevice device, GpuQueue queue, GpuTexture texture, uint32_t width, uint32_t height);
 
-    // Generate-or-compare against tests/reference/<name>.png. Returns a process exit
-    // code: 0 = pass (or golden generated), non-zero = mismatch / missing golden / error.
+    // Generate-or-compare against tests/reference/<name>.png: pixel by pixel on the software
+    // driver, and by the averages of 8x8 blocks on a GPU whose pixels differ. Before
+    // gpuDestroyInstance(). Returns a process exit code: 0 = pass (or golden generated),
+    // non-zero = mismatch / missing golden / error.
     // On mismatch, writes <name>_actual.png and <name>_diff.png in the current directory.
     int finalize(const Args& args, const std::string& name, const Image& actual);
+
+    // Whether the library only says that NGAPI_FULL_BARRIERS is on. The tests can be run with
+    // it too, and those that look at every message leave this one out.
+    bool saysFullBarriers(const char* message);
 } // namespace test
 
 #endif // NGAPI_TEST_COMMON_H

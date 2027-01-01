@@ -8,6 +8,9 @@
 #   ./test.sh              build, then compare against the golden PNGs
 #   ./test.sh --generate   build, then (re)write the goldens (do this in the
 #                          image so committed goldens always match CI)
+#   ./test.sh --sanitize address   look for wrong uses of memory, leaks and undefined
+#                                  behaviour with AddressSanitizer and UBSan
+#   ./test.sh --sanitize thread    look for data races with ThreadSanitizer
 #
 # Any extra args are forwarded to the tests, e.g.  ./test.sh --threshold 8
 #
@@ -19,13 +22,19 @@ cd "$(dirname "$0")"
 
 IMAGE=ngapi-ci
 
-# The tests only need the core library's submodules; glfw / SDL are samples-only
-# and are skipped (NGAPI_BUILD_SAMPLES=OFF), so don't pull them in.
-echo "==> Fetching core submodules"
-git submodule update --init external/glm external/vk-bootstrap
+# The core library's submodules plus GLFW, the default windowing backend the
+# samples are compiled against. SDL and slang are not needed.
+echo "==> Fetching submodules"
+git submodule update --init external/glm external/vk-bootstrap external/glfw
 
 echo "==> Building $IMAGE image (cached after the first run)"
 docker build -t "$IMAGE" ci
 
+options=()
+if [[ "${1:-} ${2:-}" == "--sanitize thread" ]]; then
+    # Where addresses are too random for it, it turns that off for itself, which Docker forbids.
+    options+=(--security-opt seccomp=unconfined)
+fi
+
 echo "==> Running tests in $IMAGE"
-exec docker run --rm -v "$PWD":/src -w /src "$IMAGE" tests/ci-run.sh "$@"
+exec docker run --rm ${options[@]+"${options[@]}"} -v "$PWD":/src -w /src "$IMAGE" tests/ci-run.sh "$@"

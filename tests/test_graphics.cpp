@@ -38,6 +38,7 @@ int main(int argc, char** argv)
     const uint32_t RENDER_H = 240;
 
     LinearAllocator allocator(device);
+    LinearAllocator<MEMORY_DESCRIPTOR> descriptorAllocator(device);
 
     int width, height, channels;
     const std::string inputPath = std::string(NGAPI_TEST_ASSET_DIR) + "/Default.png";
@@ -53,7 +54,7 @@ int main(int argc, char** argv)
     auto makeTexture = [&](GpuTextureDesc desc, void** ptrOut)
     {
         GpuTextureSizeAlign sa = gpuTextureSizeAlign(device, desc);
-        *ptrOut = gpuMalloc(device, sa.size, MEMORY_GPU);
+        *ptrOut = gpuMalloc(device, sa.size, sa.align, MEMORY_GPU);
         return gpuCreateTexture(device, desc, *ptrOut);
     };
 
@@ -95,7 +96,7 @@ int main(int argc, char** argv)
         INDEX_TAA_OUTPUT = 5,
     };
 
-    auto textureHeap = allocator.allocate<GpuTextureDescriptor>(1024);
+    auto textureHeap = descriptorAllocator.allocate<GpuTextureDescriptor>(1024);
     textureHeap.cpu[INDEX_CUBE] = gpuTextureViewDescriptor(texture, GpuViewDesc{ .format = FORMAT_RGBA8_UNORM });
     textureHeap.cpu[INDEX_CURRENT_FRAME] = gpuTextureViewDescriptor(rasterOutput, GpuViewDesc{ .format = FORMAT_RGBA8_UNORM });
     textureHeap.cpu[INDEX_HISTORY] = gpuTextureViewDescriptor(historyTexture, GpuViewDesc{ .format = FORMAT_RGBA8_UNORM });
@@ -107,19 +108,19 @@ int main(int argc, char** argv)
     colorTargets[0].format = FORMAT_RGBA8_UNORM;
     colorTargets[1].format = FORMAT_RGBA32_FLOAT;
     GpuRasterDesc rasterPipeDesc = {
-        .cull = CULL_CCW,
+        .cull = CULL_CW,
         .depthFormat = FORMAT_D32_FLOAT,
         .colorTargets = Span<ColorTarget>(colorTargets, 2)
     };
 
-    auto vertexIR = loadIR(std::string(NGAPI_TEST_SHADER_DIR) + "/graphics/Vertex" NGAPI_TEST_SHADER_EXT);
-    auto pixelIR = loadIR(std::string(NGAPI_TEST_SHADER_DIR) + "/graphics/Pixel" NGAPI_TEST_SHADER_EXT);
+    auto vertexIR = loadIR(std::string(NGAPI_TEST_SHADER_DIR) + "/graphics/Vertex.spv");
+    auto pixelIR = loadIR(std::string(NGAPI_TEST_SHADER_DIR) + "/graphics/Pixel.spv");
     auto pipeline = gpuCreateGraphicsPipeline(device, ByteSpan(vertexIR), ByteSpan(pixelIR), rasterPipeDesc);
 
-    GpuDepthStencilDesc depthDescState = { .depthMode = (DEPTH_FLAGS)(DEPTH_READ | DEPTH_WRITE), .depthTest = OP_LESS };
+    GpuDepthStencilDesc depthDescState = { .depthMode = DEPTH_READ | DEPTH_WRITE, .depthTest = OP_LESS };
     auto depthState = gpuCreateDepthStencilState(depthDescState);
 
-    auto taaIR = loadIR(std::string(NGAPI_TEST_SHADER_DIR) + "/common/TAA" NGAPI_TEST_SHADER_EXT);
+    auto taaIR = loadIR(std::string(NGAPI_TEST_SHADER_DIR) + "/common/TAA.spv");
     auto taaPipeline = gpuCreateComputePipeline(device, ByteSpan(taaIR));
 
     std::vector<float3> cubeVertices, cubeNormals;
@@ -232,15 +233,9 @@ int main(int argc, char** argv)
             gpuBarrier(commandBuffer, STAGE_TRANSFER, STAGE_PIXEL_SHADER);
         }
 
-        GpuTexture colorTargetsGpu[2] = { rasterOutput, motionVectors };
-        GpuRenderPassDesc renderPassDesc = {
-            .colorTargets = Span<GpuTexture>(colorTargetsGpu, 2),
-            .depthStencilTarget = depthTexture
-        };
-
         gpuSetPipeline(commandBuffer, pipeline);
         gpuSetActiveTextureHeapPtr(commandBuffer, textureHeap.gpu);
-        gpuBeginRenderPass(commandBuffer, renderPassDesc);
+        gpuBeginRenderPass(commandBuffer, { .color = { { rasterOutput }, { motionVectors } }, .depth = { depthTexture } });
         gpuSetDepthStencilState(commandBuffer, depthState);
         gpuDrawIndexedInstanced(commandBuffer, vertexData.gpu, pixelData.gpu, indices.gpu, 36, 2);
         gpuEndRenderPass(commandBuffer);
@@ -263,6 +258,7 @@ int main(int argc, char** argv)
     int rc = test::finalize(args, "graphics", actual);
 
     allocator.reset();
+    descriptorAllocator.reset();
     stbi_image_free(inputImage);
     gpuDestroyTexture(texture);
     gpuFree(device, texturePtr);

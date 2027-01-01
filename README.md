@@ -11,6 +11,15 @@ The project started with the original header from the blog post, and built from 
 
 To see what the API looks like in practice, check out the [samples](https://github.com/LeftHandDev/NoGraphicsAPI/tree/main/samples). For simple usage of the API, see below.
 
+## Documentation
+
+The guides are in [`docs/`](docs/README.md): [memory and shader data](docs/memory.md),
+[textures](docs/textures.md), [samplers](docs/samplers.md), [drawing](docs/drawing.md),
+[synchronization](docs/synchronization.md), [ray tracing](docs/raytracing.md) and
+[multithreading](docs/multithreading.md). What changed in each version is in the
+[changelog](CHANGELOG.md), and what is still missing in
+[planned improvements](docs/improvements.md).
+
 ## Using NGAPI in your project
 
 The reusable library is the self-contained [`ngapi/`](ngapi/) folder. Add this
@@ -52,12 +61,6 @@ cd build/bin && ./raytracing
 
 To use the SDL3 windowing backend instead of GLFW, configure with `cmake --preset linux-sdl3` (builds into `build/sdl3/`), or pass `-DNGAPI_WINDOW_BACKEND=SDL3`.
 
-On macOS, `cmake --preset macos-metal` (builds into `build/metal/`) selects the
-native Metal backend instead of Vulkan — no MoltenVK or Vulkan SDK needed at
-runtime; shaders compile to MSL via `slangc -target metal`. Every sample and
-headless test except `raytracing` runs on it; see "Metal backend (macOS)" in
-[`ngapi/README.md`](ngapi/README.md) for the supported surface.
-
 ## Windowless Usage
 ### Common header
 ```c++
@@ -97,19 +100,20 @@ int main()
     auto computeIR = loadIR("Compute.spv");
     auto pipeline = gpuCreateComputePipeline(device, ByteSpan(computeIR.data(), computeIR.size()));
 
-    float* input = gpuMalloc<float>(device, 16);
-    float* output = gpuMalloc<float>(device, 16);
+    // CPU pointers; the GPU has addresses of its own for the same memory.
+    auto input = static_cast<float*>(gpuMalloc(device, 16 * sizeof(float)));
+    auto output = static_cast<float*>(gpuMalloc(device, 16 * sizeof(float)));
 
     for (int i = 0; i < 16; i++)
         input[i] = static_cast<float>(i);
 
-    auto data = gpuMalloc<Data>(device);
+    auto data = static_cast<Data*>(gpuMalloc(device, sizeof(Data)));
 
     data->multiplier = 2.f;
-    data->input = gpuHostToDevicePointer(device, input);
-    data->output = gpuHostToDevicePointer(device, output);
+    data->input = static_cast<float*>(gpuHostToDevicePointer(device, input));
+    data->output = static_cast<float*>(gpuHostToDevicePointer(device, output));
 
-    float* readback = gpuMalloc<float>(device, 16, MEMORY_READBACK);
+    auto readback = static_cast<float*>(gpuMalloc(device, 16 * sizeof(float), MEMORY_READBACK));
 
     // GPU work
     auto commandBuffer = gpuStartCommandRecording(queue);
@@ -130,6 +134,7 @@ int main()
     gpuFree(device, input);
     gpuFree(device, output);
     gpuFree(device, readback);
+    gpuFreePipeline(pipeline);
     gpuDestroySemaphore(semaphore);
     gpuDestroyQueue(queue);
     gpuDestroyDevice(device);
@@ -137,9 +142,12 @@ int main()
 }
 ```
 
+`loadIR`, which reads a file into a `std::vector<uint8_t>`, is in
+[`samples/common/Utilities.h`](samples/common/Utilities.h).
+
 ## Window Usage
 
-Include `window.h` to create a window and Vulkan surface through the selected windowing backend (GLFW or SDL3). Note that `window.h` is part of this repo's sample scaffolding ([`platform/`](platform/)), not the embeddable `ngapi/` library — in your own project, create the window and `VkSurfaceKHR` with your windowing library of choice and hand the surface to `gpuCreateSurface()`.
+Include `window.h` to create a window and Vulkan surface through the selected windowing backend (GLFW or SDL3). Note that `window.h` is part of this repo's sample scaffolding ([`platform/`](platform/)), not the embeddable `ngapi/` library — in your own project, create the window and `VkSurfaceKHR` with your windowing library of choice and hand the surface to `gpuCreateSurface()` (see [Windows](docs/drawing.md#windows)).
 
 ```c++
 #include "window.h"
@@ -172,11 +180,13 @@ int main()
             gpuWaitSemaphore(semaphore, nextFrame - FRAMES_IN_FLIGHT);
 
         auto commandBuffer = gpuStartCommandRecording(queue);
-        auto image = gpuSwapchainImage(swapchain);
+        if (auto image = gpuSwapchainImage(swapchain)) // none while the window is minimized
+        {
+            // Render/copy to swapchain image...
+        }
 
-        // Render/copy to swapchain image...
-
-        gpuSubmit(queue, Span<GpuCommandBuffer>(&commandBuffer, 1), semaphore, nextFrame);
+        if (gpuSubmit(queue, Span<GpuCommandBuffer>(&commandBuffer, 1), semaphore, nextFrame) == RESULT_FAILURE)
+            break; // the GPU is gone, or out of memory
         gpuPresent(swapchain, semaphore, nextFrame++);
     }
 
@@ -203,7 +213,7 @@ struct alignas(16) VertexData
 
 struct alignas(16) PixelData
 {
-    uint texture;
+    Tex2D texture;
 };
 ```
 ### Vertex Shader
@@ -224,7 +234,7 @@ VertexOut main(uint vertexId: SV_VertexID, VertexData *data, PixelData *_)
 ```
 ### Pixel Shader
 ```cpp
-STATIC_SAMPLER(aniso16Wrap, LINEAR, LINEAR, LINEAR, WRAP, WRAP, 16)
+STATIC_SAMPLER(aniso16Wrap, LINEAR, LINEAR, LINEAR, WRAP, WRAP, WRAP, 16, TRANSPARENT_BLACK, COMPARE_NONE, 0.0, 0.0, LOD_UNBOUNDED)
 
 struct PixelIn
 {
@@ -240,65 +250,53 @@ struct PixelOut
 PixelOut main(PixelIn pixel, VertexData* _, PixelData* data)
 {
     PixelOut out;
-    out.color = aniso16Wrap().Sample(textureHeap[data->texture], pixel.uv);
+    out.color = aniso16Wrap().Sample(data->texture, pixel.uv);
     return out;
 }
 ```
 
+There is more in the [drawing guide](docs/drawing.md).
+
+## Textures
+
+1D, 2D, 3D, cube and array textures are all in one heap. `Tex2D`, `Tex3D` and
+the like are an index into it that also says what is there. Put them in the data
+a shader is given, and the shader uses them as the textures themselves:
+
+```cpp
+// Shared header
+struct alignas(16) FogData
+{
+    Tex3D fog;
+    RWTex3D fogOut;
+};
+
+// CPU side
+data->fog = gpuSetHeapTexture<Tex3D>(heap, 0, fog);
+data->fogOut = gpuSetHeapTexture<RWTex3D>(heap, 1, nextFog);
+
+// Shader
+data->fogOut[cell] = data->fog[cell] * 0.9;
+```
+
+Creating textures, mips, copies, views and formats are in the
+[textures guide](docs/textures.md).
+
 ## Samplers
 
-Samplers are not API objects and there is no sampler API: a sampler is
-declared next to the shader code that uses it, with the complete definition in
-the declaration, and runs on a real hardware sampler the implementation
-creates (and deduplicates) at pipeline creation. Two forms:
-
-**Named, at global scope — the full state, every field required:**
+There is no sampler object. A sampler is declared in the shader code that uses
+it, with its whole definition, and runs on a real hardware sampler:
 
 ```cpp
 //             name         min     mag     mip     U     V     W     aniso  border             compare       bias minLod maxLod
 STATIC_SAMPLER(aniso16Wrap, LINEAR, LINEAR, LINEAR, WRAP, WRAP, WRAP, 16,    TRANSPARENT_BLACK, COMPARE_NONE, 0.0, 0.0,   LOD_UNBOUNDED)
 
-float4 color = aniso16Wrap().Sample(textureHeap[t], uv);          // implicit lod (pixel shaders)
-float4 level = aniso16Wrap().SampleLevel(textureHeap[t], uv, 2);  // explicit lod
-float shadow = aniso16Wrap().SampleCmp(textureHeap[s], uv, ref);  // needs a COMPARE_* op
+float4 color = aniso16Wrap().Sample(data->albedo, uv);
 ```
 
-**Inline, anywhere in shader code** (same fields minus the three lod values,
-which stay at their defaults — bias 0, unclamped):
+The fields, the inline form and shadow maps are in the
+[samplers guide](docs/samplers.md).
 
-```cpp
-HwSampler sampler = INLINE_SAMPLER(LINEAR, LINEAR, NEAREST, CLAMP, CLAMP, CLAMP, 1, TRANSPARENT_BLACK, COMPARE_NONE);
-float4 color = sampler.SampleLevel(textureHeap[t], uv, 0);
-```
-
-The fields, in order:
-
-- **minFilter / magFilter** — `NEAREST` or `LINEAR`; how texels blend when the
-  texture is minified (smaller on screen) or magnified.
-- **mipFilter** — `NEAREST` snaps to the closest mip level, `LINEAR`
-  interpolates between two (trilinear).
-- **addressU / addressV / addressW** — what happens outside [0,1] per axis:
-  `WRAP` repeats, `CLAMP` extends the edge texel, `MIRROR` reflects,
-  `BORDER` returns the border color, `MIRROR_CLAMP` reflects once then clamps.
-- **maxAnisotropy** — 1 disables; up to 16 taps along the major axis for
-  oblique views. Only applies through `Sample()`/`SampleCmp()` (implicit
-  derivatives), not the explicit-lod variants.
-- **borderColor** — `TRANSPARENT_BLACK`, `OPAQUE_BLACK` or `OPAQUE_WHITE`,
-  used by `BORDER` addressing.
-- **compare** — `COMPARE_NONE` for ordinary sampling, or a `COMPARE_*` op
-  (`LESS`, `GREATER_EQUAL`, ...) to make a comparison sampler for the
-  `SampleCmp*` methods (shadow maps).
-- **lodBias** — added to the computed mip level; ±8 in 1/16 steps.
-- **minLod / maxLod** — clamp the mip range; `LOD_UNBOUNDED` leaves the top
-  end open. 1/16 steps, 0–15.9375.
-
-How it works underneath: the declaration packs the state into a value the
-implementation finds by scanning the shader's SPIR-V at pipeline creation —
-a specialization constant's default for `STATIC_SAMPLER`, a tagged literal
-for `INLINE_SAMPLER` — then creates the `VkSampler`, and rewires the
-declaration to its heap slot. No sidecar metadata, no new API calls, and the
-slot folds to a literal in the compiled pipeline. See
-[`ngapi/include/Sampler.h`](ngapi/include/Sampler.h).
 ## Multithreading
 
 Resource creation/destruction, pipeline creation and queue operations
@@ -314,7 +312,7 @@ sample demonstrates and self-tests the contract; details and known limits in
 
 Raytracing pipelines and acceleration structures are not mentioned in the original header, so some liberties had to be taken in the API design. Since raytracing pipelines are not required to trace rays, for now they are not implemented.
 
-To trace rays, simply create and build acceleration structures, and then pass the TLAS gpu pointer to a shader and use ray query. See the [Raytracing.cpp](https://github.com/LeftHandDev/NoGraphicsAPI/blob/main/samples/raytracing/Raytracing.cpp) sample for an example.
+To trace rays, simply create and build acceleration structures, and then pass the TLAS gpu pointer to a shader and use ray query. The [ray tracing guide](docs/raytracing.md) goes through it, and the [Raytracing.cpp](https://github.com/LeftHandDev/NoGraphicsAPI/blob/main/samples/raytracing/Raytracing.cpp) sample is a full example.
 
 ## Dependencies
 

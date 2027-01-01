@@ -2,8 +2,10 @@
 # Everything lives in ngapi.cmake, which can also be include()d directly.
 cmake_minimum_required(VERSION 3.22)
 
+include("${CMAKE_CURRENT_LIST_DIR}/cmake/Version.cmake")
+
 project(ngapi
-    VERSION 1.0
+    VERSION ${NGAPI_VERSION}
     DESCRIPTION "A Vulkan implementation of \"No Graphics API\""
     LANGUAGES CXX
 )

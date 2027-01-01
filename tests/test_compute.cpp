@@ -30,11 +30,12 @@ int main(int argc, char** argv)
     auto queue = gpuCreateQueue(device);
     auto semaphore = gpuCreateSemaphore(device, 0);
     LinearAllocator allocator(device);
+    LinearAllocator<MEMORY_DESCRIPTOR> descriptorAllocator(device);
 
-    auto computeIR = loadIR(std::string(NGAPI_TEST_SHADER_DIR) + "/compute/Compute" NGAPI_TEST_SHADER_EXT);
+    auto computeIR = loadIR(std::string(NGAPI_TEST_SHADER_DIR) + "/compute/Compute.spv");
     auto pipeline = gpuCreateComputePipeline(device, ByteSpan(computeIR.data(), computeIR.size()));
 
-    auto textureHeap = allocator.allocate<GpuTextureDescriptor>(1024);
+    auto textureHeap = descriptorAllocator.allocate<GpuTextureDescriptor>(1024);
 
     int width, height, channels;
     const std::string inputPath = std::string(NGAPI_TEST_ASSET_DIR) + "/Default.png";
@@ -52,23 +53,20 @@ int main(int argc, char** argv)
         .type = TEXTURE_2D,
         .dimensions = { static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1 },
         .format = FORMAT_RGBA8_UNORM,
-        .usage = static_cast<USAGE_FLAGS>(USAGE_SAMPLED | USAGE_TRANSFER_DST)
+        .usage = USAGE_SAMPLED | USAGE_TRANSFER_DST
     };
     GpuTextureSizeAlign sizeAlign = gpuTextureSizeAlign(device, textureDesc);
-    void* texturePtr = gpuMalloc(device, sizeAlign.size, MEMORY_GPU);
+    void* texturePtr = gpuMalloc(device, sizeAlign.size, sizeAlign.align, MEMORY_GPU);
     auto texture = gpuCreateTexture(device, textureDesc, texturePtr);
 
     GpuTextureDesc outputDesc{
         .type = TEXTURE_2D,
         .dimensions = { static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1 },
         .format = FORMAT_RGBA8_UNORM,
-        .usage = static_cast<USAGE_FLAGS>(USAGE_STORAGE | USAGE_TRANSFER_SRC)
+        .usage = USAGE_STORAGE | USAGE_TRANSFER_SRC
     };
-    void* outputPtr = gpuMalloc(device, sizeAlign.size, MEMORY_GPU);
+    void* outputPtr = gpuMalloc(device, sizeAlign.size, sizeAlign.align, MEMORY_GPU);
     auto outputTexture = gpuCreateTexture(device, outputDesc, outputPtr);
-
-    textureHeap.cpu[0] = gpuTextureViewDescriptor(texture, GpuViewDesc{ .format = FORMAT_RGBA8_UNORM });
-    textureHeap.cpu[1] = gpuRWTextureViewDescriptor(outputTexture, GpuViewDesc{ .format = FORMAT_RGBA8_UNORM });
 
     // Upload the input image once.
     auto commandBuffer = gpuStartCommandRecording(queue);
@@ -78,8 +76,8 @@ int main(int argc, char** argv)
 
     auto data = allocator.allocate<ComputeData>(1);
     data.cpu->imageSize = { static_cast<uint32_t>(width), static_cast<uint32_t>(height) };
-    data.cpu->srcTexture = 0;
-    data.cpu->dstTexture = 1;
+    data.cpu->srcTexture = gpuSetHeapTexture<Tex2D>(textureHeap.cpu, 0, texture);
+    data.cpu->dstTexture = gpuSetHeapTexture<RWTex2D>(textureHeap.cpu, 1, outputTexture);
 
     const uint32_t tintCount = 4;
     auto tints = allocator.allocate<Tint>(tintCount);
@@ -120,6 +118,7 @@ int main(int argc, char** argv)
 
     stbi_image_free(inputImage);
     allocator.reset();
+    descriptorAllocator.reset();
     gpuDestroySemaphore(semaphore);
     gpuDestroyTexture(texture);
     gpuDestroyTexture(outputTexture);

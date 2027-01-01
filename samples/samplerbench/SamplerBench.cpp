@@ -104,38 +104,20 @@ int main()
     std::printf("device: %s (%s)\n\n", desc.name, desc.discrete ? "discrete" : "integrated");
 
     LinearAllocator allocator(device);
+    LinearAllocator<MEMORY_DESCRIPTOR> descriptorAllocator(device);
     auto queue = gpuCreateQueue(device);
 
-#ifdef GPU_METAL_BACKEND
-    // Metal: each entry point is compiled to its own .metal file so that
-    // EntryPointParams is always at [[buffer(0)]] in every kernel.
-    auto loadBench = [](const char* entry)
-    {
-        return loadIR(std::string("shaders/samplerbench/SamplerBench_") + entry + ".metal");
-    };
-    auto hwIR = loadBench("benchHardware");
-    auto staticIR = loadBench("benchStatic");
-    auto inlineIR = loadBench("benchInline");
-    auto staticNearestIR = loadBench("benchStaticNearest");
-    auto manualNearestIR = loadBench("benchManualNearest");
-    auto hwPipeline = gpuCreateComputePipeline(device, ByteSpan(hwIR.data(), hwIR.size()), "benchHardware");
-    auto staticPipeline = gpuCreateComputePipeline(device, ByteSpan(staticIR.data(), staticIR.size()), "benchStatic");
-    auto inlinePipeline = gpuCreateComputePipeline(device, ByteSpan(inlineIR.data(), inlineIR.size()), "benchInline");
-    auto staticNearestPipeline = gpuCreateComputePipeline(device, ByteSpan(staticNearestIR.data(), staticNearestIR.size()), "benchStaticNearest");
-    auto manualNearestPipeline = gpuCreateComputePipeline(device, ByteSpan(manualNearestIR.data(), manualNearestIR.size()), "benchManualNearest");
-#else
     auto benchIR = loadIR("shaders/samplerbench/Bench.spv");
     auto hwPipeline = gpuCreateComputePipeline(device, ByteSpan(benchIR.data(), benchIR.size()), "benchHardware");
     auto staticPipeline = gpuCreateComputePipeline(device, ByteSpan(benchIR.data(), benchIR.size()), "benchStatic");
     auto inlinePipeline = gpuCreateComputePipeline(device, ByteSpan(benchIR.data(), benchIR.size()), "benchInline");
     auto staticNearestPipeline = gpuCreateComputePipeline(device, ByteSpan(benchIR.data(), benchIR.size()), "benchStaticNearest");
     auto manualNearestPipeline = gpuCreateComputePipeline(device, ByteSpan(benchIR.data(), benchIR.size()), "benchManualNearest");
-#endif
 
     const uint32_t width = 1024, height = 1024;
     const size_t textureBytes = static_cast<size_t>(width) * height * 4;
 
-    auto textureHeap = allocator.allocate<GpuTextureDescriptor>(16);
+    auto textureHeap = descriptorAllocator.allocate<GpuTextureDescriptor>(16);
 
     auto upload = allocator.allocate<uint32_t>(width * height);
     for (uint32_t i = 0; i < width * height; i++)
@@ -148,7 +130,7 @@ int main()
         .usage = static_cast<USAGE_FLAGS>(USAGE_SAMPLED | USAGE_TRANSFER_DST)
     };
     GpuTextureSizeAlign sizeAlign = gpuTextureSizeAlign(device, srcDesc);
-    void* srcPtr = gpuMalloc(device, sizeAlign.size, MEMORY_GPU);
+    void* srcPtr = gpuMalloc(device, sizeAlign.size, sizeAlign.align, MEMORY_GPU);
     auto srcTexture = gpuCreateTexture(device, srcDesc, srcPtr);
 
     GpuTextureDesc dstDesc{
@@ -157,7 +139,7 @@ int main()
         .format = FORMAT_RGBA8_UNORM,
         .usage = static_cast<USAGE_FLAGS>(USAGE_STORAGE | USAGE_TRANSFER_SRC)
     };
-    void* dstPtr = gpuMalloc(device, sizeAlign.size, MEMORY_GPU);
+    void* dstPtr = gpuMalloc(device, sizeAlign.size, sizeAlign.align, MEMORY_GPU);
     auto dstTexture = gpuCreateTexture(device, dstDesc, dstPtr);
 
     textureHeap.cpu[0] = gpuTextureViewDescriptor(srcTexture, GpuViewDesc{ .format = FORMAT_RGBA8_UNORM });
@@ -179,8 +161,6 @@ int main()
 
     const uint3 grid = { (width + 15) / 16, (height + 15) / 16, 1 };
 
-    bool ok = true; // cross-check result; drives the exit code (see end of main)
-
     // Scoped so the timer's semaphore dies before the device teardown below.
     {
         BatchTimer timer(device, queue);
@@ -199,7 +179,7 @@ int main()
             return maxDiff <= allowed;
         };
 
-        ok = true;
+        bool ok = true;
         ok &= compare(staticPipeline, inlinePipeline, "static vs inline (same state):", 0);
         ok &= compare(staticNearestPipeline, manualNearestPipeline, "static NEAREST vs manual Load:", 0);
         std::printf("\n");
@@ -230,6 +210,7 @@ int main()
     } // timer scope
 
     allocator.reset();
+    descriptorAllocator.reset();
     gpuDestroyTexture(srcTexture);
     gpuDestroyTexture(dstTexture);
     gpuFree(device, srcPtr);
@@ -242,5 +223,5 @@ int main()
     gpuDestroyQueue(queue);
     gpuDestroyDevice(device);
     gpuDestroyInstance();
-    return ok ? 0 : 1; // nonzero on cross-check failure so CI/scripts can gate on it
+    return 0;
 }

@@ -71,13 +71,10 @@ int main(int argc, char** argv)
     // Shared, set up once on the main thread, read-only afterwards: the IR
     // bytes, a 1x1 white texture and the descriptor heap that points at it.
     LinearAllocator mainAllocator(device);
+    LinearAllocator<MEMORY_DESCRIPTOR> descriptorAllocator(device);
     auto mainQueue = gpuCreateQueue(device);
 
-#ifdef GPU_METAL_BACKEND
-    auto ir = loadIR("shaders/multithreading/Multithreading.metal");
-#else
     auto ir = loadIR("shaders/multithreading/Multithreading.spv");
-#endif
 
     GpuTextureDesc whiteDesc{
         .type = TEXTURE_2D,
@@ -86,13 +83,16 @@ int main(int argc, char** argv)
         .usage = static_cast<USAGE_FLAGS>(USAGE_SAMPLED | USAGE_TRANSFER_DST)
     };
     GpuTextureSizeAlign sizeAlign = gpuTextureSizeAlign(device, whiteDesc);
-    void* whitePtr = gpuMalloc(device, sizeAlign.size, MEMORY_GPU);
+    void* whitePtr = gpuMalloc(device, sizeAlign.size, sizeAlign.align, MEMORY_GPU);
     auto whiteTexture = gpuCreateTexture(device, whiteDesc, whitePtr);
 
     auto upload = mainAllocator.allocate<uint32_t>(1);
     upload.cpu[0] = 0xffffffffu;
 
-    auto textureHeap = mainAllocator.allocate<GpuTextureDescriptor>(16);
+    // Texture heaps must be allocated with MEMORY_DESCRIPTOR (descriptor-buffer
+    // usage + alignment); a MEMORY_DEFAULT heap faults on devices that bind the
+    // heap directly (descriptor size == 32 B).
+    auto textureHeap = descriptorAllocator.allocate<GpuTextureDescriptor>(16);
     textureHeap.cpu[0] = gpuTextureViewDescriptor(whiteTexture, GpuViewDesc{ .format = FORMAT_RGBA8_UNORM });
 
     {
@@ -267,6 +267,7 @@ int main(int argc, char** argv)
     gpuDestroySemaphore(scalingSemaphore);
     gpuFreePipeline(pipeline);
     mainAllocator.reset();
+    descriptorAllocator.reset();
     gpuDestroyTexture(whiteTexture);
     gpuFree(device, whitePtr);
     gpuDestroyQueue(mainQueue);

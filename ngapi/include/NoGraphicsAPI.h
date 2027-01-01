@@ -1,6 +1,12 @@
 #ifndef NO_GRAPHICS_API_H
 #define NO_GRAPHICS_API_H
 
+// The version, for C++ and shaders; CMake reads it from here (cmake/Version.cmake). What changed in
+// each, and when which number goes up, is in CHANGELOG.md.
+#define NGAPI_VERSION_MAJOR 0
+#define NGAPI_VERSION_MINOR 1
+#define NGAPI_VERSION_PATCH 2
+
 #ifdef __cplusplus
 
 #include "NoGraphicsAPI_Impl.h"
@@ -9,17 +15,13 @@
 
 #else
 #define alignas(x) // do nothing in shader
-#define NGAPI_ASSERT_GPU_STRUCT(T, expected_size) // C++-side check; no-op in shaders
 
 #define AccelerationStructure uint64_t
 
-[[vk::binding(0, 0)]]
-Texture2D<float4> textureHeap[];
-
-[[vk::binding(0, 1)]]
-RWTexture2D<float4> rwTextureHeap[];
-
 #endif
+
+// The texture heap, and typed indices into it: Tex2D, Tex3D, RWTex2D, ...
+#include "Texture.h"
 
 // Software samplers: plain-data sampler state with shader-code filtering.
 #include "Sampler.h"

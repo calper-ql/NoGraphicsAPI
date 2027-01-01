@@ -42,6 +42,7 @@ int main(int argc, char** argv)
     const uint32_t SEED = 1337; // fixed so the scene is reproducible
 
     LinearAllocator allocator(device);
+    LinearAllocator<MEMORY_DESCRIPTOR> descriptorAllocator(device);
 
     int width, height, channels;
     const std::string inputPath = std::string(NGAPI_TEST_ASSET_DIR) + "/Default.png";
@@ -57,7 +58,7 @@ int main(int argc, char** argv)
     auto makeTexture = [&](GpuTextureDesc desc, void** ptrOut)
     {
         GpuTextureSizeAlign sa = gpuTextureSizeAlign(device, desc);
-        *ptrOut = gpuMalloc(device, sa.size, MEMORY_GPU);
+        *ptrOut = gpuMalloc(device, sa.size, sa.align, MEMORY_GPU);
         return gpuCreateTexture(device, desc, *ptrOut);
     };
 
@@ -89,7 +90,7 @@ int main(int argc, char** argv)
         INDEX_OUTPUT_SAMPLED = 7,
     };
 
-    auto textureHeap = allocator.allocate<GpuTextureDescriptor>(1024);
+    auto textureHeap = descriptorAllocator.allocate<GpuTextureDescriptor>(1024);
     textureHeap.cpu[INDEX_CUBE] = gpuTextureViewDescriptor(texture, GpuViewDesc{ .format = FORMAT_RGBA8_UNORM });
     textureHeap.cpu[INDEX_CURRENT_FRAME] = gpuRWTextureViewDescriptor(outputTexture, GpuViewDesc{ .format = FORMAT_RGBA32_FLOAT });
     textureHeap.cpu[INDEX_ALBEDO] = gpuRWTextureViewDescriptor(albedoTexture, GpuViewDesc{ .format = FORMAT_RGBA16_FLOAT });
@@ -263,6 +264,13 @@ int main(int argc, char** argv)
 
     for (uint32_t frame = 0; frame < args.frames; frame++)
     {
+        // Wait before touching this frame's ring slot: the host writes below
+        // must not land while the frame that last used the slot is in flight.
+        if (nextFrame > FRAMES_IN_FLIGHT)
+        {
+            gpuWaitSemaphore(semaphore, nextFrame - FRAMES_IN_FLIGHT);
+        }
+
         auto offset = (nextFrame - 1) % FRAMES_IN_FLIGHT;
         setCamera(offset);
         raytracingData.camData = camDataAlloc.gpu + offset;
@@ -282,11 +290,6 @@ int main(int argc, char** argv)
         {
             gpuBuildAccelerationStructures(commandBuffer, Span<GpuAccelerationStructure>(&tlas, 1), scratchPtr, MODE_UPDATE);
             gpuBarrier(commandBuffer, STAGE_ACCELERATION_STRUCTURE_BUILD, STAGE_COMPUTE, HAZARD_ACCELERATION_STRUCTURE);
-        }
-
-        if (nextFrame > FRAMES_IN_FLIGHT)
-        {
-            gpuWaitSemaphore(semaphore, nextFrame - FRAMES_IN_FLIGHT);
         }
 
         gpuSetPipeline(commandBuffer, referencePipeline);
@@ -311,6 +314,7 @@ int main(int argc, char** argv)
     int rc = test::finalize(args, "raytracing", actual);
 
     allocator.reset();
+    descriptorAllocator.reset();
     stbi_image_free(inputImage);
     gpuDestroyTexture(texture);
     gpuFree(device, texturePtr);

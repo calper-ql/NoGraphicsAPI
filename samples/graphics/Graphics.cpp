@@ -16,6 +16,10 @@ int main()
 {
     gpuCreateInstance();
     auto device = gpuCreateDevice(0);
+    if (!device)
+    {
+        return 1; // no GPU here has what the library needs: it says what is missing
+    }
 
     const uint FRAMES_IN_FLIGHT = 2;
 
@@ -23,6 +27,7 @@ int main()
     auto surface = ngapi::createSurface(window);
 
     LinearAllocator allocator(device);
+    LinearAllocator<MEMORY_DESCRIPTOR> descriptorAllocator(device);
 
     int width, height, channels;
     stbi_uc* inputImage = stbi_load("assets/Default.png", &width, &height, &channels, 4);
@@ -39,10 +44,14 @@ int main()
     };
 
     auto swapchain = gpuCreateSwapchain(device, surface, FRAMES_IN_FLIGHT);
+    if (!swapchain)
+    {
+        return 1;
+    }
     auto swapchainDesc = gpuSwapchainDesc(swapchain);
 
     GpuTextureSizeAlign textureSizeAlign = gpuTextureSizeAlign(device, textureDesc);
-    void* texturePtr = gpuMalloc(device, textureSizeAlign.size, MEMORY_GPU);
+    void* texturePtr = gpuMalloc(device, textureSizeAlign.size, textureSizeAlign.align, MEMORY_GPU);
     auto texture = gpuCreateTexture(device, textureDesc, texturePtr);
 
     // Depth texture
@@ -54,7 +63,7 @@ int main()
     };
 
     GpuTextureSizeAlign depthSizeAlign = gpuTextureSizeAlign(device, depthDesc);
-    void* depthPtr = gpuMalloc(device, depthSizeAlign.size, MEMORY_GPU);
+    void* depthPtr = gpuMalloc(device, depthSizeAlign.size, depthSizeAlign.align, MEMORY_GPU);
     auto depthTexture = gpuCreateTexture(device, depthDesc, depthPtr);
 
     // History texture
@@ -66,7 +75,7 @@ int main()
     };
 
     GpuTextureSizeAlign historyTextureSizeAlign = gpuTextureSizeAlign(device, historyTexture);
-    void* historyTexturePtr = gpuMalloc(device, historyTextureSizeAlign.size, MEMORY_GPU);
+    void* historyTexturePtr = gpuMalloc(device, historyTextureSizeAlign.size, historyTextureSizeAlign.align, MEMORY_GPU);
     auto historyTextureGpu = gpuCreateTexture(device, historyTexture, historyTexturePtr);
 
     // Raster output texture (separate from swapchain to avoid feedback loop in TAA)
@@ -78,7 +87,7 @@ int main()
     };
 
     GpuTextureSizeAlign rasterOutputSizeAlign = gpuTextureSizeAlign(device, rasterOutputDesc);
-    void* rasterOutputPtr = gpuMalloc(device, rasterOutputSizeAlign.size, MEMORY_GPU);
+    void* rasterOutputPtr = gpuMalloc(device, rasterOutputSizeAlign.size, rasterOutputSizeAlign.align, MEMORY_GPU);
     auto rasterOutputGpu = gpuCreateTexture(device, rasterOutputDesc, rasterOutputPtr);
 
     // TAA output texture
@@ -90,7 +99,7 @@ int main()
     };
 
     GpuTextureSizeAlign taaOutputSizeAlign = gpuTextureSizeAlign(device, taaOutput);
-    void* taaOutputPtr = gpuMalloc(device, taaOutputSizeAlign.size, MEMORY_GPU);
+    void* taaOutputPtr = gpuMalloc(device, taaOutputSizeAlign.size, taaOutputSizeAlign.align, MEMORY_GPU);
     auto taaOutputGpu = gpuCreateTexture(device, taaOutput, taaOutputPtr);
 
     // Motion vectors
@@ -102,7 +111,7 @@ int main()
     };
 
     GpuTextureSizeAlign motionVectorsTextureSizeAlign = gpuTextureSizeAlign(device, motionVectorsTexture);
-    void* motionVectorsTexturePtr = gpuMalloc(device, motionVectorsTextureSizeAlign.size, MEMORY_GPU);
+    void* motionVectorsTexturePtr = gpuMalloc(device, motionVectorsTextureSizeAlign.size, motionVectorsTextureSizeAlign.align, MEMORY_GPU);
     auto motionVectorsTextureGpu = gpuCreateTexture(device, motionVectorsTexture, motionVectorsTexturePtr);
 
     enum HeapIndices
@@ -116,7 +125,7 @@ int main()
     };
 
     // Texture Heap
-    auto textureHeap = allocator.allocate<GpuTextureDescriptor>(1024);
+    auto textureHeap = descriptorAllocator.allocate<GpuTextureDescriptor>(1024);
     textureHeap.cpu[HeapIndices::INDEX_CUBE] = gpuTextureViewDescriptor(texture, GpuViewDesc{ .format = textureDesc.format });
     textureHeap.cpu[HeapIndices::INDEX_CURRENT_FRAME] = gpuTextureViewDescriptor(rasterOutputGpu, GpuViewDesc{ .format = rasterOutputDesc.format });
     textureHeap.cpu[HeapIndices::INDEX_HISTORY] = gpuTextureViewDescriptor(historyTextureGpu, GpuViewDesc{ .format = historyTexture.format });
@@ -129,18 +138,13 @@ int main()
     colorTargets[1].format = motionVectorsTexture.format;
 
     GpuRasterDesc rasterDesc = {
-        .cull = CULL_CCW,
+        .cull = CULL_CW,
         .depthFormat = depthDesc.format,
         .colorTargets = Span<ColorTarget>(colorTargets, 2)
     };
 
-#ifdef GPU_METAL_BACKEND
-    auto vertexIR = loadIR("shaders/graphics/Vertex.metal");
-    auto pixelIR = loadIR("shaders/graphics/Pixel.metal");
-#else
     auto vertexIR = loadIR("shaders/graphics/Vertex.spv");
     auto pixelIR = loadIR("shaders/graphics/Pixel.spv");
-#endif
     auto pipeline = gpuCreateGraphicsPipeline(
         device,
         ByteSpan(vertexIR),
@@ -148,16 +152,12 @@ int main()
         rasterDesc);
 
     GpuDepthStencilDesc depthDescState = {
-        .depthMode = static_cast<DEPTH_FLAGS>(DEPTH_READ | DEPTH_WRITE),
+        .depthMode = DEPTH_READ | DEPTH_WRITE,
         .depthTest = OP_LESS,
     };
     GpuDepthStencilState depthState = gpuCreateDepthStencilState(depthDescState);
 
-#ifdef GPU_METAL_BACKEND
-    auto taaIR = loadIR("shaders/common/TAA.metal");
-#else
     auto taaIR = loadIR("shaders/common/TAA.spv");
-#endif
     auto taaPipeline = gpuCreateComputePipeline(
         device,
         ByteSpan(taaIR));
@@ -177,13 +177,21 @@ int main()
     auto indices = allocator.allocate<uint32_t>(cubeIndices.size());
     memcpy(indices.cpu, cubeIndices.data(), sizeof(uint32_t) * cubeIndices.size());
 
-    auto instances = allocator.allocate<Instance>(2);
+    // Per-frame GPU data is ring-buffered by FRAMES_IN_FLIGHT: the CPU writes
+    // frame N's slot while frame N-1 may still be reading its own. The host
+    // copies below (hostInstances, hostTaa) are the state being updated; each
+    // frame copies them into its slot after waiting for the slot to be free.
+    constexpr uint32_t INSTANCE_COUNT = 2;
+    auto instances = allocator.allocate<Instance>(INSTANCE_COUNT * FRAMES_IN_FLIGHT);
+    auto vertexData = allocator.allocate<VertexData>(FRAMES_IN_FLIGHT);
+    for (uint32_t slot = 0; slot < FRAMES_IN_FLIGHT; slot++)
+    {
+        vertexData.cpu[slot].vertices = vertices.gpu;
+        vertexData.cpu[slot].uvs = uvs.gpu;
+        vertexData.cpu[slot].instances = instances.gpu + slot * INSTANCE_COUNT;
+    }
 
-    auto vertexData = allocator.allocate<VertexData>(1);
     auto pixelData = allocator.allocate<PixelData>(1);
-    vertexData.cpu->vertices = vertices.gpu;
-    vertexData.cpu->uvs = uvs.gpu;
-    vertexData.cpu->instances = instances.gpu;
     pixelData.cpu->srcTexture = 0;
 
     auto haltonSeq = haltonSequence();
@@ -196,21 +204,23 @@ int main()
     glm::vec3 translation = glm::vec3(1.5f, 0.0f, 0.0f);
     auto instance0 = glm::rotate(glm::translate(glm::mat4(1.f), translation), xRotation, glm::vec3(1.0f, 0.0f, 0.0f));
     auto instance1 = glm::rotate(glm::translate(glm::mat4(1.f), -translation), yRotation, glm::vec3(0.0f, 1.0f, 0.0f));
-    memcpy(&instances.cpu[0].model, &instance0, sizeof(float4x4));
-    memcpy(&instances.cpu[1].model, &instance1, sizeof(float4x4));
-    memcpy(&instances.cpu[0].prevModel, &instance0, sizeof(float4x4));
-    memcpy(&instances.cpu[1].prevModel, &instance1, sizeof(float4x4));
+    Instance hostInstances[INSTANCE_COUNT];
+    memcpy(&hostInstances[0].model, &instance0, sizeof(float4x4));
+    memcpy(&hostInstances[1].model, &instance1, sizeof(float4x4));
+    memcpy(&hostInstances[0].prevModel, &instance0, sizeof(float4x4));
+    memcpy(&hostInstances[1].prevModel, &instance1, sizeof(float4x4));
 
     // TAA data
-    auto taaData = allocator.allocate<TAAData>(1);
-    taaData.cpu->width = swapchainDesc.dimensions.x;
-    taaData.cpu->height = swapchainDesc.dimensions.y;
-    taaData.cpu->frame = 0;
-    taaData.cpu->srcColor = HeapIndices::INDEX_CURRENT_FRAME;
-    taaData.cpu->srcHistory = HeapIndices::INDEX_HISTORY;
-    taaData.cpu->srcDepth = HeapIndices::INDEX_DEPTH;
-    taaData.cpu->srcMotionVectors = HeapIndices::INDEX_MOTION_VECTORS;
-    taaData.cpu->dstTexture = HeapIndices::INDEX_TAA_OUTPUT;
+    auto taaData = allocator.allocate<TAAData>(FRAMES_IN_FLIGHT);
+    TAAData hostTaa = {};
+    hostTaa.width = swapchainDesc.dimensions.x;
+    hostTaa.height = swapchainDesc.dimensions.y;
+    hostTaa.frame = 0;
+    hostTaa.srcColor = HeapIndices::INDEX_CURRENT_FRAME;
+    hostTaa.srcHistory = HeapIndices::INDEX_HISTORY;
+    hostTaa.srcDepth = HeapIndices::INDEX_DEPTH;
+    hostTaa.srcMotionVectors = HeapIndices::INDEX_MOTION_VECTORS;
+    hostTaa.dstTexture = HeapIndices::INDEX_TAA_OUTPUT;
 
     auto queue = gpuCreateQueue(device);
     auto semaphore = gpuCreateSemaphore(device, 0);
@@ -225,6 +235,14 @@ int main()
         {
             taaOn = !taaOn;
         }
+
+        // Wait until the frame that last used this slot has finished before
+        // writing any of this frame's host-visible data.
+        if (nextFrame > FRAMES_IN_FLIGHT)
+        {
+            gpuWaitSemaphore(semaphore, nextFrame - FRAMES_IN_FLIGHT);
+        }
+        const uint32_t slot = (nextFrame - 1) % FRAMES_IN_FLIGHT;
 
         // Update camera with jitter
         auto prevViewProjectionNj = projection * view;
@@ -245,12 +263,14 @@ int main()
         projectionWithJitter[2][1] += jitterY * 2.0f;
         auto viewProjection = projectionWithJitter * view;
         auto viewProjectionNj = projection * view;
-        memcpy(&vertexData.cpu->viewProjection, &viewProjection, sizeof(float4x4));
-        memcpy(&vertexData.cpu->viewProjectionNj, &viewProjectionNj, sizeof(float4x4));
-        memcpy(&vertexData.cpu->prevViewProjectionNj, &prevViewProjectionNj, sizeof(float4x4));
+        memcpy(&vertexData.cpu[slot].viewProjection, &viewProjection, sizeof(float4x4));
+        memcpy(&vertexData.cpu[slot].viewProjectionNj, &viewProjectionNj, sizeof(float4x4));
+        memcpy(&vertexData.cpu[slot].prevViewProjectionNj, &prevViewProjectionNj, sizeof(float4x4));
+        memcpy(&instances.cpu[slot * INSTANCE_COUNT], hostInstances, sizeof(hostInstances));
 
         // Pass jitter to TAA shader for unjittering
-        taaData.cpu->jitter = { jitterX, jitterY };
+        hostTaa.jitter = { jitterX, jitterY };
+        taaData.cpu[slot] = hostTaa;
 
         auto commandBuffer = gpuStartCommandRecording(queue);
 
@@ -261,39 +281,35 @@ int main()
             gpuBarrier(commandBuffer, STAGE_TRANSFER, STAGE_PIXEL_SHADER);
         }
 
-        if (nextFrame > FRAMES_IN_FLIGHT)
-        {
-            gpuWaitSemaphore(semaphore, nextFrame - FRAMES_IN_FLIGHT);
-        }
-
-        auto image = gpuSwapchainImage(swapchain);
-
-        GpuTexture colorTargets[2] = { rasterOutputGpu, motionVectorsTextureGpu };
-        GpuRenderPassDesc renderPassDesc = {
-            .colorTargets = Span<GpuTexture>(colorTargets, 2),
-            .depthStencilTarget = depthTexture
-        };
+        auto image = gpuSwapchainImage(swapchain); // none while the window is minimized
 
         // Raster pass
         gpuSetPipeline(commandBuffer, pipeline);
         gpuSetActiveTextureHeapPtr(commandBuffer, textureHeap.gpu);
-        gpuBeginRenderPass(commandBuffer, renderPassDesc);
+        gpuBeginRenderPass(commandBuffer, { .color = { { rasterOutputGpu }, { motionVectorsTextureGpu } }, .depth = { depthTexture } });
         gpuSetDepthStencilState(commandBuffer, depthState);
-        gpuDrawIndexedInstanced(commandBuffer, vertexData.gpu, pixelData.gpu, indices.gpu, 36, 2);
+        gpuDrawIndexedInstanced(commandBuffer, vertexData.gpu + slot, pixelData.gpu, indices.gpu, 36, INSTANCE_COUNT);
         gpuEndRenderPass(commandBuffer);
 
         // TAA pass
         gpuBarrier(commandBuffer, STAGE_RASTER_COLOR_OUT, STAGE_COMPUTE, HAZARD_DESCRIPTORS);
         gpuSetPipeline(commandBuffer, taaPipeline);
         gpuSetActiveTextureHeapPtr(commandBuffer, textureHeap.gpu);
-        gpuDispatch(commandBuffer, taaData.gpu, { swapchainDesc.dimensions.x / 16, swapchainDesc.dimensions.y / 16, 1 });
+        // Round up: 1080 is not a multiple of 16 (the shader bounds-checks).
+        gpuDispatch(commandBuffer, taaData.gpu + slot, { (swapchainDesc.dimensions.x + 15) / 16, (swapchainDesc.dimensions.y + 15) / 16, 1 });
 
         // Blit taa output to swapchain and copy to history texture
         gpuBarrier(commandBuffer, STAGE_COMPUTE, STAGE_TRANSFER);
-        gpuBlitTexture(commandBuffer, image, taaOutputGpu);
+        if (image)
+        {
+            gpuBlitTexture(commandBuffer, image, taaOutputGpu);
+        }
         gpuBlitTexture(commandBuffer, historyTextureGpu, taaOutputGpu);
 
-        gpuSubmit(queue, Span<GpuCommandBuffer>(&commandBuffer, 1), semaphore, nextFrame);
+        if (gpuSubmit(queue, Span<GpuCommandBuffer>(&commandBuffer, 1), semaphore, nextFrame) == RESULT_FAILURE)
+        {
+            break; // the GPU is gone, or out of memory
+        }
         gpuPresent(swapchain, semaphore, nextFrame++);
 
         xRotation += 0.0001f;
@@ -302,27 +318,28 @@ int main()
         auto instance1 = glm::translate(glm::mat4(1.f), -translation) * glm::rotate(glm::mat4(1.f), yRotation, glm::vec3(0.0f, 1.0f, 0.0f));
 
         // copy current model to previous model
-        memcpy(&instances.cpu[0].prevModel, &instances.cpu[0].model, sizeof(float4x4));
-        memcpy(&instances.cpu[1].prevModel, &instances.cpu[1].model, sizeof(float4x4));
+        hostInstances[0].prevModel = hostInstances[0].model;
+        hostInstances[1].prevModel = hostInstances[1].model;
 
         // update model matrices
-        memcpy(&instances.cpu[0].model, &instance0, sizeof(float4x4));
-        memcpy(&instances.cpu[1].model, &instance1, sizeof(float4x4));
+        memcpy(&hostInstances[0].model, &instance0, sizeof(float4x4));
+        memcpy(&hostInstances[1].model, &instance1, sizeof(float4x4));
 
         // Increment TAA frame counter
         if (taaOn)
         {
-            taaData.cpu->frame++;
+            hostTaa.frame++;
         }
         else
         {
-            taaData.cpu->frame = 0;
+            hostTaa.frame = 0;
         }
     }
 
     gpuWaitSemaphore(semaphore, nextFrame - 1);
 
     allocator.reset();
+    descriptorAllocator.reset();
 
     stbi_image_free(inputImage);
     gpuDestroyTexture(texture);

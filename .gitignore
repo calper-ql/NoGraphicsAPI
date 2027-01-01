@@ -1,5 +1,6 @@
 build/
 build-*/
 .vs/
-CMakeUserPresets.json*.swp
-__pycache__/
+CMakeUserPresets.json
+*.swp
+

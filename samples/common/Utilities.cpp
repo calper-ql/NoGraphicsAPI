@@ -203,6 +203,7 @@ TextRenderer::TextRenderer(GpuDevice gpuDevice, GpuTextureDesc textureDesc)
     : device(gpuDevice), targetDesc(textureDesc)
 {
     allocator = new LinearAllocator(device);
+    descriptorAllocator = new LinearAllocator<MEMORY_DESCRIPTOR>(device);
 
     auto textIRVertex = loadIR("shaders/common/TextVertex.spv");
     auto textIRPixel = loadIR("shaders/common/TextPixel.spv");
@@ -217,14 +218,9 @@ TextRenderer::TextRenderer(GpuDevice gpuDevice, GpuTextureDesc textureDesc)
 
     pipeline = gpuCreateGraphicsPipeline(device, ByteSpan(textIRVertex), ByteSpan(textIRPixel), rasterDesc);
 
-    // The text pass has no depth/stencil buffer. The graphics pipeline declares
-    // depth/stencil/depth-bias enable as dynamic state, so a (disabled) state
-    // must be set before drawing; a default-constructed desc disables them all.
-    depthStencilState = gpuCreateDepthStencilState(GpuDepthStencilDesc{});
-
     std::vector<uint32_t> indices = { 0, 1, 2, 2, 3, 0 };
 
-    vertexData = allocator->allocate<TextVertexData>();
+    vertexData = allocator->allocate<TextVertexData>(vertexSlots);
     pixelData = allocator->allocate<TextPixelData>();
     indexData = allocator->allocate<uint32_t>(6);
     textData = allocator->allocate<uint8_t>(maxTextLength);
@@ -246,7 +242,7 @@ TextRenderer::TextRenderer(GpuDevice gpuDevice, GpuTextureDesc textureDesc)
         };
 
         GpuTextureSizeAlign atlasSizeAlign = gpuTextureSizeAlign(device, atlasDesc);
-        atlasPtr = gpuMalloc(device, atlasSizeAlign.size, MEMORY_GPU);
+        atlasPtr = gpuMalloc(device, atlasSizeAlign.size, atlasSizeAlign.align, MEMORY_GPU);
         atlas = gpuCreateTexture(device, atlasDesc, atlasPtr);
 
         auto semaphore = gpuCreateSemaphore(device, 0);
@@ -261,7 +257,7 @@ TextRenderer::TextRenderer(GpuDevice gpuDevice, GpuTextureDesc textureDesc)
         gpuDestroySemaphore(semaphore);
         stbi_image_free(atlasData);
 
-        textureHeap = allocator->allocate<GpuTextureDescriptor>(1024);
+        textureHeap = descriptorAllocator->allocate<GpuTextureDescriptor>(1024);
         textureHeap.cpu[0] = gpuTextureViewDescriptor(atlas, GpuViewDesc{ .format = FORMAT_RGBA8_UNORM });
     }
 }
@@ -269,11 +265,12 @@ TextRenderer::TextRenderer(GpuDevice gpuDevice, GpuTextureDesc textureDesc)
 TextRenderer::~TextRenderer()
 {
     gpuFreePipeline(pipeline);
-    gpuFreeDepthStencilState(depthStencilState);
     gpuDestroyTexture(atlas);
     gpuFree(device, atlasPtr);
     allocator->reset();
     delete allocator;
+    descriptorAllocator->reset();
+    delete descriptorAllocator;
 }
 
 void TextRenderer::renderText(GpuCommandBuffer cmd, GpuTexture target, const std::string& text, float x, float y, float scale, float3 color)
@@ -285,28 +282,28 @@ void TextRenderer::renderText(GpuCommandBuffer cmd, GpuTexture target, const std
 
     memcpy(textData.cpu + offset, text.data(), std::min(text.size(), static_cast<size_t>(maxTextLength - offset)));
 
-    vertexData.cpu->width = targetDesc.dimensions.x;
-    vertexData.cpu->height = targetDesc.dimensions.y;
-    vertexData.cpu->textWidth = atlasWidth / 256;
-    vertexData.cpu->textHeight = atlasHeight;
-    vertexData.cpu->atlasWidth = atlasWidth;
-    vertexData.cpu->atlasHeight = atlasHeight;
-    vertexData.cpu->text = textData.gpu + offset;
+    // Each call gets its own vertex data slot, rotating like the text bytes
+    // above: a single shared slot would be rewritten while an earlier frame
+    // (or an earlier call in this frame) still has to read it.
+    TextVertexData* slot = vertexData.cpu + vertexSlot;
+    slot->width = targetDesc.dimensions.x;
+    slot->height = targetDesc.dimensions.y;
+    slot->textWidth = atlasWidth / 256;
+    slot->textHeight = atlasHeight;
+    slot->atlasWidth = atlasWidth;
+    slot->atlasHeight = atlasHeight;
+    slot->text = textData.gpu + offset;
 
     offset += text.size();
 
     pixelData.cpu->atlas = 0;
 
-    GpuTexture colorTargets[] = { target };
-    GpuRenderPassDesc renderPassDesc = {
-        .colorTargets = Span<GpuTexture>(colorTargets, 1),
-        .loadOp = LOAD_OP_LOAD
-    };
-
     gpuSetPipeline(cmd, pipeline);
-    gpuSetDepthStencilState(cmd, depthStencilState);
+    gpuSetDepthStencilState(cmd, nullptr); // whatever was drawn before
     gpuSetActiveTextureHeapPtr(cmd, textureHeap.gpu);
-    gpuBeginRenderPass(cmd, renderPassDesc);
-    gpuDrawIndexedInstanced(cmd, vertexData.gpu, pixelData.gpu, indexData.gpu, 6, static_cast<uint32_t>(text.size()));
+    gpuBeginRenderPass(cmd, { .color = { { .texture = target, .loadOp = LOAD_OP_LOAD } } });
+    gpuDrawIndexedInstanced(cmd, vertexData.gpu + vertexSlot, pixelData.gpu, indexData.gpu, 6, static_cast<uint32_t>(text.size()));
     gpuEndRenderPass(cmd);
+
+    vertexSlot = (vertexSlot + 1) % vertexSlots;
 }

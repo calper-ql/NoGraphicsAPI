@@ -8,8 +8,7 @@
     if (pixelCoord.x >= imgSize.x || pixelCoord.y >= imgSize.y)
         return;
 
-    Texture2D<float4> srcTexture = textureHeap[data->srcTexture];
-    RWTexture2D<float4> dstTexture = rwTextureHeap[data->dstTexture];
+    Tex2D srcTexture = data->srcTexture;
 
     // The sampler is declared inline, right where it is used — no API object,
     // no descriptor management; it still runs on a real hardware sampler.
@@ -35,7 +34,7 @@
     // image is split into `tintCount` vertical bands; each band uses one entry.
     uint band = min((uint)pixelCoord.x * data->tintCount / (uint)imgSize.x, data->tintCount - 1);
     Tint tint = data->tints[band];
-    color.rgb = lerp(color.rgb, color.rgb * tint.color.rgb, tint.strength);
+    color.rgb = lerp(color.rgb, color.rgb * tint.color, tint.strength);
 
-    dstTexture[pixelCoord] = color;
+    data->dstTexture[pixelCoord] = color;
 }

@@ -1,0 +1,12 @@
+# Sets NGAPI_VERSION, as "0.1.0", from the numbers in NoGraphicsAPI.h: they are only written down there.
+set(_ngapi_version_header "${CMAKE_CURRENT_LIST_DIR}/../include/NoGraphicsAPI.h")
+set(NGAPI_VERSION "")
+foreach(_ngapi_part MAJOR MINOR PATCH)
+    file(STRINGS "${_ngapi_version_header}" _ngapi_line REGEX "^#define NGAPI_VERSION_${_ngapi_part} [0-9]+$")
+    if(NOT _ngapi_line MATCHES "([0-9]+)$")
+        message(FATAL_ERROR "NGAPI_VERSION_${_ngapi_part} isn't in ${_ngapi_version_header}")
+    endif()
+    list(APPEND NGAPI_VERSION "${CMAKE_MATCH_1}")
+endforeach()
+list(JOIN NGAPI_VERSION "." NGAPI_VERSION)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_ngapi_version_header}")

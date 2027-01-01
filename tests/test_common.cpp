@@ -4,15 +4,14 @@
 #include "stb_image.h"
 #include "stb_image_write.h"
 
-#ifndef GPU_METAL_BACKEND
 #include <vulkan/vulkan.h>
-#endif
 
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <vector>
 
 namespace test
 {
@@ -22,15 +21,7 @@ namespace test
         // (it costs ~10us per recorded command); the tests always want it —
         // validationFailed() is part of every test's pass criteria. parseArgs
         // runs before gpuCreateInstance in every test, so set it here.
-#ifdef GPU_METAL_BACKEND
-        // Metal API validation. Must be set before the first MTLDevice is
-        // created — parseArgs runs before gpuCreateInstance in every test
-        // (same precondition NGAPI_VALIDATION already relies on). Validation
-        // errors abort the process (default error mode), which fails the test
-        // loudly; warnings go to the log.
-        setenv("MTL_DEBUG_LAYER", "1", 1);
-        setenv("MTL_DEBUG_LAYER_WARNING_MODE", "nslog", 1);
-#elif defined(_WIN32)
+#ifdef _WIN32
         _putenv_s("NGAPI_VALIDATION", "1");
 #else
         setenv("NGAPI_VALIDATION", "1", 1);
@@ -53,6 +44,26 @@ namespace test
         }
         return a;
     }
+
+#ifndef _WIN32
+    static void addToList(const char* variable, const std::string& entry)
+    {
+        const char* before = std::getenv(variable);
+        const std::string list = before != nullptr ? before : "";
+        if ((":" + list + ":").find(":" + entry + ":") == std::string::npos)
+        {
+            setenv(variable, (list.empty() ? entry : list + ":" + entry).c_str(), 1);
+        }
+    }
+
+    void useLayer(const std::string& name, const std::string& directory)
+    {
+        addToList("VK_INSTANCE_LAYERS", "VK_LAYER_KHRONOS_validation");
+        addToList("VK_INSTANCE_LAYERS", name);
+        // The loader ignores the second if there is the first.
+        addToList(std::getenv("VK_LAYER_PATH") != nullptr ? "VK_LAYER_PATH" : "VK_ADD_LAYER_PATH", directory);
+    }
+#endif
 
     bool writePng(const std::string& path, const Image& img)
     {
@@ -93,14 +104,12 @@ namespace test
         return img;
     }
 
+    bool saysFullBarriers(const char* message)
+    {
+        return std::strstr(message, "NGAPI_FULL_BARRIERS is on") != nullptr;
+    }
+
     // ---- validation capture -------------------------------------------------
-#ifdef GPU_METAL_BACKEND
-    // Metal validation is enforced via MTL_DEBUG_LAYER (set in parseArgs);
-    // errors abort the process, so there is nothing to poll here.
-    void beginValidationCapture() {}
-    void endValidationCapture() {}
-    bool validationFailed() { return false; }
-#else
     static bool g_validationFailed = false;
     static VkInstance g_instance = VK_NULL_HANDLE;
     static VkDebugUtilsMessengerEXT g_messenger = VK_NULL_HANDLE;
@@ -115,14 +124,41 @@ namespace test
         if (severity & (VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT))
         {
             g_validationFailed = true;
-            std::cerr << "[validation] " << (data && data->pMessage ? data->pMessage : "(no message)") << "\n";
+            std::cerr << "[validation] ";
+            if (data && data->pMessageIdName)
+                std::cerr << "[" << data->pMessageIdName << "] ";
+            std::cerr << (data && data->pMessage ? data->pMessage : "(no message)") << "\n";
         }
         return VK_FALSE;
     }
 
+    // A test that runs without the validation layer passes vacuously:
+    // vk-bootstrap silently skips a requested layer that isn't installed. Treat
+    // that as a failure unless NGAPI_TEST_ALLOW_NO_VALIDATION is set.
+    static void validationUnavailable(const char* reason)
+    {
+        if (std::getenv("NGAPI_TEST_ALLOW_NO_VALIDATION") != nullptr)
+        {
+            std::cerr << "warning: " << reason << "; validation is not being captured\n";
+            return;
+        }
+        std::cerr << "FAIL: " << reason << ". Install the Vulkan validation layers, or set "
+                  << "NGAPI_TEST_ALLOW_NO_VALIDATION=1 to run without them.\n";
+        g_validationFailed = true;
+    }
+
+    static bool validationLayerAvailable()
+    {
+        uint32_t count = 0;
+        vkEnumerateInstanceLayerProperties(&count, nullptr);
+        std::vector<VkLayerProperties> layers(count);
+        vkEnumerateInstanceLayerProperties(&count, layers.data());
+        return std::any_of(layers.begin(), layers.end(), [](const VkLayerProperties& layer)
+                           { return std::strcmp(layer.layerName, "VK_LAYER_KHRONOS_validation") == 0; });
+    }
+
     void beginValidationCapture()
     {
-        g_validationFailed = false;
         g_instance = static_cast<VkInstance>(gpuVulkanInstance());
 
         auto create = reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(
@@ -130,9 +166,14 @@ namespace test
         g_destroyMessenger = reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(
             vkGetInstanceProcAddr(g_instance, "vkDestroyDebugUtilsMessengerEXT"));
 
+        if (!validationLayerAvailable())
+        {
+            validationUnavailable("VK_LAYER_KHRONOS_validation is not installed");
+            return;
+        }
         if (!create)
         {
-            std::cerr << "warning: VK_EXT_debug_utils unavailable; validation is not being captured\n";
+            validationUnavailable("VK_EXT_debug_utils is unavailable");
             return;
         }
 
@@ -157,9 +198,57 @@ namespace test
     {
         return g_validationFailed;
     }
-#endif // GPU_METAL_BACKEND
 
     // ---- golden generation / comparison ------------------------------------
+    // The goldens are the software driver's. GPUs are free to filter textures and to round in
+    // ways of their own, so theirs differ in single pixels, but hardly in the averages of 8x8
+    // blocks. Largest and average difference of those, and what errors would give (0 to 255):
+    //                       RX 9070 XT   half a pixel off   blurred      2% darker
+    //   graphics            15.4, 0.26   15.3, 1.24         15.4, 0.79   4.9, 0.93
+    //   msdf                1.0,  0.01   15.6, 0.79         29.0, 0.47   5.0, 0.21
+    // The first finds something missing or wrong in one place, the second what is off all over.
+    static constexpr double mostInBlock = 20;
+    static constexpr double mostOnAverage = 0.4;
+
+    struct BlockDifference
+    {
+        double largest = 0;
+        double average = 0;
+    };
+
+    static BlockDifference compareBlocks(const Image& golden, const Image& actual)
+    {
+        constexpr int SIZE = 8;
+        BlockDifference result;
+        int count = 0;
+        for (int top = 0; top < actual.height; top += SIZE)
+        {
+            for (int left = 0; left < actual.width; left += SIZE)
+            {
+                const int bottom = std::min(top + SIZE, actual.height);
+                const int right = std::min(left + SIZE, actual.width);
+                for (int c = 0; c < 4; c++)
+                {
+                    int sum = 0;
+                    for (int y = top; y < bottom; y++)
+                    {
+                        for (int x = left; x < right; x++)
+                        {
+                            const size_t at = (static_cast<size_t>(y) * actual.width + x) * 4 + c;
+                            sum += static_cast<int>(actual.rgba[at]) - static_cast<int>(golden.rgba[at]);
+                        }
+                    }
+                    const double difference = std::abs(static_cast<double>(sum) / ((bottom - top) * (right - left)));
+                    result.largest = std::max(result.largest, difference);
+                    result.average += difference;
+                    count++;
+                }
+            }
+        }
+        result.average /= std::max(count, 1);
+        return result;
+    }
+
     int finalize(const Args& args, const std::string& name, const Image& actual)
     {
         const std::string goldenPath = std::string(NGAPI_TEST_REFERENCE_DIR) + "/" + name + ".png";
@@ -218,6 +307,19 @@ namespace test
         {
             std::cout << "PASS [" << name << "]: maxDiff=" << maxDiff << " (threshold=" << args.threshold << ")\n";
             return 0;
+        }
+
+        const std::string gpu = gpuDeviceDesc(args.device).name;
+        if (gpu.find("llvmpipe") == std::string::npos)
+        {
+            const BlockDifference blocks = compareBlocks(golden, actual);
+            const bool alike = blocks.largest <= mostInBlock && blocks.average <= mostOnAverage;
+            (alike ? std::cout : std::cerr) << (alike ? "PASS [" : "FAIL [") << name << "]: on " << gpu << ", 8x8 blocks differ by " << blocks.largest
+                                            << " at most (limit " << mostInBlock << ") and " << blocks.average << " on average (limit " << mostOnAverage << ")\n";
+            if (alike)
+            {
+                return 0;
+            }
         }
 
         std::cerr << "FAIL [" << name << "]: " << badPixels << "/" << pixels << " pixels exceed threshold "

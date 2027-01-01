@@ -1,5 +1,6 @@
 #define GPU_EXPOSE_INTERNAL
 #include "window.h"
+#include "inner_window.h"
 
 #include <vulkan/vulkan.h>
 #include <SDL3/SDL.h>
@@ -7,21 +8,18 @@
 
 #include <array>
 #include <cstddef>
-#include <cstdlib>
 
 namespace ngapi
 {
     struct Window
     {
         SDL_Window* handle = nullptr;
+        InnerWindow* inner = nullptr; // instead of `handle`: see createWindowIn
+        int width = 0, height = 0;    // of `inner`
+        GpuSurface surface = nullptr;
         bool closeRequested = false;
         std::array<bool, static_cast<size_t>(Key::Count)> down{};
         std::array<bool, static_cast<size_t>(Key::Count)> pressed{};
-
-        // NGAPI_MAX_FRAMES env var: request close after N pollEvents calls
-        // (headless/CI runs of the windowed samples). -1 = no cap.
-        long maxFrames  = -1;
-        long frameCount = 0;
     };
 
     static int toKeyIndex(SDL_Keycode key)
@@ -58,10 +56,6 @@ namespace ngapi
         SDL_Init(SDL_INIT_VIDEO);
         Window* window = new Window();
         window->handle = SDL_CreateWindow(title, width, height, SDL_WINDOW_VULKAN);
-        if (const char* s = getenv("NGAPI_MAX_FRAMES"))
-        {
-            window->maxFrames = atol(s);
-        }
         return window;
     }
 
@@ -69,6 +63,12 @@ namespace ngapi
     {
         if (window == nullptr)
         {
+            return;
+        }
+        if (window->inner != nullptr)
+        {
+            destroyInnerWindow(window->inner);
+            delete window;
             return;
         }
         if (window->handle != nullptr)
@@ -79,11 +79,56 @@ namespace ngapi
         SDL_Quit();
     }
 
+    // So that the swapchain has the window's size where the surface doesn't report it (Wayland).
+    static void updateSurfaceSize(Window* window)
+    {
+        int width = window->width, height = window->height;
+        if (window->inner == nullptr)
+        {
+            SDL_GetWindowSizeInPixels(window->handle, &width, &height);
+        }
+        gpuSetSurfaceSize(window->surface, static_cast<uint32_t>(width), static_cast<uint32_t>(height));
+    }
+
+    void resizeWindow(Window* window, int width, int height)
+    {
+        if (window->inner != nullptr)
+        {
+            resizeInnerWindow(window->inner, width, height);
+            window->width = width;
+            window->height = height;
+            return updateSurfaceSize(window);
+        }
+        SDL_SetWindowSize(window->handle, width, height);
+    }
+
+    Window* createWindowIn(Window* parent, int x, int y, int width, int height)
+    {
+        NativeWindow native;
+        const SDL_PropertiesID properties = SDL_GetWindowProperties(parent->handle);
+        native.waylandDisplay = SDL_GetPointerProperty(properties, SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER, nullptr);
+        native.waylandSurface = SDL_GetPointerProperty(properties, SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, nullptr);
+        native.x11Display = SDL_GetPointerProperty(properties, SDL_PROP_WINDOW_X11_DISPLAY_POINTER, nullptr);
+        native.x11Window = static_cast<unsigned long>(SDL_GetNumberProperty(properties, SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0));
+        InnerWindow* inner = createInnerWindow(native, x, y, width, height);
+        return inner != nullptr ? new Window{ .inner = inner, .width = width, .height = height } : nullptr;
+    }
+
     GpuSurface createSurface(Window* window)
     {
         VkSurfaceKHR surface = VK_NULL_HANDLE;
-        SDL_Vulkan_CreateSurface(window->handle, static_cast<VkInstance>(gpuVulkanInstance()), nullptr, &surface);
-        return gpuCreateSurface(surface);
+        const auto instance = static_cast<VkInstance>(gpuVulkanInstance());
+        if (window->inner != nullptr)
+        {
+            surface = createInnerSurface(instance, window->inner);
+        }
+        else
+        {
+            SDL_Vulkan_CreateSurface(window->handle, instance, nullptr, &surface);
+        }
+        window->surface = gpuCreateSurface(surface);
+        updateSurfaceSize(window);
+        return window->surface;
     }
 
     void destroySurface(Window* window, GpuSurface surface)
@@ -91,6 +136,7 @@ namespace ngapi
         VkSurfaceKHR vkSurface = static_cast<VkSurfaceKHR>(gpuVulkanSurface(surface));
         SDL_Vulkan_DestroySurface(static_cast<VkInstance>(gpuVulkanInstance()), vkSurface, nullptr);
         gpuDestroySurface(surface);
+        window->surface = nullptr;
     }
 
     void pollEvents(Window* window)
@@ -124,11 +170,7 @@ namespace ngapi
                 }
             }
         }
-
-        if (window->maxFrames >= 0 && ++window->frameCount >= window->maxFrames)
-        {
-            window->closeRequested = true;
-        }
+        updateSurfaceSize(window);
     }
 
     bool shouldClose(Window* window)

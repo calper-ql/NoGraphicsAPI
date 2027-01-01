@@ -35,6 +35,10 @@ int main()
 {
     gpuCreateInstance();
     auto device = gpuCreateDevice(0);
+    if (!device)
+    {
+        return 1; // no GPU here has what the library needs: it says what is missing
+    }
 
     const uint FRAMES_IN_FLIGHT = 2;
 
@@ -42,6 +46,7 @@ int main()
     auto surface = ngapi::createSurface(window);
 
     LinearAllocator allocator(device);
+    LinearAllocator<MEMORY_DESCRIPTOR> descriptorAllocator(device);
 
     int width, height, channels;
     stbi_uc* inputImage = stbi_load("assets/Default.png", &width, &height, &channels, 4);
@@ -50,6 +55,10 @@ int main()
     memcpy(upload.cpu, inputImage, width * height * 4);
 
     auto swapchain = gpuCreateSwapchain(device, surface, FRAMES_IN_FLIGHT);
+    if (!swapchain)
+    {
+        return 1;
+    }
     auto swapchainDesc = gpuSwapchainDesc(swapchain);
 
     GpuTextureDesc textureDesc{
@@ -60,7 +69,7 @@ int main()
     };
 
     GpuTextureSizeAlign textureSizeAlign = gpuTextureSizeAlign(device, textureDesc);
-    void* texturePtr = gpuMalloc(device, textureSizeAlign.size, MEMORY_GPU);
+    void* texturePtr = gpuMalloc(device, textureSizeAlign.size, textureSizeAlign.align, MEMORY_GPU);
     auto texture = gpuCreateTexture(device, textureDesc, texturePtr);
 
     // output texture
@@ -72,7 +81,7 @@ int main()
     };
 
     GpuTextureSizeAlign outputTextureSizeAlign = gpuTextureSizeAlign(device, outputTextureDesc);
-    void* outputTexturePtr = gpuMalloc(device, outputTextureSizeAlign.size, MEMORY_GPU);
+    void* outputTexturePtr = gpuMalloc(device, outputTextureSizeAlign.size, outputTextureSizeAlign.align, MEMORY_GPU);
     auto outputTexture = gpuCreateTexture(device, outputTextureDesc, outputTexturePtr);
 
     // albedo texture
@@ -84,7 +93,7 @@ int main()
     };
 
     GpuTextureSizeAlign albedoTextureSizeAlign = gpuTextureSizeAlign(device, albedoTextureDesc);
-    void* albedoTexturePtr = gpuMalloc(device, albedoTextureSizeAlign.size, MEMORY_GPU);
+    void* albedoTexturePtr = gpuMalloc(device, albedoTextureSizeAlign.size, albedoTextureSizeAlign.align, MEMORY_GPU);
     auto albedoTexture = gpuCreateTexture(device, albedoTextureDesc, albedoTexturePtr);
 
     // normals
@@ -96,7 +105,7 @@ int main()
     };
 
     GpuTextureSizeAlign normalsTextureSizeAlign = gpuTextureSizeAlign(device, normalsTextureDesc);
-    void* normalsTexturePtr = gpuMalloc(device, normalsTextureSizeAlign.size, MEMORY_GPU);
+    void* normalsTexturePtr = gpuMalloc(device, normalsTextureSizeAlign.size, normalsTextureSizeAlign.align, MEMORY_GPU);
     auto normalsTexture = gpuCreateTexture(device, normalsTextureDesc, normalsTexturePtr);
 
     // motion vectors
@@ -108,7 +117,7 @@ int main()
     };
 
     GpuTextureSizeAlign motionVectorsTextureSizeAlign = gpuTextureSizeAlign(device, motionVectorsTextureDesc);
-    void* motionVectorsTexturePtr = gpuMalloc(device, motionVectorsTextureSizeAlign.size, MEMORY_GPU);
+    void* motionVectorsTexturePtr = gpuMalloc(device, motionVectorsTextureSizeAlign.size, motionVectorsTextureSizeAlign.align, MEMORY_GPU);
     auto motionVectorsTexture = gpuCreateTexture(device, motionVectorsTextureDesc, motionVectorsTexturePtr);
 
     // TAA history texture
@@ -120,7 +129,7 @@ int main()
     };
 
     GpuTextureSizeAlign historyTextureSizeAlign = gpuTextureSizeAlign(device, historyTextureDesc);
-    void* historyTexturePtr = gpuMalloc(device, historyTextureSizeAlign.size, MEMORY_GPU);
+    void* historyTexturePtr = gpuMalloc(device, historyTextureSizeAlign.size, historyTextureSizeAlign.align, MEMORY_GPU);
     auto historyTexture = gpuCreateTexture(device, historyTextureDesc, historyTexturePtr);
 
     // TAA output texture
@@ -132,7 +141,7 @@ int main()
     };
 
     GpuTextureSizeAlign taaOutputTextureSizeAlign = gpuTextureSizeAlign(device, taaOutputTextureDesc);
-    void* taaOutputTexturePtr = gpuMalloc(device, taaOutputTextureSizeAlign.size, MEMORY_GPU);
+    void* taaOutputTexturePtr = gpuMalloc(device, taaOutputTextureSizeAlign.size, taaOutputTextureSizeAlign.align, MEMORY_GPU);
     auto taaOutputTexture = gpuCreateTexture(device, taaOutputTextureDesc, taaOutputTexturePtr);
 
     enum HeapIndices
@@ -148,7 +157,7 @@ int main()
         INDEX_MV_SAMPLED = 8,
     };
 
-    auto textureHeap = allocator.allocate<GpuTextureDescriptor>(1024);
+    auto textureHeap = descriptorAllocator.allocate<GpuTextureDescriptor>(1024);
     textureHeap.cpu[INDEX_CUBE] = gpuTextureViewDescriptor(texture, GpuViewDesc{ .format = FORMAT_RGBA8_UNORM });
     textureHeap.cpu[INDEX_CURRENT_FRAME] = gpuRWTextureViewDescriptor(outputTexture, GpuViewDesc{ .format = FORMAT_RGBA32_FLOAT });
     textureHeap.cpu[INDEX_ALBEDO] = gpuRWTextureViewDescriptor(albedoTexture, GpuViewDesc{ .format = FORMAT_RGBA16_FLOAT });
@@ -177,15 +186,18 @@ int main()
     auto taaIR = loadIR("shaders/common/TAA.spv");
     auto taaPipeline = gpuCreateComputePipeline(device, ByteSpan(taaIR));
 
-    auto taaData = allocator.allocate<TAAData>();
-    taaData.cpu->width = swapchainDesc.dimensions.x;
-    taaData.cpu->height = swapchainDesc.dimensions.y;
-    taaData.cpu->frame = 0;
-    taaData.cpu->srcColor = INDEX_OUTPUT_SAMPLED;
-    taaData.cpu->srcHistory = INDEX_HISTORY;
-    taaData.cpu->srcDepth = 0;
-    taaData.cpu->srcMotionVectors = INDEX_MV_SAMPLED;
-    taaData.cpu->dstTexture = INDEX_TAA_OUTPUT;
+    // Ring-buffered like rtDataRingBufffer: hostTaa is updated on the CPU and
+    // copied into this frame's slot once the frame that last used it is done.
+    auto taaData = allocator.allocate<TAAData>(FRAMES_IN_FLIGHT);
+    TAAData hostTaa = {};
+    hostTaa.width = swapchainDesc.dimensions.x;
+    hostTaa.height = swapchainDesc.dimensions.y;
+    hostTaa.frame = 0;
+    hostTaa.srcColor = INDEX_OUTPUT_SAMPLED;
+    hostTaa.srcHistory = INDEX_HISTORY;
+    hostTaa.srcDepth = 0;
+    hostTaa.srcMotionVectors = INDEX_MV_SAMPLED;
+    hostTaa.dstTexture = INDEX_TAA_OUTPUT;
 
     auto rtDataRingBufffer = allocator.allocate<RaytracingData>(FRAMES_IN_FLIGHT);
     RaytracingData raytracingData = {};
@@ -429,26 +441,26 @@ int main()
             raytracingData.spatial = raytracingData.spatial == 0 ? 1 : 0;
             raytracingData.frame = 0;
             raytracingData.accumulatedFrames = 0;
-            taaData.cpu->frame = 0;
+            hostTaa.frame = 0;
         }
         if (ngapi::wasKeyPressed(window, ngapi::Key::T))
         {
             raytracingData.temporal = raytracingData.temporal == 0 ? 1 : 0;
             raytracingData.frame = 0;
             raytracingData.accumulatedFrames = 0;
-            taaData.cpu->frame = 0;
+            hostTaa.frame = 0;
         }
         if (ngapi::wasKeyPressed(window, ngapi::Key::R))
         {
             reference = !reference;
             raytracingData.frame = 0;
             raytracingData.accumulatedFrames = 0;
-            taaData.cpu->frame = 0;
+            hostTaa.frame = 0;
         }
         if (ngapi::wasKeyPressed(window, ngapi::Key::X))
         {
             taaOn = !taaOn;
-            taaData.cpu->frame = 0;
+            hostTaa.frame = 0;
         }
 
         // Arrow keys move the camera while held.
@@ -458,6 +470,13 @@ int main()
         velocity.y = ngapi::isKeyDown(window, ngapi::Key::Up)     ? velocityScale
                      : ngapi::isKeyDown(window, ngapi::Key::Down) ? -velocityScale
                                                                   : 0.0f;
+
+        // Wait until the frame that last used this ring slot has finished
+        // before writing any of this frame's host-visible data.
+        if (nextFrame > FRAMES_IN_FLIGHT)
+        {
+            gpuWaitSemaphore(semaphore, nextFrame - FRAMES_IN_FLIGHT);
+        }
 
         auto offset = (nextFrame - 1) % FRAMES_IN_FLIGHT;
 
@@ -470,7 +489,8 @@ int main()
             jitterX = 0.0f;
             jitterY = 0.0f;
         }
-        taaData.cpu->jitter = { jitterX, jitterY };
+        hostTaa.jitter = { jitterX, jitterY };
+        taaData.cpu[offset] = hostTaa;
 
         setCamera(offset, jitterX, jitterY);
         raytracingData.camData = camDataAlloc.gpu + offset;
@@ -495,32 +515,32 @@ int main()
             gpuBarrier(commandBuffer, STAGE_ACCELERATION_STRUCTURE_BUILD, STAGE_COMPUTE, HAZARD_ACCELERATION_STRUCTURE);
         }
 
-        if (nextFrame > FRAMES_IN_FLIGHT)
-        {
-            gpuWaitSemaphore(semaphore, nextFrame - FRAMES_IN_FLIGHT);
-        }
+        auto image = gpuSwapchainImage(swapchain); // none while the window is minimized
 
-        auto image = gpuSwapchainImage(swapchain);
+        // Round up so sizes that aren't a multiple of the group size (1080)
+        // are fully covered; the shaders bounds-check.
+        const uint3 rtGroups = { (swapchainDesc.dimensions.x + 7) / 8, (swapchainDesc.dimensions.y + 7) / 8, 1 };
+        const uint3 taaGroups = { (swapchainDesc.dimensions.x + 15) / 16, (swapchainDesc.dimensions.y + 15) / 16, 1 };
 
         if (reference)
         {
             gpuSetPipeline(commandBuffer, referencePipeline);
             gpuSetActiveTextureHeapPtr(commandBuffer, textureHeap.gpu);
-            gpuDispatch(commandBuffer, rtDataRingBufffer.gpu + offset, { (uint32_t)swapchainDesc.dimensions.x / 8, (uint32_t)swapchainDesc.dimensions.y / 8, 1 });
+            gpuDispatch(commandBuffer, rtDataRingBufffer.gpu + offset, rtGroups);
         }
         else // ReSTIR
         {
             gpuSetPipeline(commandBuffer, risPipeline);
             gpuSetActiveTextureHeapPtr(commandBuffer, textureHeap.gpu);
-            gpuDispatch(commandBuffer, rtDataRingBufffer.gpu + offset, { (uint32_t)swapchainDesc.dimensions.x / 8, (uint32_t)swapchainDesc.dimensions.y / 8, 1 });
+            gpuDispatch(commandBuffer, rtDataRingBufffer.gpu + offset, rtGroups);
             gpuBarrier(commandBuffer, STAGE_COMPUTE, STAGE_COMPUTE);
 
             gpuSetPipeline(commandBuffer, reusePipeline);
-            gpuDispatch(commandBuffer, rtDataRingBufffer.gpu + offset, { (uint32_t)swapchainDesc.dimensions.x / 8, (uint32_t)swapchainDesc.dimensions.y / 8, 1 });
+            gpuDispatch(commandBuffer, rtDataRingBufffer.gpu + offset, rtGroups);
             gpuBarrier(commandBuffer, STAGE_COMPUTE, STAGE_COMPUTE);
 
             gpuSetPipeline(commandBuffer, shadePipeline);
-            gpuDispatch(commandBuffer, rtDataRingBufffer.gpu + offset, { (uint32_t)swapchainDesc.dimensions.x / 8, (uint32_t)swapchainDesc.dimensions.y / 8, 1 });
+            gpuDispatch(commandBuffer, rtDataRingBufffer.gpu + offset, rtGroups);
 
             if (taaOn)
             {
@@ -528,20 +548,20 @@ int main()
 
                 // TAA pass
                 gpuSetPipeline(commandBuffer, taaPipeline);
-                gpuDispatch(commandBuffer, taaData.gpu, { swapchainDesc.dimensions.x / 16, swapchainDesc.dimensions.y / 16, 1 });
+                gpuDispatch(commandBuffer, taaData.gpu + offset, taaGroups);
             }
         }
         gpuBarrier(commandBuffer, STAGE_COMPUTE, STAGE_TRANSFER);
 
         // copy to swapchain image
-        if (!reference && taaOn)
+        const bool taa = !reference && taaOn;
+        if (image)
         {
-            gpuBlitTexture(commandBuffer, image, taaOutputTexture);
-            gpuBlitTexture(commandBuffer, historyTexture, taaOutputTexture);
+            gpuBlitTexture(commandBuffer, image, taa ? taaOutputTexture : outputTexture);
         }
-        else
+        if (taa)
         {
-            gpuBlitTexture(commandBuffer, image, outputTexture);
+            gpuBlitTexture(commandBuffer, historyTexture, taaOutputTexture);
         }
 
         // The text pass loads (LOAD_OP_LOAD) and writes the swapchain image that
@@ -559,10 +579,16 @@ int main()
         }
         auto modeText = getModeText(reference, raytracingData.spatial, raytracingData.temporal, taaOn);
         auto displayText = modeText + " | FPS: " + fpsString + (raytracingData.accumulate ? " | Accumulated Frames: " + std::to_string(raytracingData.accumulatedFrames) : "");
-        textRenderer->renderText(commandBuffer, image,
-                                 displayText.c_str(), 10.0f, 10.0f, 1.0f, float3(1, 1, 1));
+        if (image)
+        {
+            textRenderer->renderText(commandBuffer, image,
+                                     displayText.c_str(), 10.0f, 10.0f, 1.0f, float3(1, 1, 1));
+        }
 
-        gpuSubmit(queue, Span<GpuCommandBuffer>(&commandBuffer, 1), semaphore, nextFrame);
+        if (gpuSubmit(queue, Span<GpuCommandBuffer>(&commandBuffer, 1), semaphore, nextFrame) == RESULT_FAILURE)
+        {
+            break; // the GPU is gone, or out of memory
+        }
         gpuPresent(swapchain, semaphore, nextFrame++);
 
         // Swap reservoir buffers
@@ -582,9 +608,9 @@ int main()
 
         // Update TAA frame counter
         if (!reference && taaOn)
-            taaData.cpu->frame++;
+            hostTaa.frame++;
         else
-            taaData.cpu->frame = 0;
+            hostTaa.frame = 0;
 
         // update delta time and timestamp
         auto now = std::chrono::high_resolution_clock::now();
@@ -598,6 +624,7 @@ int main()
     stbi_image_free(inputImage);
 
     allocator.reset();
+    descriptorAllocator.reset();
 
     gpuDestroyTexture(texture);
     gpuFree(device, texturePtr);
