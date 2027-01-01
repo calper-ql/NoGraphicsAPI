@@ -21,6 +21,15 @@
             }
         },
         {
+            "name": "macos",
+            "displayName": "macOS (Ninja, Metal)",
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/build",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Release"
+            }
+        },
+        {
             "name": "vs2022-x64",
             "displayName": "Visual Studio 2022 (x64)",
             "generator": "Visual Studio 17 2022",
@@ -41,6 +50,10 @@
         {
             "name": "linux-sdl3",
             "configurePreset": "linux-sdl3"
+        },
+        {
+            "name": "macos",
+            "configurePreset": "macos"
         },
         {
             "name": "vs2022-x64-debug",

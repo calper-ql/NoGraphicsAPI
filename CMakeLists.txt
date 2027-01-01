@@ -49,11 +49,11 @@ add_library(stb STATIC external/stb/stb.cpp)
 target_include_directories(stb PUBLIC external/stb)
 
 # Windowing backend: GLFW (default) or SDL3. Build with -DNGAPI_WINDOW_BACKEND=SDL3
-# to switch. Only the windowed samples need a backend.
+# to switch. Only the windowed samples need a backend. With Metal it is Cocoa, and this is ignored.
 set(NGAPI_WINDOW_BACKEND "GLFW" CACHE STRING "Windowing backend: GLFW or SDL3")
 set_property(CACHE NGAPI_WINDOW_BACKEND PROPERTY STRINGS GLFW SDL3)
 
-if(NGAPI_BUILD_SAMPLES)
+if(NGAPI_BUILD_SAMPLES AND NOT NGAPI_METAL_BACKEND)
 if(NGAPI_WINDOW_BACKEND STREQUAL "GLFW")
     set(GLFW_BUILD_DOCS     OFF CACHE BOOL "" FORCE)
     set(GLFW_BUILD_TESTS    OFF CACHE BOOL "" FORCE)
@@ -74,13 +74,17 @@ elseif(NGAPI_WINDOW_BACKEND STREQUAL "SDL3")
 else()
     message(FATAL_ERROR "NGAPI_WINDOW_BACKEND must be GLFW or SDL3 (got '${NGAPI_WINDOW_BACKEND}')")
 endif()
-endif() # NGAPI_BUILD_SAMPLES
+endif() # NGAPI_BUILD_SAMPLES AND NOT NGAPI_METAL_BACKEND
 
 # ---------------------------------------------------------------------------
 # Windowing abstraction (one backend compiled in) -- only with the samples.
 # ---------------------------------------------------------------------------
 if(NGAPI_BUILD_SAMPLES)
-if(NGAPI_WINDOW_BACKEND STREQUAL "GLFW")
+if(NGAPI_METAL_BACKEND)
+    add_library(ngapi-platform STATIC platform/window_metal.mm)
+    target_compile_options(ngapi-platform PRIVATE -fobjc-arc)
+    target_link_libraries(ngapi-platform PRIVATE "-framework Cocoa" "-framework QuartzCore")
+elseif(NGAPI_WINDOW_BACKEND STREQUAL "GLFW")
     add_library(ngapi-platform STATIC platform/window_glfw.cpp platform/inner_window.cpp)
     target_link_libraries(ngapi-platform PRIVATE glfw Vulkan::Vulkan)
     set(NGAPI_X11     ${GLFW_BUILD_X11})
@@ -117,7 +121,7 @@ target_link_libraries(ngapi-samples-common
     PRIVATE stb)
 
 # ---------------------------------------------------------------------------
-# Shader compilation (slang -> SPIR-V) for the samples and tests
+# Shader compilation for the samples and tests
 # ---------------------------------------------------------------------------
 if(NOT DEFINED VULKAN_SDK AND DEFINED ENV{VULKAN_SDK})
     set(VULKAN_SDK $ENV{VULKAN_SDK})
@@ -187,12 +191,15 @@ compile_shader(SOURCE samples/samplerbench/SamplerBench.slang STAGE compute OUTP
 compile_shader(SOURCE samples/multithreading/Multithreading.slang STAGE compute OUTPUT multithreading/Multithreading.spv
     EXTRA_DEPENDS ${COMMON_SHADER_DEPS} "${CMAKE_CURRENT_SOURCE_DIR}/samples/multithreading/Multithreading.h")
 
-# The learning sample's tensor ops are dozens of compute entry points
+# The learning sample's tensor ops are dozens of compute entry points. They need
+# cooperative matrices, which slangc doesn't have for Metal.
+if(NOT NGAPI_METAL_BACKEND)
 compile_shader(SOURCE samples/learning/Tensor.slang STAGE compute OUTPUT learning/Tensor.spv
     ALL_ENTRIES
     EXTRA_DEPENDS ${COMMON_SHADER_DEPS} 
     "${CMAKE_CURRENT_SOURCE_DIR}/samples/learning/Common.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/samples/common/Random.h")
+endif()
 
 # Test-only shaders.
 if(NGAPI_BUILD_TESTS)
@@ -229,6 +236,7 @@ endif()
 
 add_custom_target(shaders ALL DEPENDS ${NGAPI_SHADER_OUTPUTS})
 
+if(NOT NGAPI_METAL_BACKEND)
 # The library's internal PatchDescriptors shader is embedded as a checked-in
 # header rather than compiled on every build; after editing the .slang,
 # regenerate it with this target (see ngapi/cmake/EmbedPatchDescriptors.cmake).
@@ -236,6 +244,7 @@ add_custom_target(ngapi-embed-patch-descriptors
     COMMAND ${CMAKE_COMMAND} -DSLANGC=${SLANGC}
             -P "${CMAKE_CURRENT_SOURCE_DIR}/ngapi/cmake/EmbedPatchDescriptors.cmake"
     COMMENT "Re-embedding PatchDescriptors.slang into ngapi/src/PatchDescriptorsSpv.h")
+endif()
 
 # Copy assets next to the executables (samples load these from the run dir; the
 # tests read assets straight from the source tree, so this is samples-only).
@@ -276,9 +285,11 @@ add_dependencies(multithreading shaders)
 
 # Headless sample that runs compute shaders (a tiny tensor/MLP library): no
 # window, but it loads the compiled Tensor.spv at runtime.
+if(NOT NGAPI_METAL_BACKEND)
 add_executable(learning samples/learning/Learning.cpp samples/learning/Tensor.cpp)
 target_link_libraries(learning PRIVATE ngapi::ngapi ngapi-samples-common stb)
 add_dependencies(learning shaders copy_assets)
+endif()
 endif() # NGA_BUILD_SAMPLES
 
 # ---------------------------------------------------------------------------

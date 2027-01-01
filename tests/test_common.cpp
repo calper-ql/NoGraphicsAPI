@@ -4,7 +4,9 @@
 #include "stb_image.h"
 #include "stb_image_write.h"
 
+#ifndef NGAPI_METAL
 #include <vulkan/vulkan.h>
+#endif
 
 #include <algorithm>
 #include <cstdlib>
@@ -25,6 +27,10 @@ namespace test
         _putenv_s("NGAPI_VALIDATION", "1");
 #else
         setenv("NGAPI_VALIDATION", "1", 1);
+#endif
+#ifdef NGAPI_METAL
+        // The same for Metal, which ends the program where the library uses it wrongly.
+        setenv("MTL_DEBUG_LAYER", "1", 1);
 #endif
 
         Args a;
@@ -111,6 +117,15 @@ namespace test
 
     // ---- validation capture -------------------------------------------------
     static bool g_validationFailed = false;
+#ifdef NGAPI_METAL
+    // See parseArgs: there is nothing to capture, as the program ends with the first message.
+    void beginValidationCapture()
+    {
+    }
+    void endValidationCapture()
+    {
+    }
+#else
     static VkInstance g_instance = VK_NULL_HANDLE;
     static VkDebugUtilsMessengerEXT g_messenger = VK_NULL_HANDLE;
     static PFN_vkDestroyDebugUtilsMessengerEXT g_destroyMessenger = nullptr;
@@ -193,6 +208,7 @@ namespace test
             g_messenger = VK_NULL_HANDLE;
         }
     }
+#endif // NGAPI_METAL
 
     bool validationFailed()
     {

@@ -1,1405 +1,2459 @@
-// Metal backend — covers gpuCreateDevice, gpuMalloc, gpuDispatch, textures,
-// samplers, argument buffers, render passes, graphics pipelines, indexed and
-// indirect draws, depth test/bias, surface/swapchain (CAMetalLayer), and blit.
-// Runs every sample and headless test except raytracing (acceleration
-// structures are unimplemented — see the assert in gpuCreateAccelerationStructure;
-// Slang also rejects the bindless RaytracingAccelerationStructure(uint64)
-// idiom for -target metal, so the port needs an API-level decision first).
-// Multi-draw, meshlet draws and stencil are unimplemented and assert;
-// gpuSetBlendState / gpuSignalAfter / gpuWaitBefore are no-ops to match the
-// Vulkan reference, which also TODOs them.
+// The library made of Metal 4, for macOS 26 and Apple's GPUs. The calls and what they say are those of
+// NoGraphicsAPI_Impl.cpp, which is made of Vulkan; so are the parts that have nothing to do with either.
 //
-// Friction log (things that diverge from the Vulkan backend):
-//
-//   1. Encoder switching: Metal splits work into typed encoders (blit, compute,
-//      render). Switching type requires ending the current encoder. The Vulkan
-//      backend has no such concept — barriers and copies sit in the same stream.
-//      We track which encoder is live and end it lazily on type change.
-//
-//   2. gpuDispatch data pointer: Vulkan passes a raw VkDeviceAddress via push
-//      constants; the shader dereferences it directly. Slang's MSL output wraps
-//      the entry-point parameters in `EntryPointParams_N constant* [[buffer(N)]]`
-//      where the struct contains the data pointer. We pass the 8-byte GPU
-//      address in a small per-call MTLBuffer (newBufferWithBytes) bound at
-//      buffer(N) — the shader reads `entryPointParams->data` and dereferences
-//      it as a device pointer (works on Apple Silicon's unified address space;
-//      see item 14 on the per-call allocation). N is determined at pipeline
-//      creation via MTLComputePipelineReflection (single-entry .metal files
-//      always get N=0; multi-entry files assign N by entry-point order).
-//
-//   3. Shader format: Vulkan loads SPIR-V. Metal compiles from MSL source
-//      (.metal files produced by `slangc -target metal`) at pipeline creation
-//      time. gpuCreateComputePipeline detects the MTLB magic header for pre-
-//      compiled .metallib, and falls back to runtime MSL compilation otherwise.
-//
-//   4. Timeline semaphores: mapped 1:1 onto MTLSharedEvent, which supports
-//      signaling at a value and notifying a listener at a threshold — identical
-//      semantics to VkSemaphoreTypeTimeline.
-//
-//   5. MEMORY_GPU: Private storage mode has no CPU-visible pointer. We return
-//      the MTLBuffer's GPU address cast to void* (same convention as the Vulkan
-//      backend's MEMORY_GPU path, which returns the VkDeviceAddress).
-//
-//   6. Samplers: Slang carries INLINE_SAMPLER state in tagged 32-bit literals
-//      (`ngapiSamplerHeap[0x4Exxxxxx]`) and STATIC_SAMPLER state in the default
-//      of a 64-bit function constant (0x4E47 in the top 16 bits). We scan the
-//      MSL source at pipeline creation, decode each unique state into an
-//      MTLSamplerState, assign compact slot indices starting at 1 (slot 0 is
-//      the device default sampler, matching the Vulkan backend's heap), patch
-//      inline literals to their slot, and bind a sampler argument buffer at
-//      dispatch time. STATIC_SAMPLER constants are resolved by SPECIALIZING
-//      the function (newFunctionWithName:constantValues:error:) — building any
-//      pipeline from a plain-fetched function out of a library that declares
-//      function constants aborts the process (uncatchable validateWithDevice
-//      assertion, with or without MTL_DEBUG_LAYER), so the constantValues path
-//      is mandatory, not an optimization. Metal samplers have no LOD bias;
-//      a non-zero STATIC_SAMPLER lodBias is logged and ignored.
-//
-//   7. Bindless texture/sampler heaps: Slang emits `textureHeap[]`,
-//      `rwTextureHeap[]`, and `ngapiSamplerHeap[]` as unbounded kernel
-//      parameters. These become Metal Tier-2 argument buffers. The CPU-side
-//      GpuTextureDescriptor stores the id<MTLTexture> raw pointer; gpuDispatch
-//      builds argument buffers from it on every call.
-//
-//   8. Threadgroup size: Slang does NOT emit `[[max_total_threads_per_threadgroup]]`
-//      in Metal output. The build system embeds "// NGAPI_THREADS X Y Z" at the
-//      top of each .metal file; gpuCreateComputePipeline reads it and stores the
-//      size in GpuPipeline_T. Defaults to {64,1,1} when the comment is absent.
-//
-//   9. Render passes are a third encoder type. The render encoder is created
-//      only by gpuBeginRenderPass (creating it lazily would silently split the
-//      user's pass), and blit()/compute() assert while a pass is live. Because
-//      the API order is gpuSetPipeline → gpuBeginRenderPass, graphics pipeline
-//      state is recorded at gpuSetPipeline and bound lazily at the first draw.
-//
-//  10. Y axis: Vulkan NDC is +y-down, Metal +y-up. Render passes use a
-//      negative-height viewport {0, H, W, -H} which restores Vulkan's mapping
-//      (NDC (-1,-1) → pixel (0,0)). Front-facedness is evaluated after the
-//      viewport transform on both APIs, so the flip also makes the Vulkan
-//      winding/cull enums carry over 1:1 — no winding swap, and the rendered
-//      image matches the Vulkan goldens orientation-exactly. The scissor rect
-//      is framebuffer-space and is never flipped.
-//
-//  11. Draw-time entry params: render entry points share one EntryPointParams
-//      struct of TWO 8-byte device pointers {vertexData, pixelData}; each draw
-//      binds a single 16-byte buffer at [[buffer(0)]] of BOTH stages (vertex
-//      and fragment buffer indices are independent namespaces). The vertex
-//      stage only has that binding because the build-time rewriter injects it:
-//      slangc 2026.8 silently drops entry-point uniform params for -stage
-//      vertex (see RewriteMetalHeaps.py).
-//
-//  12. Residency: draws replicate gpuDispatch's contract — argument buffers
-//      for the texture/sampler heaps plus a useResource loop over all live
-//      allocations, with render-stage variants. Declaring residency on a
-//      texture that is an attachment of the live pass is validation-clean
-//      (verified empirically); actually SAMPLING an attachment of the current
-//      pass remains a feedback loop and is unsupported. The samples only read
-//      pass outputs from the TAA dispatch after gpuEndRenderPass.
-//
-//  13. Known mismatch: the CAMetalLayer pixel format is BGRA8Unorm while
-//      gpuSwapchainDesc reports FORMAT_BGRA8_SRGB. Harmless while the drawable
-//      is blit-only (no render pipeline targets it); framebufferOnly stays NO
-//      for the compute-shader blit. Resolve before ever creating a PSO from
-//      the swapchain format.
-//
-//  14. The recording path is not lock-free: gpuDispatch and draws take the
-//      device allocation mutex (and allocate per-call MTLBuffers), unlike the
-//      Vulkan backend's lock-free recording. The multithreading sample's
-//      phase-2 scaling numbers reflect that.
+// What differs:
+// - Shaders are text in Metal's language, made by slangc (cmake/CompileShaders.cmake). Each takes two
+//   pointers: buffer 0 is the heaps (NgapiHeaps in Texture.h), buffer 1 what push constants are to Vulkan.
+// - Encoders. Copies, dispatches and builds go to one compute encoder for as long as nothing else is asked
+//   for; each render pass is an encoder.
+// - Blits are draws of the library's own, as Metal can't scale or convert.
+// - Textures have no layouts, and all memory is there for every queue, so there is nothing to set up.
 
 #import <Metal/Metal.h>
-#import <Foundation/Foundation.h>
-#import <QuartzCore/CAMetalLayer.h>
-#import <dispatch/dispatch.h>
+#import <QuartzCore/QuartzCore.h>
 
 #define GPU_EXPOSE_INTERNAL
 #include "NoGraphicsAPI.h"
 
+#include "RangeAllocator.h"
+
 #include <algorithm>
-#include <cfloat>
+#include <array>
+#include <atomic>
+#include <bit>
+#include <chrono>
+#include <cmath>
+#include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <functional>
+#include <map>
+#include <memory>
 #include <mutex>
+#include <optional>
+#include <ranges>
+#include <shared_mutex>
 #include <string>
-#include <utility>
+#include <string_view>
+#include <thread>
 #include <vector>
-#include <cassert>
 
-// ---------------------------------------------------------------------------
-// Internal structs
-// ---------------------------------------------------------------------------
+#if !__has_feature(objc_arc)
+#error "NoGraphicsAPI_Metal.mm needs -fobjc-arc"
+#endif
 
-struct MetalAllocation
+// The app's profiling hooks (gpuSetProfileHooks): a scope round the calls that can take a while.
+static GpuProfileHook g_profileBegin = nullptr;
+static GpuProfileHook g_profileEnd   = nullptr;
+void gpuSetProfileHooks(GpuProfileHook begin, GpuProfileHook end)
 {
-    id<MTLBuffer> buffer;
-    void*    cpuPtr;   // nil for MEMORY_GPU
-    uint64_t gpuAddr;
-    size_t   size;
+    g_profileBegin = begin;
+    g_profileEnd   = end;
+}
+namespace {
+struct GpuProfileScope
+{
+    const char* name;
+    explicit GpuProfileScope(const char* n) : name(n)
+    {
+        if (g_profileBegin) g_profileBegin(name);
+    }
+    ~GpuProfileScope()
+    {
+        if (g_profileEnd) g_profileEnd(name);
+    }
+};
+}
+#define NGAPI_PROFILE(name) GpuProfileScope ngapi_profile_scope_(name)
+
+// What a view of a texture shows: a GpuViewDesc with its defaults filled in.
+struct TextureViewKey
+{
+    TEXTURE type = TEXTURE_NONE;
+    FORMAT format = FORMAT_NONE;
+    uint32_t baseMip = 0;
+    uint32_t mipCount = 0;
+    uint32_t baseLayer = 0;
+    uint32_t layerCount = 0;
+    bool operator==(const TextureViewKey&) const = default;
+};
+struct TextureView
+{
+    TextureViewKey key;
+    id<MTLTexture> view = nil;
+};
+struct MetalDevice;
+struct GpuDevice_T
+{
+    MetalDevice* metalDevice = nullptr;
+};
+struct GpuTexture_T
+{
+    GpuTextureDesc desc = {};
+    id<MTLTexture> texture = nil;
+    GpuDevice device = nullptr;
+    bool swapchain = false; // one of a swapchain's images, which only the graphics queue can use
+    // The views shaders were given descriptors of, and those the library reads. They live as long as
+    // the texture, as a heap may refer to them; asking again finds the same one.
+    std::mutex viewsMutex;
+    std::vector<TextureView> views;
+};
+struct GpuPipeline_T
+{
+    GpuDevice device = nullptr;
+    id<MTLComputePipelineState> compute = nil;
+    id<MTLRenderPipelineState> graphics = nil;
+    MTLSize threads = { 1, 1, 1 }; // in a group, of a compute or mesh shader
+    bool meshlets = false;
+    MTLPrimitiveType primitive = MTLPrimitiveTypeTriangle;
+    MTLCullMode cull = MTLCullModeNone;
+    bool cullAll = false;
+    uint32_t sampleCount = 1;
+    // Where gpuSetBlendState decides how it blends, `graphics` can't draw yet: Metal then makes one
+    // that can from it, quickly, for each way to blend. (Otherwise blendTargets is empty.)
+    std::vector<ColorTarget> blendTargets;
+    MTL4PipelineDescriptor* descriptor = nil;
+    std::mutex blendedMutex;
+    std::map<uint64_t, id<MTLRenderPipelineState>> blended;
+};
+struct GpuDepthStencilState_T
+{
+    GpuDepthStencilDesc desc;
+};
+struct GpuBlendState_T
+{
+    GpuBlendDesc desc;
+};
+// A buffer over the whole of a heap of its own: a pool's block, or a texture heap. A pointer into it is at
+// offset (pointer - address) in both, and textures go into the heap where the buffer has their memory.
+struct MemoryPool;
+struct Allocation
+{
+    id<MTLBuffer> buffer = nil;
+    id<MTLHeap> heap = nil;
+    uint64_t size = 0;
+    uint64_t address = 0;
+    void* ptr = nullptr;
+    bool descriptors = false;
+    MemoryPool* pool = nullptr; // whose block it is, if it is one: what's in it is handed out by range
+};
+struct NamedBytes
+{
+    uint64_t bytes = 0;
+    std::string name; // gpuMalloc's, if it was given one
+};
+struct NamedMemory
+{
+    const char* memory = ""; // its MEMORY
+    NamedBytes range;
+};
+// gpuMalloc's pools: a few large blocks of each kind of memory, made up front (gpuReserveMemory) or when the
+// pool runs out. An allocation is a range of one. A block that nothing is left in goes back to the system
+// (poolFree), so only what holds the pool's mutex may point to one.
+struct MemoryBlock
+{
+    Allocation alloc;
+    RangeAllocator ranges;               // of GPU addresses, so that it is those it aligns
+    std::map<uint64_t, NamedBytes> live; // by address
+};
+struct MemoryPool
+{
+    std::mutex mutex;
+    std::vector<std::unique_ptr<MemoryBlock>> blocks;
+    MTLStorageMode storage = MTLStorageModeShared;
+    uint64_t blockSize = 0;
+    uint64_t keep = 0; // gpuReserveMemory's bytes, which stay
+    const char* name = "";
+    GpuMemoryStats stats = {};
+
+    auto blockAt(uint64_t start)
+    {
+        return std::find_if(blocks.begin(), blocks.end(), [&](const auto& block)
+                            { return block->alloc.address == start; });
+    }
+};
+
+// What a command buffer needs, used again once the GPU is done with it.
+static constexpr uint32_t timestampsPerHeap = 64;
+struct CommandPool
+{
+    id<MTL4CommandAllocator> allocator = nil;
+    id<MTL4CommandBuffer> commandBuffer = nil;
+    id<MTL4ArgumentTable> arguments = nil;
+    // Memory for what the library tells shaders, handed out from the front.
+    struct Chunk
+    {
+        uint8_t* ptr = nullptr;
+        uint64_t address = 0;
+        size_t size = 0;
+    };
+    std::vector<Chunk> chunks;
+    size_t chunk = 0; // the one that is being filled
+    size_t used = 0;  // of it
+    std::vector<id<MTL4CounterHeap>> timestamps;          // gpuWriteTimestamp's, with timestampsPerHeap in each
+    std::vector<std::shared_ptr<const NamedBytes>> heaps; // the texture heaps it uses: see isHeapInUse
+};
+
+struct GpuSemaphore_T
+{
+    id<MTLSharedEvent> event = nil;
+    GpuDevice device = nullptr;
+    uint64_t submitted = 0; // what everything submitted so far gets it to; guarded by submitMutex
+};
+struct DeviceQueue
+{
+    id<MTL4CommandQueue> queue = nil;
+    std::vector<CommandPool> freePools; // guarded by poolFreeListMutex
+
+    // The rest is guarded by submitMutex. `progress` goes up by one with each submission, to know when what it
+    // used is free again.
+    id<MTLSharedEvent> progress = nil;
+    uint64_t submitted = 0;
+    struct InUse
+    {
+        uint64_t until; // progress
+        CommandPool pool;
+    };
+    std::deque<InUse> inUse;
+    struct Wait
+    {
+        id<MTLSharedEvent> event;
+        uint64_t value;
+    };
+    std::vector<Wait> waits; // gpuWaitSemaphore's, for the next submission
+};
+struct GpuQueue_T
+{
+    DeviceQueue* queue;
+    GpuDevice device;
+    QUEUE kind;
+};
+
+// Metal's stages. Those that an encoder has are the only ones it can wait for within itself.
+static constexpr MTLStages computeStages = MTLStageDispatch | MTLStageBlit | MTLStageAccelerationStructure;
+static constexpr MTLStages shaderStages = MTLStageVertex | MTLStageObject | MTLStageMesh | MTLStageFragment | MTLStageDispatch;
+static constexpr MTLStages everyStage = shaderStages | MTLStageTile | computeStages;
+static constexpr MTLStages stageList[] = { MTLStageVertex, MTLStageObject, MTLStageMesh, MTLStageTile, MTLStageFragment,
+                                           MTLStageDispatch, MTLStageBlit, MTLStageAccelerationStructure };
+
+struct GpuCommandBuffer_T
+{
+    id<MTL4CommandBuffer> commandBuffer = nil;
+    GpuDevice device = nullptr;
+    DeviceQueue* queue = nullptr;
+    QUEUE kind = QUEUE_GRAPHICS;
+    CommandPool pool;
+
+    // The open encoder, if any. A render pass's stays open after it until something else is recorded, as only an
+    // open one can have a barrier.
+    id<MTL4ComputeCommandEncoder> compute = nil;
+    id<MTL4RenderCommandEncoder> render = nil;
+    uint2 targetSize = { 0, 0 }; // the render pass's; zero outside one
+    bool hasDepth = false;       // the render pass's target
+    bool hasStencil = false;
+    struct Resolve
+    {
+        GpuTextureSlice from;
+        GpuTextureSlice to;
+    };
+    std::vector<Resolve> resolves; // for after the render pass: those that Metal can't do in it
+
+    GpuPipeline computePipeline = nullptr;
+    GpuPipeline graphicsPipeline = nullptr;
+    std::optional<GpuBlendDesc> blend; // gpuSetBlendState's
+    GpuDepthStencilDesc depthStencil;
+    bool stateChanged = true; // since the last draw in the encoder
+    uint64_t heaps = 0;       // the address of an NgapiHeaps
+
+    // By stageList: what such work would wait for, where there was none since the barrier. What waits for that stage
+    // has to wait for those instead.
+    std::array<MTLStages, std::size(stageList)> passedOn = {};
+    struct Signal
+    {
+        MTLStages before;
+        void* ptrGpu;
+        uint64_t value;
+        SIGNAL signal;
+    };
+    std::vector<Signal> signals;
+    std::vector<void*> timestamps; // where gpuWriteTimestamp's go
+    std::vector<NSString*> markers; // those that are open
+};
+#ifdef GPU_SURFACE_EXTENSION
+struct GpuSurface_T
+{
+    CAMetalLayer* layer = nil;
+    std::vector<FORMAT> formats;
+    // The window's size in pixels. 0: unknown.
+    std::atomic<uint64_t> size = 0; // width | height << 32
+};
+struct GpuSwapchain_T
+{
+    GpuDevice device = nullptr;
+    GpuSurface surface = nullptr;
+    GpuTextureDesc desc = {};
+    id<CAMetalDrawable> drawable = nil; // the one gpuSwapchainImage returned, until gpuPresent
+    // One for each texture the layer has shown so far at this size. It has up to three, and uses them in turn.
+    std::vector<GpuTexture> images;
+    bool saidWhy = false; // there is no image; again after the next one
+};
+#endif // GPU_SURFACE_EXTENSION
+#ifdef GPU_RAY_TRACING_EXTENSION
+struct GpuAccelerationStructure_T
+{
+    GpuDevice device = nullptr;
+    id<MTLAccelerationStructure> structure = nil;
+    MTL4AccelerationStructureDescriptor* descriptor = nil;
+    uint64_t address = 0; // where the app has it
+    GpuAccelerationStructureSizes sizes = {};
+    // A top level's instances
+    uint64_t instances = 0;
+    uint32_t instanceCount = 0;
+    bool arrayOfPointers = false;
+};
+#endif // GPU_RAY_TRACING_EXTENSION
+
+static std::atomic<GpuMessageHook> g_messageHook = nullptr;
+
+void gpuSetMessageHook(GpuMessageHook hook)
+{
+    g_messageHook = hook;
+}
+
+// Something the caller got wrong, that the device can't do, or that failed.
+static void report(const char* format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    va_list again;
+    va_copy(again, args);
+    std::string message(std::max(std::vsnprintf(nullptr, 0, format, args), 0), '\0');
+    std::vsnprintf(message.data(), message.size() + 1, format, again);
+    va_end(again);
+    va_end(args);
+
+    if (const GpuMessageHook hook = g_messageHook)
+    {
+        hook(message.c_str());
+    }
+    else
+    {
+        std::fprintf(stderr, "NoGraphicsAPI: %s\n", message.c_str());
+    }
+}
+
+// Whether an environment variable turns something on: it is set, and not to 0 or to nothing.
+static bool isOn(const char* variable)
+{
+    const char* value = std::getenv(variable);
+    return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
+}
+
+// Memory's name in a message: gpuMalloc's, or none.
+static std::string forName(const char* name)
+{
+    return name != nullptr && name[0] != '\0' ? " for \"" + std::string(name) + "\"" : "";
+}
+
+// The name of what the library allocates for itself.
+static constexpr const char* librarysOwn = "NoGraphicsAPI";
+static bool isLibrarys(const std::string& name)
+{
+    return name == librarysOwn;
+}
+
+struct FormatInfo
+{
+    FORMAT format;
+    const char* name;
+    MTLPixelFormat pixelFormat; // Invalid: Metal has no textures of it
+    uint32_t blockBytes;       // a texel's bytes or, compressed, a block's
+    uint32_t blockSize = 1;    // a block's width and height in texels
+    FORMAT twin = FORMAT_NONE; // the same, but for being UNORM or sRGB
+};
+
+// By FORMAT.
+static constexpr FormatInfo formatInfos[] = {
+    { FORMAT_NONE, "NONE", MTLPixelFormatInvalid, 0 },
+    { FORMAT_RGBA8_UNORM, "RGBA8_UNORM", MTLPixelFormatRGBA8Unorm, 4, 1, FORMAT_RGBA8_SRGB },
+    { FORMAT_BGRA8_SRGB, "BGRA8_SRGB", MTLPixelFormatBGRA8Unorm_sRGB, 4, 1, FORMAT_BGRA8_UNORM },
+    { FORMAT_D32_FLOAT, "D32_FLOAT", MTLPixelFormatDepth32Float, 4 },
+    { FORMAT_RG11B10_FLOAT, "RG11B10_FLOAT", MTLPixelFormatRG11B10Float, 4 },
+    { FORMAT_RGB10_A2_UNORM, "RGB10_A2_UNORM", MTLPixelFormatRGB10A2Unorm, 4 },
+    { FORMAT_RGB32_FLOAT, "RGB32_FLOAT", MTLPixelFormatInvalid, 12 },
+    { FORMAT_RG32_FLOAT, "RG32_FLOAT", MTLPixelFormatRG32Float, 8 },
+    { FORMAT_RGBA32_FLOAT, "RGBA32_FLOAT", MTLPixelFormatRGBA32Float, 16 },
+    { FORMAT_RGBA16_FLOAT, "RGBA16_FLOAT", MTLPixelFormatRGBA16Float, 8 },
+    { FORMAT_R8_UNORM, "R8_UNORM", MTLPixelFormatR8Unorm, 1 },
+    { FORMAT_BGRA8_UNORM, "BGRA8_UNORM", MTLPixelFormatBGRA8Unorm, 4, 1, FORMAT_BGRA8_SRGB },
+    { FORMAT_RG8_UNORM, "RG8_UNORM", MTLPixelFormatRG8Unorm, 2 },
+    { FORMAT_RGBA8_SRGB, "RGBA8_SRGB", MTLPixelFormatRGBA8Unorm_sRGB, 4, 1, FORMAT_RGBA8_UNORM },
+    { FORMAT_R8_UINT, "R8_UINT", MTLPixelFormatR8Uint, 1 },
+    { FORMAT_RGBA8_UINT, "RGBA8_UINT", MTLPixelFormatRGBA8Uint, 4 },
+    { FORMAT_R16_UNORM, "R16_UNORM", MTLPixelFormatR16Unorm, 2 },
+    { FORMAT_R16_FLOAT, "R16_FLOAT", MTLPixelFormatR16Float, 2 },
+    { FORMAT_RG16_FLOAT, "RG16_FLOAT", MTLPixelFormatRG16Float, 4 },
+    { FORMAT_R16_UINT, "R16_UINT", MTLPixelFormatR16Uint, 2 },
+    { FORMAT_RG16_UINT, "RG16_UINT", MTLPixelFormatRG16Uint, 4 },
+    { FORMAT_RGBA16_UINT, "RGBA16_UINT", MTLPixelFormatRGBA16Uint, 8 },
+    { FORMAT_R32_FLOAT, "R32_FLOAT", MTLPixelFormatR32Float, 4 },
+    { FORMAT_R32_UINT, "R32_UINT", MTLPixelFormatR32Uint, 4 },
+    { FORMAT_R32_SINT, "R32_SINT", MTLPixelFormatR32Sint, 4 },
+    { FORMAT_RG32_UINT, "RG32_UINT", MTLPixelFormatRG32Uint, 8 },
+    { FORMAT_RGBA32_UINT, "RGBA32_UINT", MTLPixelFormatRGBA32Uint, 16 },
+    { FORMAT_D16_UNORM, "D16_UNORM", MTLPixelFormatDepth16Unorm, 2 },
+    { FORMAT_BC1_UNORM, "BC1_UNORM", MTLPixelFormatBC1_RGBA, 8, 4, FORMAT_BC1_SRGB },
+    { FORMAT_BC1_SRGB, "BC1_SRGB", MTLPixelFormatBC1_RGBA_sRGB, 8, 4, FORMAT_BC1_UNORM },
+    { FORMAT_BC3_UNORM, "BC3_UNORM", MTLPixelFormatBC3_RGBA, 16, 4, FORMAT_BC3_SRGB },
+    { FORMAT_BC3_SRGB, "BC3_SRGB", MTLPixelFormatBC3_RGBA_sRGB, 16, 4, FORMAT_BC3_UNORM },
+    { FORMAT_BC4_UNORM, "BC4_UNORM", MTLPixelFormatBC4_RUnorm, 8, 4 },
+    { FORMAT_BC5_UNORM, "BC5_UNORM", MTLPixelFormatBC5_RGUnorm, 16, 4 },
+    { FORMAT_BC6H_UFLOAT, "BC6H_UFLOAT", MTLPixelFormatBC6H_RGBUfloat, 16, 4 },
+    { FORMAT_BC7_UNORM, "BC7_UNORM", MTLPixelFormatBC7_RGBAUnorm, 16, 4, FORMAT_BC7_SRGB },
+    { FORMAT_BC7_SRGB, "BC7_SRGB", MTLPixelFormatBC7_RGBAUnorm_sRGB, 16, 4, FORMAT_BC7_UNORM },
+    { FORMAT_D32_FLOAT_S8_UINT, "D32_FLOAT_S8_UINT", MTLPixelFormatDepth32Float_Stencil8, 4 }, // the depth's bytes: copies take only that
+};
+static_assert(
+    []
+    {
+        for (size_t i = 0; i < std::size(formatInfos); i++)
+        {
+            const FormatInfo& info = formatInfos[i];
+            if (info.format != static_cast<FORMAT>(i) || (info.twin != FORMAT_NONE && formatInfos[info.twin].twin != info.format))
+            {
+                return false;
+            }
+        }
+        return std::size(formatInfos) == FORMAT_D32_FLOAT_S8_UINT + 1;
+    }(),
+    "formatInfos has one row for each FORMAT, in its order, and twins name each other");
+
+static const FormatInfo& formatInfo(FORMAT format)
+{
+    return formatInfos[static_cast<size_t>(format) < std::size(formatInfos) ? format : FORMAT_NONE];
+}
+
+static bool hasStencil(FORMAT format)
+{
+    return format == FORMAT_D32_FLOAT_S8_UINT;
+}
+
+static bool isSignedInteger(FORMAT format)
+{
+    return format == FORMAT_R32_SINT;
+}
+
+static bool isUnsignedInteger(FORMAT format)
+{
+    switch (format)
+    {
+    case FORMAT_R8_UINT:
+    case FORMAT_RGBA8_UINT:
+    case FORMAT_R16_UINT:
+    case FORMAT_RG16_UINT:
+    case FORMAT_RGBA16_UINT:
+    case FORMAT_R32_UINT:
+    case FORMAT_RG32_UINT:
+    case FORMAT_RGBA32_UINT:
+        return true;
+    default:
+        return false;
+    }
+}
+
+uint3 gpuMipDimensions(uint3 dimensions, uint32_t mip)
+{
+    const auto half = [mip](uint32_t size)
+    {
+        return mip < 32 ? std::max(size >> mip, 1u) : 1u;
+    };
+    return { half(dimensions.x), half(dimensions.y), half(dimensions.z) };
+}
+
+uint32_t gpuMipCount(uint3 dimensions)
+{
+    return std::bit_width(std::max({ dimensions.x, dimensions.y, dimensions.z, 1u }));
+}
+
+// By TEXTURE.
+static const char* const textureTypeNames[] = { "1D", "2D", "3D", "cube", "2D array", "cube array", "1D array", "typeless" };
+
+static bool isCube(TEXTURE type)
+{
+    return type == TEXTURE_CUBE || type == TEXTURE_CUBE_ARRAY;
+}
+
+static bool isArray(TEXTURE type)
+{
+    return type == TEXTURE_1D_ARRAY || type == TEXTURE_2D_ARRAY || type == TEXTURE_CUBE_ARRAY;
+}
+
+// The desc with what it may leave out filled in: axes the type doesn't have,
+// ALL_MIPS, a cube's six layers.
+static GpuTextureDesc completeTextureDesc(GpuTextureDesc desc)
+{
+    desc.dimensions = gpuMipDimensions(desc.dimensions, 0);
+    desc.mipCount = desc.mipCount == ALL_MIPS ? gpuMipCount(desc.dimensions) : std::max(desc.mipCount, 1u);
+    desc.layerCount = desc.type == TEXTURE_CUBE && desc.layerCount <= 1 ? 6 : std::max(desc.layerCount, 1u);
+    desc.sampleCount = std::max(desc.sampleCount, 1u);
+    return desc;
+}
+
+// The region of a (completed) texture with its defaults filled in; false when
+// it isn't inside the texture.
+static bool completeRegion(const GpuTextureDesc& desc, GpuTextureRegion* region)
+{
+    if (region->mip >= desc.mipCount || region->baseLayer >= desc.layerCount)
+    {
+        return false;
+    }
+    if (region->layerCount == ALL_LAYERS)
+    {
+        region->layerCount = static_cast<uint16_t>(desc.layerCount - region->baseLayer);
+    }
+    const uint3 mip = gpuMipDimensions(desc.dimensions, region->mip);
+    const auto axis = [](uint32_t offset, uint32_t* size, uint32_t whole)
+    {
+        if (offset >= whole)
+        {
+            return false;
+        }
+        *size = *size == 0 ? whole - offset : *size;
+        return *size <= whole - offset;
+    };
+    return region->layerCount > 0 && region->layerCount <= desc.layerCount - region->baseLayer &&
+           axis(region->offset.x, &region->size.x, mip.x) &&
+           axis(region->offset.y, &region->size.y, mip.y) &&
+           axis(region->offset.z, &region->size.z, mip.z);
+}
+
+// How many blocks (texels, when not compressed) cover this many texels.
+static uint32_t blockCount(uint32_t texels, const FormatInfo& format)
+{
+    return (texels + format.blockSize - 1) / format.blockSize;
+}
+
+size_t gpuTextureDataSize(GpuTextureDesc desc, GpuTextureRegion region)
+{
+    desc = completeTextureDesc(desc);
+    if (!completeRegion(desc, &region))
+    {
+        return 0;
+    }
+    const FormatInfo& format = formatInfo(desc.format);
+    return static_cast<size_t>(format.blockBytes) * blockCount(region.size.x, format) * blockCount(region.size.y, format) *
+           region.size.z * region.layerCount;
+}
+
+static bool isDepth(FORMAT format)
+{
+    return format == FORMAT_D32_FLOAT || format == FORMAT_D16_UNORM || format == FORMAT_D32_FLOAT_S8_UINT;
+}
+
+static bool isInteger(FORMAT format)
+{
+    return isSignedInteger(format) || isUnsignedInteger(format);
+}
+
+static bool isCompressed(FORMAT format)
+{
+    return formatInfo(format).blockSize > 1;
+}
+
+static bool is1D(TEXTURE type)
+{
+    return type == TEXTURE_1D || type == TEXTURE_1D_ARRAY;
+}
+
+// 1D textures are 2D ones with a height of 1: Metal's own can't have mips or be drawn to. Shaders
+// have them as such too (Texture.h).
+static MTLTextureType textureType(TEXTURE type, uint32_t sampleCount)
+{
+    switch (type)
+    {
+    case TEXTURE_3D:
+        return MTLTextureType3D;
+    case TEXTURE_CUBE:
+        return MTLTextureTypeCube;
+    case TEXTURE_CUBE_ARRAY:
+        return MTLTextureTypeCubeArray;
+    case TEXTURE_1D_ARRAY:
+    case TEXTURE_2D_ARRAY:
+        return sampleCount > 1 ? MTLTextureType2DMultisampleArray : MTLTextureType2DArray;
+    default:
+        return sampleCount > 1 ? MTLTextureType2DMultisample : MTLTextureType2D;
+    }
+}
+
+// What a format can be used for.
+enum FORMAT_FEATURES
+{
+    FEATURE_READ = 1,
+    FEATURE_FILTER = 2,
+    FEATURE_WRITE = 4,
+    FEATURE_DRAW = 8,
+    FEATURE_BLEND = 16,
+    FEATURE_DEPTH = 32
+};
+
+static id<MTLDevice> asDevice(const MetalDevice* metalDevice);
+
+static uint32_t formatFeatures(const MetalDevice* metalDevice, FORMAT format)
+{
+    const FormatInfo& info = formatInfo(format);
+    if (info.pixelFormat == MTLPixelFormatInvalid)
+    {
+        return 0;
+    }
+    if (isDepth(format))
+    {
+        return FEATURE_READ | FEATURE_DEPTH;
+    }
+    if (isCompressed(format))
+    {
+        return asDevice(metalDevice).supportsBCTextureCompression ? FEATURE_READ | FEATURE_FILTER : 0;
+    }
+    if (isInteger(format))
+    {
+        return FEATURE_READ | FEATURE_WRITE | FEATURE_DRAW;
+    }
+    const bool float32 = format == FORMAT_R32_FLOAT || format == FORMAT_RG32_FLOAT || format == FORMAT_RGBA32_FLOAT;
+    return FEATURE_READ | FEATURE_WRITE | FEATURE_DRAW | FEATURE_BLEND |
+           (!float32 || asDevice(metalDevice).supports32BitFloatFiltering ? FEATURE_FILTER : 0);
+}
+
+// Kept apart from the device, as the GPU's news can come after that is gone.
+struct Loss
+{
+    std::atomic<bool> lost = false;
+    std::mutex mutex;
+    std::string why;
 };
 
 struct MetalDevice
 {
-    id<MTLDevice> device;
+    id<MTLDevice> device = nil;
+    id<MTL4Compiler> compiler = nil;
+    bool fullBarriers = false;
 
-    // Lazily-compiled compute PSO used by gpuBlitTexture (guarded by blitPsoOnce
-    // for concurrent first use across recording threads).
-    id<MTLComputePipelineState> blitPso = nil;
-    std::once_flag              blitPsoOnce;
+    std::shared_ptr<Loss> loss = std::make_shared<Loss>();
+    std::atomic<bool> saidLost = false;
 
-    std::mutex             allocMutex;
-    std::vector<MetalAllocation> allocations;
+    // All blocks of memory, which every queue can use all of.
+    std::mutex residencyMutex;
+    id<MTLResidencySet> residency = nil;
 
-    // Raw (unretained) id<MTLTexture> pointers of live gpuCreateTexture
-    // textures. gpuDispatch validates texture-heap descriptors against this
-    // registry: the heap pointer is often a suballocation of a larger
-    // gpuMalloc page whose tail holds unrelated user data, and the heap scan
-    // must not mistake that data for descriptors. Guarded by allocMutex.
-    std::vector<const void*> textures;
+    // For submitting, and what goes with it.
+    std::mutex submitMutex;
+    std::mutex poolFreeListMutex;
+    DeviceQueue queues[3]; // by QUEUE
 
-    // allocMutex must be held.
-    bool isLiveTexture(const void* p) const
-    {
-        return std::find(textures.begin(), textures.end(), p) != textures.end();
-    }
+    std::shared_mutex allocationsMutex;
+    std::map<uint64_t, Allocation> allocationsByAddress;
+    std::map<uintptr_t, Allocation> allocationsByPtr;
+    std::map<uint64_t, std::shared_ptr<const NamedBytes>> liveDescriptors; // by their buffer's address
+    MemoryPool pools[3];                                                   // by MEMORY, without MEMORY_DESCRIPTOR
 
-    MetalAllocation* findByCpu(void* ptr)
-    {
-        auto* p = reinterpret_cast<uint8_t*>(ptr);
-        for (auto& a : allocations)
-            if (a.cpuPtr && p >= reinterpret_cast<uint8_t*>(a.cpuPtr)
-                         && p <  reinterpret_cast<uint8_t*>(a.cpuPtr) + a.size)
-                return &a;
-        return nullptr;
-    }
-
-    MetalAllocation* findByGpu(uint64_t addr)
-    {
-        for (auto& a : allocations)
-            if (addr >= a.gpuAddr && addr < a.gpuAddr + a.size)
-                return &a;
-        return nullptr;
-    }
-
-    // Copy out the allocation containing `addr` (by value) under the caller's
-    // lock. The pointer from findByGpu dangles the moment another thread's
-    // gpuMalloc reallocates `allocations` or gpuFree erases from it — both
-    // permitted concurrently by the threading contract — so any site that
-    // dereferences past the lock scope must take a copy here instead. Mirrors
-    // the Vulkan backend's by-value VulkanDevice::findAllocation.
-    bool findByGpuValue(uint64_t addr, MetalAllocation& out)
-    {
-        std::lock_guard lock(allocMutex);
-        if (MetalAllocation* a = findByGpu(addr)) { out = *a; return true; }
-        return false;
-    }
-};
-
-struct GpuDevice_T          { MetalDevice* metalDevice = nullptr; };
-struct GpuTexture_T         { id<MTLTexture> texture; GpuDevice device; };
-
-// Swapchain image is a value embedded in GpuSwapchain_T; gpuSwapchainImage
-// returns a stable pointer to it — valid until the next call or gpuDestroySwapchain.
-struct GpuSwapchain_T
-{
-    CAMetalLayer*     layer;
-    id<MTLDrawable>   currentDrawable = nil;
-    GpuTexture_T      swapchainTex{};    // reused each frame
-    GpuDevice         device;
-    uint32_t          framesInFlight;
-};
-
-enum PipelineKind
-{
-    PIPELINE_COMPUTE,
-    PIPELINE_GRAPHICS
-};
-
-struct GpuPipeline_T
-{
-    PipelineKind                kind = PIPELINE_COMPUTE;
-    id<MTLComputePipelineState> pso;
-    GpuDevice                   device;
-    NSUInteger                  entryParamsIndex   = 0;
-    uint3                       threadgroupSize    = {64, 1, 1};
-
-    // Buffer indices in the kernel for each resource array (NSUIntegerMax = absent)
-    NSUInteger textureHeapIndex   = NSUIntegerMax;
-    NSUInteger rwTextureHeapIndex = NSUIntegerMax;
-    NSUInteger samplerHeapIndex   = NSUIntegerMax;
-
-    // Sampler argument buffer — built once at pipeline creation from the
-    // sampler declarations found in the MSL source. The pipeline owns the
-    // sampler objects: the argument buffer only stores their GPU handles,
-    // which dangle if the MTLSamplerStates are released.
-    id<MTLBuffer> samplerArgBuf = nil;
+    // The samplers that shaders declare, by slot. The first is for a slot of 0.
+    static constexpr uint32_t samplerCount = 1024;
+    std::mutex samplerMutex;
     std::vector<id<MTLSamplerState>> samplers;
+    std::map<uint64_t, uint32_t> samplerSlots; // by their packed state
+    MTLResourceID* samplerHeap = nullptr;
+    uint64_t samplerHeapAddress = 0;
+    uint64_t noTextureHeap = 0; // the address of an NgapiHeaps with only the samplers
 
-    // ---- graphics (PIPELINE_GRAPHICS only) --------------------------------
-    id<MTLRenderPipelineState> renderPso = nil;
-    MTLPrimitiveType primitiveType = MTLPrimitiveTypeTriangle;   // used at draw time
-    MTLCullMode      cullMode      = MTLCullModeNone;            // from GpuRasterDesc.cull
-    MTLWinding       frontWinding  = MTLWindingCounterClockwise; // 1:1 with Vulkan (flipped viewport)
+    std::mutex depthStencilMutex;
+    std::map<uint64_t, id<MTLDepthStencilState>> depthStencilStates;
 
-    // Per-stage buffer indices discovered via MTLRenderPipelineReflection.
-    // Vertex and fragment buffer indices are independent namespaces.
-    NSUInteger vsEntryParamsIndex   = 0;
-    NSUInteger fsEntryParamsIndex   = 0;
-    NSUInteger vsTextureHeapIndex   = NSUIntegerMax;
-    NSUInteger vsRwTextureHeapIndex = NSUIntegerMax;
-    NSUInteger vsSamplerHeapIndex   = NSUIntegerMax;
-    NSUInteger fsTextureHeapIndex   = NSUIntegerMax;
-    NSUInteger fsRwTextureHeapIndex = NSUIntegerMax;
-    NSUInteger fsSamplerHeapIndex   = NSUIntegerMax;
+    // The last few shader files, as an app often makes a pipeline of each entry point in one.
+    struct Library
+    {
+        std::string source;
+        std::once_flag once;
+        id<MTLLibrary> library = nil;
+        std::string problem;
+    };
+    std::mutex librariesMutex;
+    std::deque<std::shared_ptr<Library>> libraries;
 
-    // Per-stage sampler argument buffers. Vertex and fragment come from
-    // SEPARATE MSL files with independently numbered sampler slots, so each
-    // stage gets its own buffer (and owns its sampler objects, see above).
-    id<MTLBuffer> vsSamplerArgBuf = nil;
-    id<MTLBuffer> fsSamplerArgBuf = nil;
-    std::vector<id<MTLSamplerState>> vsSamplers;
-    std::vector<id<MTLSamplerState>> fsSamplers;
+    // The library's own shaders, and the pipelines of them.
+    std::once_flag ownLibraryOnce;
+    id<MTLLibrary> ownLibrary = nil;
+    std::mutex ownPipelinesMutex;
+    std::map<std::string, id<MTLRenderPipelineState>> ownDraws;
+    id<MTLComputePipelineState> convertInstances = nil;
+
+    MetalDevice()
+    {
+        MemoryPool& def = pools[MEMORY_DEFAULT];
+        def.name = "MEMORY_DEFAULT";
+        def.blockSize = 64ull << 20;
+        MemoryPool& gpu = pools[MEMORY_GPU];
+        gpu.name = "MEMORY_GPU";
+        gpu.storage = MTLStorageModePrivate;
+        gpu.blockSize = 256ull << 20;
+        MemoryPool& readback = pools[MEMORY_READBACK];
+        readback.name = "MEMORY_READBACK";
+        readback.blockSize = 16ull << 20;
+    }
+
+    // The buffer a GPU address is in (the last one starting at or before it), or none.
+    Allocation findAllocation(uint64_t address)
+    {
+        std::shared_lock lock(allocationsMutex);
+        auto it = allocationsByAddress.upper_bound(address);
+        if (it == allocationsByAddress.begin())
+        {
+            return {};
+        }
+        --it;
+        return address < it->second.address + it->second.size ? it->second : Allocation{};
+    }
+    Allocation findAllocation(const void* ptrGpu)
+    {
+        return findAllocation(reinterpret_cast<uint64_t>(ptrGpu));
+    }
+
+    // The same by the CPU's address.
+    Allocation findHostAllocation(const void* ptr)
+    {
+        std::shared_lock lock(allocationsMutex);
+        const auto key = reinterpret_cast<uintptr_t>(ptr);
+        auto it = allocationsByPtr.upper_bound(key);
+        if (ptr == nullptr || it == allocationsByPtr.begin())
+        {
+            return {};
+        }
+        --it;
+        return key < reinterpret_cast<uintptr_t>(it->second.ptr) + it->second.size ? it->second : Allocation{};
+    }
+
+    // How many bytes there are from a GPU address to the end of its buffer.
+    uint64_t room(const void* ptrGpu)
+    {
+        std::shared_lock lock(allocationsMutex);
+        const auto address = reinterpret_cast<uint64_t>(ptrGpu);
+        auto it = allocationsByAddress.upper_bound(address);
+        if (it == allocationsByAddress.begin())
+        {
+            return 0;
+        }
+        --it;
+        const uint64_t end = it->second.address + it->second.size;
+        return address < end ? end - address : 0;
+    }
+
+    // The same, to the end of what gpuMalloc handed out.
+    uint64_t roomInRange(const void* ptrGpu)
+    {
+        const auto address = reinterpret_cast<uint64_t>(ptrGpu);
+        const Allocation alloc = findAllocation(address);
+        if (alloc.pool == nullptr)
+        {
+            return room(ptrGpu);
+        }
+        std::scoped_lock lock(alloc.pool->mutex);
+        const auto block = alloc.pool->blockAt(alloc.address);
+        if (block == alloc.pool->blocks.end())
+        {
+            return 0;
+        }
+        const auto& live = (*block)->live;
+        auto after = live.upper_bound(address);
+        if (after == live.begin())
+        {
+            return 0;
+        }
+        --after;
+        const uint64_t end = after->first + after->second.bytes;
+        return address < end ? end - address : 0;
+    }
+
+    void freeAllocation(const Allocation& alloc)
+    {
+        {
+            std::unique_lock lock(allocationsMutex);
+            liveDescriptors.erase(alloc.address);
+            allocationsByAddress.erase(alloc.address);
+            if (alloc.ptr != nullptr)
+            {
+                allocationsByPtr.erase(reinterpret_cast<uintptr_t>(alloc.ptr));
+            }
+        }
+        std::lock_guard lock(residencyMutex);
+        [residency removeAllocation:alloc.heap];
+        [residency commit];
+    }
+
+    // What the system recommends to stay within. Past it, work can fail.
+    uint64_t available() const
+    {
+        const uint64_t most = device.recommendedMaxWorkingSetSize;
+        return most - std::min<uint64_t>(most, device.currentAllocatedSize);
+    }
+
+    // Memory of its own; none if there isn't that much. `shift` (when asked for) is how far past its start the first
+    // byte at `alignment` is; the buffer is that much longer.
+    Allocation createAllocation(uint64_t size, MTLStorageMode storage, uint64_t alignment, uint64_t* shift = nullptr, MemoryPool* pool = nullptr)
+    {
+        // Compared before they are added, which could wrap around.
+        const uint64_t most = std::min<uint64_t>(device.maxBufferLength, available());
+        if (size > most || alignment > most - size + 1)
+        {
+            return {};
+        }
+        @autoreleasepool
+        {
+            const uint64_t pages = (size + (alignment > 1 ? alignment - 1 : 0) + 0x3fff) & ~0x3fffull;
+            Allocation alloc = { .size = pages, .descriptors = pool == nullptr, .pool = pool };
+            MTLHeapDescriptor* descriptor = [MTLHeapDescriptor new];
+            descriptor.type = MTLHeapTypePlacement;
+            descriptor.storageMode = storage;
+            descriptor.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+            descriptor.size = pages;
+            alloc.heap = [device newHeapWithDescriptor:descriptor];
+            alloc.buffer = [alloc.heap newBufferWithLength:pages
+                                                   options:(static_cast<MTLResourceOptions>(storage) << MTLResourceStorageModeShift) | MTLResourceHazardTrackingModeUntracked
+                                                    offset:0];
+            if (alloc.buffer == nil)
+            {
+                return {};
+            }
+            alloc.address = alloc.buffer.gpuAddress;
+            alloc.ptr = storage == MTLStorageModeShared ? alloc.buffer.contents : nullptr;
+            if (shift != nullptr)
+            {
+                *shift = alignment > 1 ? (alignment - (alloc.address % alignment)) % alignment : 0;
+            }
+            {
+                std::lock_guard lock(residencyMutex);
+                [residency addAllocation:alloc.heap];
+                [residency commit];
+            }
+            std::unique_lock lock(allocationsMutex);
+            allocationsByAddress[alloc.address] = alloc;
+            if (alloc.ptr != nullptr)
+            {
+                allocationsByPtr[reinterpret_cast<uintptr_t>(alloc.ptr)] = alloc;
+            }
+            return alloc;
+        }
+    }
+
+    // A range of `bytes` at `align` from a pool: its block, and its GPU address. A new block when none has
+    // room (`grown`), as large as the request if that is larger than the pool's blocks.
+    bool poolAllocate(MemoryPool& pool, uint64_t bytes, uint64_t align, const char* name, Allocation* out, uint64_t* address)
+    {
+        constexpr uint64_t grain = 256;
+        const uint64_t most = device.maxBufferLength & ~((1ull << 20) - 1);
+        if (bytes > most || align > most)
+        {
+            report("%s: no %llu MB aligned to %llu bytes%s: the device allows %llu MB at once", pool.name, static_cast<unsigned long long>(bytes >> 20),
+                   static_cast<unsigned long long>(align), forName(name).c_str(), static_cast<unsigned long long>(most >> 20));
+            return false;
+        }
+        align = std::max(align, grain);
+        bytes = (std::max<uint64_t>(bytes, 1) + grain - 1) & ~(grain - 1);
+        const uint64_t blockBytes = std::clamp<uint64_t>((bytes + align + (1ull << 20) - 1) & ~((1ull << 20) - 1), pool.blockSize, most);
+        while (true)
+        {
+            {
+                std::scoped_lock lock(pool.mutex);
+                for (auto& block : pool.blocks)
+                {
+                    if (block->ranges.largestFree() < bytes)
+                    {
+                        continue;
+                    }
+                    const uint64_t at = block->ranges.allocate(bytes, align);
+                    if (at != RangeAllocator::kNone)
+                    {
+                        return poolTake(pool, *block, at, bytes, name, out, address);
+                    }
+                }
+                if (MemoryBlock* block = addBlock(pool, blockBytes); block != nullptr)
+                {
+                    pool.stats.grown++;
+                    const uint64_t at = block->ranges.allocate(bytes, align);
+                    return at != RangeAllocator::kNone && poolTake(pool, *block, at, bytes, name, out, address);
+                }
+            }
+            if (!freeSpares())
+            {
+                std::scoped_lock lock(pool.mutex);
+                reportNoMemory(pool, blockBytes, name);
+                return false;
+            }
+        }
+    }
+
+    bool poolTake(MemoryPool& pool, MemoryBlock& block, uint64_t at, uint64_t bytes, const char* name, Allocation* out, uint64_t* address)
+    {
+        const std::string& named = (block.live[at] = { bytes, name != nullptr ? name : "" }).name;
+        if (!isLibrarys(named))
+        {
+            pool.stats.used += bytes;
+            pool.stats.peak = std::max(pool.stats.peak, pool.stats.used);
+            pool.stats.allocations++;
+        }
+        *out = block.alloc;
+        *address = at;
+        return true;
+    }
+
+    // (The pool's mutex held.)
+    static void reportNoMemory(const MemoryPool& pool, uint64_t bytes, const char* name = nullptr)
+    {
+        report("%s: there is no memory left for another %llu MB (%llu MB in %zu blocks)%s", pool.name,
+               static_cast<unsigned long long>(bytes >> 20), static_cast<unsigned long long>(pool.stats.reserved >> 20), pool.blocks.size(), forName(name).c_str());
+    }
+
+    // A block of `bytes` in the pool (its mutex held), or null if there is no memory for it.
+    MemoryBlock* addBlock(MemoryPool& pool, uint64_t bytes)
+    {
+        NGAPI_PROFILE("gpu.pool_block");
+        auto block = std::make_unique<MemoryBlock>();
+        block->alloc = createAllocation(bytes, pool.storage, 1, nullptr, &pool);
+        if (block->alloc.buffer == nil)
+        {
+            return nullptr;
+        }
+        bytes = block->alloc.size;
+        block->ranges = RangeAllocator(block->alloc.address + bytes);
+        block->ranges.allocate(block->alloc.address, 1); // what is before it isn't the block's
+        pool.stats.reserved += bytes;
+        pool.stats.blocks++;
+        pool.blocks.push_back(std::move(block));
+        return pool.blocks.back().get();
+    }
+
+    // Takes the blocks that nothing is left in out of the pool (its mutex held), except for what
+    // gpuReserveMemory was asked for, and one spare of the usual size if `keepSpare`. Without that, an app
+    // that allocates and frees a little where a block is just full would have the system make one each time.
+    // The last ones made go first: a large one shouldn't stay in place of those that were reserved.
+    static std::vector<std::unique_ptr<MemoryBlock>> takeUnused(MemoryPool& pool, bool keepSpare)
+    {
+        std::vector<std::unique_ptr<MemoryBlock>> unused;
+        for (size_t i = pool.blocks.size(); i-- > 0;)
+        {
+            auto& block = pool.blocks[i];
+            if (!block->live.empty() || pool.stats.reserved - block->alloc.size < pool.keep)
+            {
+                continue;
+            }
+            if (keepSpare && block->alloc.size == pool.blockSize)
+            {
+                keepSpare = false;
+                continue;
+            }
+            pool.stats.reserved -= block->alloc.size;
+            pool.stats.blocks--;
+            unused.push_back(std::move(block));
+        }
+        std::erase(pool.blocks, nullptr);
+        return unused;
+    }
+
+    // Gives blocks back to the system. Without the pool's mutex: it can take a while, and other threads would wait.
+    void freeBlocks(std::vector<std::unique_ptr<MemoryBlock>> blocks)
+    {
+        for (auto& block : blocks)
+        {
+            NGAPI_PROFILE("gpu.free_pool_block");
+            freeAllocation(block->alloc);
+        }
+    }
+
+    // For when there is no memory left. False if no pool had a spare block.
+    bool freeSpares()
+    {
+        bool any = false;
+        for (MemoryPool& pool : pools)
+        {
+            std::unique_lock lock(pool.mutex);
+            auto unused = takeUnused(pool, false);
+            lock.unlock();
+            any = any || !unused.empty();
+            freeBlocks(std::move(unused));
+        }
+        return any;
+    }
+
+    // Gives a pooled range back: `alloc` the block it's in, `address` where it starts. False when no range
+    // starts there. The system gets the block back if nothing is left in it.
+    bool poolFree(const Allocation& alloc, uint64_t address)
+    {
+        MemoryPool& pool = *alloc.pool;
+        std::vector<std::unique_ptr<MemoryBlock>> unused;
+        {
+            std::scoped_lock lock(pool.mutex);
+            const auto found = pool.blockAt(alloc.address);
+            if (found == pool.blocks.end())
+            {
+                return false;
+            }
+            MemoryBlock& block = **found;
+            const auto it = block.live.find(address);
+            if (it == block.live.end())
+            {
+                return false;
+            }
+            block.ranges.free(it->first, it->second.bytes);
+            if (!isLibrarys(it->second.name))
+            {
+                pool.stats.used -= it->second.bytes;
+                pool.stats.allocations--;
+            }
+            block.live.erase(it);
+            if (block.live.empty())
+            {
+                unused = takeUnused(pool, true);
+            }
+        }
+        freeBlocks(std::move(unused));
+        return true;
+    }
+
+    // The name of what a GPU address is in.
+    std::string nameAt(uint64_t address)
+    {
+        const Allocation alloc = findAllocation(address);
+        if (alloc.pool == nullptr)
+        {
+            std::shared_lock lock(allocationsMutex);
+            const auto found = liveDescriptors.find(alloc.address);
+            return found != liveDescriptors.end() ? found->second->name : "";
+        }
+        std::scoped_lock lock(alloc.pool->mutex);
+        const auto block = alloc.pool->blockAt(alloc.address);
+        if (block == alloc.pool->blocks.end())
+        {
+            return "";
+        }
+        const auto& live = (*block)->live;
+        auto after = live.upper_bound(address);
+        if (after == live.begin())
+        {
+            return "";
+        }
+        --after;
+        return address < after->first + after->second.bytes ? after->second.name : "";
+    }
+
+    // Says what the app didn't free, the largest first.
+    void reportNeverFreed()
+    {
+        std::vector<NamedMemory> all;
+        for (MemoryPool& pool : pools)
+        {
+            std::scoped_lock lock(pool.mutex);
+            for (const auto& block : pool.blocks)
+            {
+                for (const auto& [address, range] : block->live)
+                {
+                    all.push_back({ pool.name, range });
+                }
+            }
+        }
+        {
+            std::shared_lock lock(allocationsMutex);
+            for (const auto& [address, range] : liveDescriptors)
+            {
+                all.push_back({ "MEMORY_DESCRIPTOR", *range });
+            }
+        }
+        std::erase_if(all, [](const NamedMemory& memory)
+                      { return isLibrarys(memory.range.name); });
+        if (all.empty())
+        {
+            return;
+        }
+        std::stable_sort(all.begin(), all.end(), [](const NamedMemory& a, const NamedMemory& b)
+                         { return a.range.bytes > b.range.bytes; });
+        constexpr size_t MOST = 10;
+        std::string list;
+        for (size_t i = 0; i < std::min(all.size(), MOST); i++)
+        {
+            const NamedBytes& range = all[i].range;
+            list += "\n  " + (range.name.empty() ? "without a name" : "\"" + range.name + "\"") + ", " + std::to_string(range.bytes) + " bytes of " + all[i].memory;
+        }
+        if (all.size() > MOST)
+        {
+            list += "\n  and " + std::to_string(all.size() - MOST) + " more";
+        }
+        report("never freed: %zu allocation%s%s", all.size(), all.size() == 1 ? "" : "s", list.c_str());
+    }
+
+    // Why a texture of this (completed) desc can't be created; empty if it can.
+    std::string textureProblem(const GpuTextureDesc& desc) const
+    {
+        const uint3 size = desc.dimensions;
+        if (desc.type < TEXTURE_1D || desc.type >= TEXTURE_NONE)
+        {
+            return "it has no type";
+        }
+        if (formatInfo(desc.format).format == FORMAT_NONE)
+        {
+            return "it has no format";
+        }
+        if (desc.usage == 0)
+        {
+            return "it has no usage";
+        }
+        if (is1D(desc.type) && (size.y != 1 || size.z != 1))
+        {
+            return "a 1D texture only has a width: dimensions = { w }";
+        }
+        if (desc.type != TEXTURE_3D && size.z != 1)
+        {
+            return "only a TEXTURE_3D has a depth; an array's length is its layerCount";
+        }
+        if (isCube(desc.type) && size.x != size.y)
+        {
+            return "a cube's faces are square";
+        }
+        if (desc.type == TEXTURE_3D && desc.layerCount != 1)
+        {
+            return "a 3D texture has no layers; its slices are dimensions.z";
+        }
+        if ((desc.type == TEXTURE_1D || desc.type == TEXTURE_2D) && desc.layerCount != 1)
+        {
+            return "a texture with layers is a TEXTURE_1D_ARRAY or TEXTURE_2D_ARRAY";
+        }
+        if ((desc.type == TEXTURE_CUBE && desc.layerCount != 6) || (desc.type == TEXTURE_CUBE_ARRAY && desc.layerCount % 6 != 0))
+        {
+            return "a cube has 6 layers, and a cube array 6 for each cube";
+        }
+        if (desc.mipCount > gpuMipCount(size))
+        {
+            return "it has more mips than its size allows; ALL_MIPS is as many as it does";
+        }
+        if (desc.sampleCount > 1 && desc.mipCount > 1)
+        {
+            return "a multisampled texture has one mip";
+        }
+
+        // sRGB ones can be written to as their _UNORM twin, and need nothing for it here.
+        const uint32_t features = formatFeatures(this, desc.format);
+        const bool several = desc.sampleCount > 1;
+        if (features == 0 || ((desc.usage & USAGE_STORAGE) && (!(features & FEATURE_WRITE) || several)) ||
+            ((desc.usage & USAGE_COLOR_ATTACHMENT) && !(features & FEATURE_DRAW)) ||
+            ((desc.usage & USAGE_DEPTH_STENCIL_ATTACHMENT) && !(features & FEATURE_DEPTH)) ||
+            (desc.type == TEXTURE_3D && (features & FEATURE_DEPTH)))
+        {
+            return "the device has no such texture in this format with this usage";
+        }
+        const uint32_t most = desc.type == TEXTURE_3D ? 2048 : 16384;
+        if (size.x > most || size.y > most || size.z > most || desc.layerCount > 2048)
+        {
+            return "it is larger than the device allows";
+        }
+        const bool flat = desc.type == TEXTURE_2D || desc.type == TEXTURE_2D_ARRAY;
+        if (several && (!flat || isCompressed(desc.format) || !std::has_single_bit(desc.sampleCount) || ![device supportsTextureSampleCount:desc.sampleCount]))
+        {
+            return "the device doesn't have this sampleCount for it";
+        }
+        return {};
+    }
+
+    MTLTextureDescriptor* textureDescriptor(const GpuTextureDesc& desc, MTLStorageMode storage) const
+    {
+        MTLTextureDescriptor* descriptor = [MTLTextureDescriptor new];
+        descriptor.textureType = textureType(desc.type, desc.sampleCount);
+        descriptor.pixelFormat = formatInfo(desc.format).pixelFormat;
+        descriptor.width = desc.dimensions.x;
+        descriptor.height = desc.dimensions.y;
+        descriptor.depth = desc.dimensions.z;
+        descriptor.mipmapLevelCount = desc.mipCount;
+        descriptor.sampleCount = desc.sampleCount;
+        descriptor.arrayLength = desc.type == TEXTURE_CUBE_ARRAY ? desc.layerCount / 6 : isArray(desc.type) ? desc.layerCount : 1;
+        descriptor.storageMode = storage;
+        descriptor.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+        // Blits read and draw to them, and so do the resolves that Metal doesn't have.
+        const uint32_t features = formatFeatures(this, desc.format);
+        MTLTextureUsage usage = MTLTextureUsageUnknown;
+        if ((desc.usage & (USAGE_SAMPLED | USAGE_TRANSFER_SRC)) || (desc.sampleCount > 1 && isInteger(desc.format)))
+        {
+            usage |= MTLTextureUsageShaderRead;
+        }
+        if (desc.usage & USAGE_STORAGE)
+        {
+            usage |= MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        }
+        if ((desc.usage & (USAGE_COLOR_ATTACHMENT | USAGE_DEPTH_STENCIL_ATTACHMENT)) ||
+            ((desc.usage & USAGE_TRANSFER_DST) && (features & (FEATURE_DRAW | FEATURE_DEPTH))))
+        {
+            usage |= MTLTextureUsageRenderTarget;
+        }
+        descriptor.usage = usage != MTLTextureUsageUnknown ? usage : MTLTextureUsageShaderRead;
+        return descriptor;
+    }
+
+    // For either kind of memory, as it isn't known yet which the texture goes into.
+    MTLSizeAndAlign textureSizeAlign(const GpuTextureDesc& desc) const
+    {
+        const MTLSizeAndAlign shared = [device heapTextureSizeAndAlignWithDescriptor:textureDescriptor(desc, MTLStorageModeShared)];
+        const MTLSizeAndAlign gpu = [device heapTextureSizeAndAlignWithDescriptor:textureDescriptor(desc, MTLStorageModePrivate)];
+        return { std::max(shared.size, gpu.size), std::max(shared.align, gpu.align) };
+    }
 };
 
-struct GpuQueue_T             { id<MTLCommandQueue>         queue; GpuDevice device; };
-struct GpuSemaphore_T         { id<MTLSharedEvent>          event; GpuDevice device; };
-
-// The MTLDepthStencilState is immutable and derived purely from the immutable
-// desc captured at gpuCreateDepthStencilState, so the state object IS the
-// cache: one entry, created lazily on first gpuSetDepthStencilState. The
-// once_flag guards concurrent first use from two recording threads (the
-// multithreading contract); everything after creation is immutable.
-struct GpuDepthStencilState_T
+static id<MTLDevice> asDevice(const MetalDevice* metalDevice)
 {
-    GpuDepthStencilDesc      desc;
-    std::once_flag           once;
-    id<MTLDepthStencilState> mtl       = nil;
-    id<MTLDevice>            mtlDevice = nil;  // creation device; asserted equal on reuse
-};
-struct GpuBlendState_T        { GpuBlendDesc desc; };
-#ifdef GPU_RAY_TRACING_EXTENSION
-struct GpuAccelerationStructure_T { void* placeholder; };
-#endif
+    return metalDevice->device;
+}
 
-struct GpuCommandBuffer_T
+static std::string why(NSError* error)
 {
-    id<MTLCommandBuffer>          cb;
-    id<MTLBlitCommandEncoder>     blitEnc    = nil;
-    id<MTLComputeCommandEncoder>  computeEnc = nil;
-    id<MTLRenderCommandEncoder>   renderEnc  = nil; // created ONLY by gpuBeginRenderPass
-    GpuPipeline currentPipeline = nullptr;
-    GpuDevice   device;
-    void*       activeTextureHeapGpu = nullptr; // set by gpuSetActiveTextureHeapPtr
+    return error != nil && error.localizedDescription != nil ? std::string(error.localizedDescription.UTF8String) : "Metal didn't say why";
+}
 
-    // Graphics pipeline state (PSO + cull + winding) is recorded at
-    // gpuSetPipeline and bound lazily at the first draw: the API order is
-    // setPipeline -> beginRenderPass, but Metal needs the render encoder to
-    // exist before any state can be set on it.
-    bool graphicsStateBound = false;
-
-    // Which compute PSO is currently set on the live compute encoder (nullptr =
-    // none/unknown). The PSO is encoder-local state, but the encoder is torn
-    // down and rebuilt on every blit/copy/render-pass switch, and gpuBlitTexture
-    // overwrites it with the internal blit kernel. Vulkan's bind persists across
-    // the whole command buffer, so callers expect set-pipeline-once /
-    // dispatch-many to survive intervening copies. gpuDispatch re-binds lazily
-    // when this no longer matches currentPipeline; the encoder helpers and
-    // gpuBlitTexture clear it whenever the bound PSO is lost.
-    GpuPipeline boundComputePipeline = nullptr;
-
-    // The render encoder is never created lazily (it needs the pass
-    // descriptor), so blit()/compute() assert rather than auto-end it —
-    // ending a render pass implicitly would silently split the user's pass.
-    id<MTLBlitCommandEncoder> blit()
+// Says that the device is lost, and what Metal says about it, once: everything fails then.
+// Without submitMutex held.
+static void reportLost(MetalDevice* metalDevice)
+{
+    if (metalDevice->saidLost.exchange(true))
     {
-        assert(!renderEnc && "Metal: blit inside a render pass is invalid");
-        if (computeEnc) { [computeEnc endEncoding]; computeEnc = nil; boundComputePipeline = nullptr; }
-        if (!blitEnc)    blitEnc = [cb blitCommandEncoder];
-        return blitEnc;
+        return;
     }
-
-    id<MTLComputeCommandEncoder> compute()
+    // The app destroys things once it is told, so nothing may run any more then, also on another queue
+    // that is fine. That ends, as the system stops what hangs.
+    for (DeviceQueue& queue : metalDevice->queues)
     {
-        assert(!renderEnc && "Metal: dispatch inside a render pass is invalid");
-        if (blitEnc)    { [blitEnc endEncoding];    blitEnc    = nil; }
-        if (!computeEnc) computeEnc = [cb computeCommandEncoder];
-        return computeEnc;
+        uint64_t submitted = 0;
+        {
+            std::lock_guard lock(metalDevice->submitMutex);
+            submitted = queue.submitted;
+        }
+        [queue.progress waitUntilSignaledValue:submitted timeoutMS:5000];
     }
-
-    void endAll() // render encoder is normally already ended by gpuEndRenderPass
+    std::string reason;
     {
-        if (blitEnc)    { [blitEnc endEncoding];    blitEnc    = nil; }
-        if (computeEnc) { [computeEnc endEncoding]; computeEnc = nil; boundComputePipeline = nullptr; }
-        if (renderEnc)  { [renderEnc endEncoding];  renderEnc  = nil; }
+        std::lock_guard lock(metalDevice->loss->mutex);
+        reason = metalDevice->loss->why;
     }
+    report("the device is lost: the GPU crashed or hung, and does no more work\n  Metal says: %s", reason.c_str());
+}
+
+// Metal has no instance. This only keeps the devices, in gpuCreateDevice's index order.
+struct MetalInstance
+{
+    std::vector<id<MTLDevice>> devices;
 };
+static MetalInstance* metalInstance = nullptr;
+
+void* gpuVulkanInstance()
+{
+    return nullptr;
+}
 
 #ifdef GPU_SURFACE_EXTENSION
-struct GpuSurface_T   { CAMetalLayer* layer; };
-// GpuSwapchain_T is defined above (before GpuPipeline_T) so gpuSwapchainImage
-// can return &swapchain->swapchainTex without a forward reference issue.
-#endif
-
-// ---------------------------------------------------------------------------
-// Global device list (populated once on gpuCreateInstance)
-// ---------------------------------------------------------------------------
-
-static std::vector<GpuDeviceDesc> g_deviceDescs;
-static std::vector<id<MTLDevice>> g_devices;
-
-static void populateDevices()
+// `vulkanSurface` is a CAMetalLayer here.
+GpuSurface gpuCreateSurface(void* vulkanSurface, uint32_t width, uint32_t height)
 {
-    if (!g_devices.empty()) return;
-    for (id<MTLDevice> d in MTLCopyAllDevices())
+    auto surface = new GpuSurface_T{};
+    surface->layer = (__bridge CAMetalLayer*)vulkanSurface;
+    gpuSetSurfaceSize(surface, width, height);
+    return surface;
+}
+
+void gpuSetSurfaceSize(GpuSurface surface, uint32_t width, uint32_t height)
+{
+    if (surface != nullptr)
     {
-        GpuDeviceDesc desc = {};
-        strncpy(desc.name, [[d name] UTF8String], sizeof(desc.name) - 1);
-        desc.dedicatedMemory = [d recommendedMaxWorkingSetSize];
-        desc.discrete        = ![d hasUnifiedMemory];
-        g_deviceDescs.push_back(desc);
-        g_devices.push_back(d);
+        surface->size = width | (static_cast<uint64_t>(height) << 32);
     }
-}
-
-// ---------------------------------------------------------------------------
-// Instance
-// ---------------------------------------------------------------------------
-
-RESULT gpuCreateInstance()
-{
-    populateDevices();
-    return g_devices.empty() ? RESULT_FAILURE : RESULT_SUCCESS;
-}
-
-void gpuDestroyInstance()
-{
-    g_devices.clear();
-    g_deviceDescs.clear();
-}
-
-// Vulkan-specific handle accessors — return nullptr in the Metal backend.
-#ifdef GPU_EXPOSE_INTERNAL
-void* gpuVulkanInstance() { return nullptr; }
-
-// metalLayer is a CAMetalLayer* passed from window_metal.mm::createSurface().
-GpuSurface gpuCreateSurface(void* metalLayer)
-{
-    return new GpuSurface_T{ (__bridge CAMetalLayer*)metalLayer };
 }
 
 void* gpuVulkanSurface(GpuSurface surface)
 {
-    return (__bridge void*)surface->layer;
+    return surface != nullptr ? (__bridge void*)surface->layer : nullptr;
 }
 
-void gpuDestroySurface(GpuSurface surface) { delete surface; }
-#endif
+void gpuDestroySurface(GpuSurface surface)
+{
+    delete surface;
+}
+#endif // GPU_SURFACE_EXTENSION
 
-// ---------------------------------------------------------------------------
-// Device enumeration
-// ---------------------------------------------------------------------------
+RESULT gpuCreateInstance()
+{
+    if (metalInstance != nullptr)
+    {
+        return RESULT_SUCCESS;
+    }
+    @autoreleasepool
+    {
+        metalInstance = new MetalInstance();
+        std::string others;
+        for (id<MTLDevice> device in MTLCopyAllDevices())
+        {
+            if ([device supportsFamily:MTLGPUFamilyMetal4] && device.supportsRaytracing)
+            {
+                metalInstance->devices.push_back(device);
+            }
+            else
+            {
+                others += "\n  " + std::string(device.name.UTF8String) + " has no Metal 4";
+            }
+        }
+        if (metalInstance->devices.empty())
+        {
+            report("no GPU here can be used: %s", others.empty() ? "there is none" : others.c_str());
+        }
+    }
+    return RESULT_SUCCESS;
+}
+
+void gpuDestroyInstance()
+{
+    delete metalInstance;
+    metalInstance = nullptr;
+}
 
 uint32_t gpuDeviceCount()
 {
-    populateDevices();
-    return static_cast<uint32_t>(g_devices.size());
+    return metalInstance != nullptr ? static_cast<uint32_t>(metalInstance->devices.size()) : 0;
 }
 
 GpuDeviceDesc gpuDeviceDesc(uint32_t index)
 {
-    populateDevices();
-    if (index >= g_deviceDescs.size()) return {};
-    return g_deviceDescs[index];
+    if (index >= gpuDeviceCount())
+    {
+        return {};
+    }
+    const id<MTLDevice> device = metalInstance->devices[index];
+    GpuDeviceDesc desc = {};
+    strncpy(desc.name, device.name.UTF8String, sizeof(desc.name) - 1);
+    desc.vendorID = 0x106B; // Apple's
+    desc.dedicatedMemory = device.recommendedMaxWorkingSetSize;
+    desc.discrete = !device.hasUnifiedMemory;
+    desc.cooperativeMatrix = false; // slangc has none for Metal
+    desc.timestampPeriod = static_cast<float>(1e9 / static_cast<double>(device.queryTimestampFrequency));
+    return desc;
 }
 
-// ---------------------------------------------------------------------------
-// Device
-// ---------------------------------------------------------------------------
+static std::optional<uint32_t> samplerSlot(MetalDevice* metalDevice, uint64_t packedState);
+static void* gpuMallocHidden(MetalDevice* metalDevice, size_t bytes, size_t align, MEMORY memory, const char* name = librarysOwn);
 
-GpuDevice gpuCreateDevice(uint32_t deviceIndex)
+GpuDevice gpuCreateDevice(uint32_t deviceIndex, GpuDeviceOptions)
 {
-    populateDevices();
-    if (deviceIndex >= g_devices.size()) return nullptr;
+    if (metalInstance == nullptr)
+    {
+        report("can't create a device: gpuCreateInstance comes first, and has to succeed");
+        return nullptr;
+    }
+    if (metalInstance->devices.empty())
+    {
+        return nullptr; // which gpuCreateInstance explained
+    }
+    if (deviceIndex >= metalInstance->devices.size())
+    {
+        report("can't create device %u: there are only %zu", deviceIndex, metalInstance->devices.size());
+        return nullptr;
+    }
+    @autoreleasepool
+    {
+        auto metalDevice = std::make_unique<MetalDevice>();
+        metalDevice->device = metalInstance->devices[deviceIndex];
+        NSError* error = nil;
+        metalDevice->compiler = [metalDevice->device newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&error];
+        MTLResidencySetDescriptor* residency = [MTLResidencySetDescriptor new];
+        residency.label = @"NoGraphicsAPI memory";
+        metalDevice->residency = metalDevice->compiler != nil ? [metalDevice->device newResidencySetWithDescriptor:residency error:&error] : nil;
+        bool made = metalDevice->residency != nil;
+        for (DeviceQueue& queue : metalDevice->queues)
+        {
+            queue.queue = [metalDevice->device newMTL4CommandQueue];
+            queue.progress = [metalDevice->device newSharedEvent];
+            made = made && queue.queue != nil && queue.progress != nil;
+            [queue.queue addResidencySet:metalDevice->residency];
+        }
+        if (!made)
+        {
+            report("can't create device %u: %s", deviceIndex, why(error).c_str());
+            return nullptr;
+        }
 
-    auto* md    = new MetalDevice();
-    md->device  = g_devices[deviceIndex];
-    return new GpuDevice_T{ md };
+        metalDevice->fullBarriers = isOn("NGAPI_FULL_BARRIERS");
+        if (metalDevice->fullBarriers)
+        {
+            report("NGAPI_FULL_BARRIERS is on: every command waits for all before it, which is slow");
+        }
+
+        // The samplers, and an NgapiHeaps after them.
+        const size_t samplerBytes = MetalDevice::samplerCount * sizeof(MTLResourceID);
+        void* memory = gpuMallocHidden(metalDevice.get(), samplerBytes + 2 * sizeof(uint64_t), 256, MEMORY_DEFAULT);
+        if (memory == nullptr)
+        {
+            return nullptr; // which gpuMallocHidden explained
+        }
+        memset(memory, 0, samplerBytes);
+        const Allocation block = metalDevice->findHostAllocation(memory);
+        metalDevice->samplerHeap = static_cast<MTLResourceID*>(memory);
+        metalDevice->samplerHeapAddress = block.address + (static_cast<uint8_t*>(memory) - static_cast<uint8_t*>(block.ptr));
+        metalDevice->noTextureHeap = metalDevice->samplerHeapAddress + samplerBytes;
+        uint64_t* heaps = reinterpret_cast<uint64_t*>(static_cast<uint8_t*>(memory) + samplerBytes);
+        heaps[0] = 0;
+        heaps[1] = metalDevice->samplerHeapAddress;
+        constexpr uint64_t linearWrap = 7 | (128ull << 23) | (255ull << 39); // see Sampler.h
+        if (!samplerSlot(metalDevice.get(), linearWrap))
+        {
+            return nullptr;
+        }
+        return new GpuDevice_T{ metalDevice.release() };
+    }
 }
+
+static void waitForDevice(MetalDevice* metalDevice);
 
 void gpuDestroyDevice(GpuDevice device)
 {
-    if (!device) return;
-    delete device->metalDevice;
-    delete device;
-}
-
-// ---------------------------------------------------------------------------
-// Memory
-// ---------------------------------------------------------------------------
-
-static void* mallocImpl(MetalDevice* md, size_t bytes, size_t align, MEMORY memory)
-{
-    bytes = (bytes + align - 1) & ~(align - 1);
-
-    MTLResourceOptions opts;
-    bool cpuVisible;
-    switch (memory)
+    if (device != nullptr)
     {
-    case MEMORY_DEFAULT:
-        opts       = MTLResourceStorageModeShared;
-        cpuVisible = true;
-        break;
-    case MEMORY_GPU:
-        opts       = MTLResourceStorageModePrivate;
-        cpuVisible = false;
-        break;
-    case MEMORY_READBACK:
-        opts       = MTLResourceStorageModeShared;
-        cpuVisible = true;
-        break;
+        @autoreleasepool
+        {
+            waitForDevice(device->metalDevice);
+            device->metalDevice->reportNeverFreed();
+            delete device->metalDevice;
+            delete device;
+        }
     }
+}
 
-    id<MTLBuffer> buf = [md->device newBufferWithLength:bytes options:opts];
-
-    MetalAllocation a;
-    a.buffer  = buf;
-    a.cpuPtr  = cpuVisible ? [buf contents] : nullptr;
-    a.gpuAddr = [buf gpuAddress];
-    a.size    = bytes;
-
+static void* gpuMallocHidden(MetalDevice* metalDevice, size_t bytes, size_t align, MEMORY memory, const char* name)
+{
+    NGAPI_PROFILE("gpu.malloc");
+    if (memory == MEMORY_DESCRIPTOR)
     {
-        std::lock_guard lock(md->allocMutex);
-        md->allocations.push_back(a);
+        // Few, made once: allocations of their own.
+        align = std::max<size_t>(align, 64);
+        uint64_t shift = 0;
+        Allocation alloc = metalDevice->createAllocation(bytes, MTLStorageModeShared, align, &shift);
+        if (alloc.ptr == nullptr && metalDevice->freeSpares())
+        {
+            alloc = metalDevice->createAllocation(bytes, MTLStorageModeShared, align, &shift);
+        }
+        if (alloc.ptr == nullptr)
+        {
+            report("MEMORY_DESCRIPTOR: there is no memory left for another %llu MB, or the device doesn't allow that much%s",
+                   static_cast<unsigned long long>(bytes >> 20), forName(name).c_str());
+            return nullptr;
+        }
+        {
+            std::unique_lock lock(metalDevice->allocationsMutex);
+            metalDevice->liveDescriptors[alloc.address] = std::make_shared<const NamedBytes>(NamedBytes{ bytes, name != nullptr ? name : "" });
+        }
+        memset(alloc.ptr, 0, alloc.size); // as with Vulkan
+        return static_cast<uint8_t*>(alloc.ptr) + shift;
     }
-
-    return cpuVisible ? [buf contents] : reinterpret_cast<void*>(a.gpuAddr);
+    if (memory > MEMORY_DESCRIPTOR)
+    {
+        return nullptr;
+    }
+    Allocation block;
+    uint64_t address = 0;
+    if (!metalDevice->poolAllocate(metalDevice->pools[memory], bytes, align, name, &block, &address))
+    {
+        return nullptr;
+    }
+    return memory == MEMORY_GPU ? reinterpret_cast<void*>(address) : static_cast<uint8_t*>(block.ptr) + (address - block.address);
 }
 
-void* gpuMalloc(GpuDevice device, size_t bytes, MEMORY memory)
+void* gpuMalloc(GpuDevice device, size_t bytes, MEMORY memory, const char* name)
 {
-    return mallocImpl(device->metalDevice, bytes, GPU_DEFAULT_ALIGNMENT, memory);
+    return gpuMalloc(device, bytes, GPU_DEFAULT_ALIGNMENT, memory, name);
 }
 
-void* gpuMalloc(GpuDevice device, size_t bytes, size_t align, MEMORY memory)
+void* gpuMalloc(GpuDevice device, size_t bytes, size_t align, MEMORY memory, const char* name)
 {
-    return mallocImpl(device->metalDevice, bytes, align, memory);
+    return gpuMallocHidden(device->metalDevice, bytes, align, memory, name);
 }
+
+static bool isHeapInUse(MetalDevice* metalDevice, uint64_t address);
 
 void gpuFree(GpuDevice device, void* ptr)
 {
-    auto* md = device->metalDevice;
-    std::lock_guard lock(md->allocMutex);
-    auto it = std::find_if(md->allocations.begin(), md->allocations.end(),
-        [ptr](const MetalAllocation& a) {
-            return a.cpuPtr == ptr || reinterpret_cast<void*>(a.gpuAddr) == ptr;
-        });
-    if (it != md->allocations.end())
-        md->allocations.erase(it);
+    NGAPI_PROFILE("gpu.free");
+    if (ptr == nullptr)
+    {
+        return;
+    }
+    // A host pointer, or a GPU address (MEMORY_GPU). Read as a host pointer first; a GPU address that happens
+    // to be one too isn't the start of a range there, and is read as an address.
+    MetalDevice* metalDevice = device->metalDevice;
+    const auto release = [&](const Allocation& alloc, uint64_t address)
+    {
+        if (alloc.pool != nullptr)
+        {
+            return metalDevice->poolFree(alloc, address);
+        }
+        if (alloc.buffer != nil && !isHeapInUse(metalDevice, alloc.address))
+        {
+            metalDevice->freeAllocation(alloc);
+        }
+        return alloc.buffer != nil;
+    };
+    const Allocation host = metalDevice->findHostAllocation(ptr);
+    if (release(host, host.address + (static_cast<uint8_t*>(ptr) - static_cast<uint8_t*>(host.ptr))) ||
+        release(metalDevice->findAllocation(ptr), reinterpret_cast<uint64_t>(ptr)))
+    {
+        return;
+    }
+    static std::atomic<bool> said = false;
+    if (!said.exchange(true))
+    {
+        report("gpuFree(%p): not a pointer gpuMalloc handed out (or freed twice): ignored", ptr);
+    }
+}
+
+void gpuReserveMemory(GpuDevice device, MEMORY memory, uint64_t bytes)
+{
+    if (memory > MEMORY_READBACK)
+    {
+        return;
+    }
+    MetalDevice* metalDevice = device->metalDevice;
+    MemoryPool& pool = metalDevice->pools[memory];
+    std::unique_lock lock(pool.mutex);
+    pool.keep = std::max(pool.keep, bytes); // already now, so that freeSpares leaves what is made here
+    while (pool.stats.reserved < bytes)
+    {
+        if (metalDevice->addBlock(pool, std::min(pool.blockSize, std::max<uint64_t>(bytes - pool.stats.reserved, 1ull << 20))) != nullptr)
+        {
+            continue;
+        }
+        lock.unlock();
+        const bool again = metalDevice->freeSpares();
+        lock.lock();
+        if (!again)
+        {
+            metalDevice->reportNoMemory(pool, bytes - std::min(bytes, pool.stats.reserved));
+            pool.keep = std::min(pool.keep, pool.stats.reserved);
+            break;
+        }
+    }
+}
+
+GpuMemoryStats gpuMemoryStats(GpuDevice device, MEMORY memory)
+{
+    if (memory > MEMORY_READBACK)
+    {
+        return {};
+    }
+    MemoryPool& pool = device->metalDevice->pools[memory];
+    const uint64_t available = device->metalDevice->available();
+    std::scoped_lock lock(pool.mutex);
+    GpuMemoryStats stats = pool.stats;
+    stats.available = available;
+    for (auto& block : pool.blocks)
+    {
+        stats.largestFree = std::max(stats.largestFree, block->ranges.largestFree());
+        stats.freeRanges += block->ranges.freeRanges();
+    }
+    return stats;
 }
 
 void* gpuHostToDevicePointer(GpuDevice device, void* ptr)
 {
-    auto* md = device->metalDevice;
-    std::lock_guard lock(md->allocMutex);
-    MetalAllocation* a = md->findByCpu(ptr);
-    if (!a) return ptr;
-    size_t offset = reinterpret_cast<uint8_t*>(ptr) - reinterpret_cast<uint8_t*>(a->cpuPtr);
-    return reinterpret_cast<void*>(a->gpuAddr + offset);
+    const Allocation alloc = device->metalDevice->findHostAllocation(ptr);
+    return alloc.buffer != nil ? reinterpret_cast<void*>(alloc.address + (static_cast<uint8_t*>(ptr) - static_cast<uint8_t*>(alloc.ptr))) : nullptr;
 }
 
-// ---------------------------------------------------------------------------
-// Format / texture helpers
-// ---------------------------------------------------------------------------
-
-static MTLPixelFormat metalPixelFormat(FORMAT fmt)
+bool gpuTextureSupported(GpuDevice device, GpuTextureDesc desc)
 {
-    switch (fmt)
+    return device->metalDevice->textureProblem(completeTextureDesc(desc)).empty();
+}
+
+GpuTextureSizeAlign gpuTextureSizeAlign(GpuDevice device, GpuTextureDesc desc)
+{
+    desc = completeTextureDesc(desc);
+    if (!device->metalDevice->textureProblem(desc).empty())
     {
-    case FORMAT_RGBA8_UNORM:    return MTLPixelFormatRGBA8Unorm;
-    case FORMAT_BGRA8_SRGB:     return MTLPixelFormatBGRA8Unorm_sRGB;
-    case FORMAT_D32_FLOAT:      return MTLPixelFormatDepth32Float;
-    case FORMAT_RG11B10_FLOAT:  return MTLPixelFormatRG11B10Float;
-    case FORMAT_RGB10_A2_UNORM: return MTLPixelFormatRGB10A2Unorm;
-    case FORMAT_RG32_FLOAT:     return MTLPixelFormatRG32Float;
-    case FORMAT_RGBA32_FLOAT:   return MTLPixelFormatRGBA32Float;
-    case FORMAT_RGBA16_FLOAT:   return MTLPixelFormatRGBA16Float;
-    case FORMAT_RGB32_FLOAT:    return MTLPixelFormatInvalid; // no packed RGB32 in Metal
-    default:                    return MTLPixelFormatInvalid;
+        return { 0, 1 }; // gpuCreateTexture says why
+    }
+    @autoreleasepool
+    {
+        const MTLSizeAndAlign sizeAlign = device->metalDevice->textureSizeAlign(desc);
+        return { sizeAlign.size, sizeAlign.align };
     }
 }
 
-static MTLTextureType metalTextureType(TEXTURE type)
+static GpuTexture newTexture(const GpuTextureDesc& desc, id<MTLTexture> metalTexture, GpuDevice device)
 {
-    switch (type)
+    GpuTexture texture = new GpuTexture_T{};
+    texture->desc = desc;
+    texture->texture = metalTexture;
+    texture->device = device;
+    return texture;
+}
+
+GpuTexture gpuCreateTexture(GpuDevice device, GpuTextureDesc desc, void* ptrGpu)
+{
+    NGAPI_PROFILE("gpu.create_texture");
+    MetalDevice* metalDevice = device->metalDevice;
+    desc = completeTextureDesc(desc);
+    const std::string problem = metalDevice->textureProblem(desc);
+    if (!problem.empty())
     {
-    case TEXTURE_1D:         return MTLTextureType1D;
-    case TEXTURE_2D:         return MTLTextureType2D;
-    case TEXTURE_3D:         return MTLTextureType3D;
-    case TEXTURE_CUBE:       return MTLTextureTypeCube;
-    case TEXTURE_2D_ARRAY:   return MTLTextureType2DArray;
-    case TEXTURE_CUBE_ARRAY: return MTLTextureTypeCubeArray;
-    default:                 return MTLTextureType2D;
-    }
-}
-
-static MTLTextureUsage metalTextureUsage(USAGE_FLAGS flags)
-{
-    MTLTextureUsage usage = MTLTextureUsageUnknown;
-    if (flags & USAGE_SAMPLED)                  usage |= MTLTextureUsageShaderRead;
-    if (flags & USAGE_STORAGE)                  usage |= MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-    if (flags & USAGE_COLOR_ATTACHMENT)         usage |= MTLTextureUsageRenderTarget;
-    if (flags & USAGE_DEPTH_STENCIL_ATTACHMENT) usage |= MTLTextureUsageRenderTarget;
-    // gpuBlitTexture is a COMPUTE kernel on Metal (not a blit-encoder copy):
-    // it reads src via access::read and writes dst via access::read_write, so
-    // TRANSFER usage needs the shader-access bits. (Assumes TRANSFER_DST
-    // formats are shader-writable — true for everything the repo blits.)
-    if (flags & USAGE_TRANSFER_SRC)             usage |= MTLTextureUsageShaderRead;
-    if (flags & USAGE_TRANSFER_DST)             usage |= MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-    return usage;
-}
-
-// ---------------------------------------------------------------------------
-// Graphics-pipeline mapping helpers
-// ---------------------------------------------------------------------------
-
-static MTLBlendOperation metalBlendOp(BLEND op)
-{
-    switch (op)
-    {
-    case BLEND_ADD:          return MTLBlendOperationAdd;
-    case BLEND_SUBTRACT:     return MTLBlendOperationSubtract;
-    case BLEND_REV_SUBTRACT: return MTLBlendOperationReverseSubtract;
-    case BLEND_MIN:          return MTLBlendOperationMin;
-    case BLEND_MAX:          return MTLBlendOperationMax;
-    }
-    return MTLBlendOperationAdd;
-}
-
-static MTLBlendFactor metalBlendFactor(FACTOR f)
-{
-    switch (f)
-    {
-    case FACTOR_ZERO:      return MTLBlendFactorZero;
-    case FACTOR_ONE:       return MTLBlendFactorOne;
-    case FACTOR_SRC_COLOR: return MTLBlendFactorSourceColor;
-    case FACTOR_DST_COLOR: return MTLBlendFactorDestinationColor;
-    case FACTOR_SRC_ALPHA: return MTLBlendFactorSourceAlpha;
-    }
-    return MTLBlendFactorOne;
-}
-
-static MTLColorWriteMask metalWriteMask(uint8_t m)
-{
-    MTLColorWriteMask mask = MTLColorWriteMaskNone;
-    if (m & 0x1) mask |= MTLColorWriteMaskRed;
-    if (m & 0x2) mask |= MTLColorWriteMaskGreen;
-    if (m & 0x4) mask |= MTLColorWriteMaskBlue;
-    if (m & 0x8) mask |= MTLColorWriteMaskAlpha;
-    return mask;
-}
-
-// OP (NoGraphicsAPI_Impl.h, 0-based) -> MTLCompareFunction for the DEPTH test.
-// NOT the same encoding as the sampler compare table (metalCompareFunction
-// below, which is the 1-based COMPARE_* sampler encoding) — do not reuse it.
-static MTLCompareFunction metalCompareFromOp(OP op)
-{
-    switch (op)
-    {
-    case OP_NEVER:         return MTLCompareFunctionNever;
-    case OP_LESS:          return MTLCompareFunctionLess;
-    case OP_EQUAL:         return MTLCompareFunctionEqual;
-    case OP_LESS_EQUAL:    return MTLCompareFunctionLessEqual;
-    case OP_GREATER:       return MTLCompareFunctionGreater;
-    case OP_NOT_EQUAL:     return MTLCompareFunctionNotEqual;
-    case OP_GREATER_EQUAL: return MTLCompareFunctionGreaterEqual;
-    case OP_ALWAYS:        return MTLCompareFunctionAlways;
-    default: assert(false && "OP_KEEP/OP_ZERO are stencil ops"); return MTLCompareFunctionAlways;
-    }
-}
-
-// Vulkan maps NDC y-down to framebuffer y-down with a positive-height
-// viewport; Metal NDC y is up. A negative-height MTLViewport
-// {0, H, W, -H, 0, 1} reproduces Vulkan's mapping exactly (verified
-// empirically: NDC(-1,-1) -> pixel(0,0), validation-clean), and because Metal
-// evaluates facedness in framebuffer space the Vulkan winding enum carries
-// over 1:1 with no swap. Depth needs no z remap (Metal NDC z is already [0,1]).
-static constexpr bool kFlipViewportY = true;
-
-static void applyViewportScissor(id<MTLRenderCommandEncoder> enc, NSUInteger w, NSUInteger h)
-{
-    MTLViewport vp;
-    if (kFlipViewportY)
-        vp = { 0.0, (double)h, (double)w, -(double)h, 0.0, 1.0 };
-    else
-        vp = { 0.0, 0.0,       (double)w,  (double)h, 0.0, 1.0 };
-    [enc setViewport:vp];
-    [enc setScissorRect:(MTLScissorRect){0, 0, w, h}]; // framebuffer coords; never flipped
-}
-
-static NSUInteger metalBytesPerPixel(MTLPixelFormat fmt)
-{
-    switch (fmt)
-    {
-    case MTLPixelFormatRGBA8Unorm:
-    case MTLPixelFormatBGRA8Unorm_sRGB:
-    case MTLPixelFormatRGB10A2Unorm:
-    case MTLPixelFormatRG11B10Float:
-    case MTLPixelFormatDepth32Float:
-        return 4;
-    case MTLPixelFormatRGBA16Float:
-    case MTLPixelFormatRG32Float:
-        return 8;
-    case MTLPixelFormatRGBA32Float:
-        return 16;
-    default:
-        return 4;
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Sampler helpers
-// ---------------------------------------------------------------------------
-
-static MTLSamplerAddressMode metalAddressMode(uint32_t mode)
-{
-    switch (mode)
-    {
-    case 0:  return MTLSamplerAddressModeRepeat;
-    case 1:  return MTLSamplerAddressModeClampToEdge;
-    case 2:  return MTLSamplerAddressModeMirrorRepeat;
-    case 3:  return MTLSamplerAddressModeClampToBorderColor;
-    case 4:  return MTLSamplerAddressModeMirrorClampToEdge;
-    default: return MTLSamplerAddressModeRepeat;
-    }
-}
-
-static MTLSamplerBorderColor metalBorderColor(uint32_t b)
-{
-    switch (b)
-    {
-    case 1:  return MTLSamplerBorderColorOpaqueBlack;
-    case 2:  return MTLSamplerBorderColorOpaqueWhite;
-    default: return MTLSamplerBorderColorTransparentBlack;
-    }
-}
-
-static MTLCompareFunction metalCompareFunction(uint32_t op)
-{
-    switch (op)
-    {
-    case 1:  return MTLCompareFunctionNever;
-    case 2:  return MTLCompareFunctionLess;
-    case 3:  return MTLCompareFunctionEqual;
-    case 4:  return MTLCompareFunctionLessEqual;
-    case 5:  return MTLCompareFunctionGreater;
-    case 6:  return MTLCompareFunctionNotEqual;
-    case 7:  return MTLCompareFunctionGreaterEqual;
-    case 8:  return MTLCompareFunctionAlways;
-    default: return MTLCompareFunctionNever; // COMPARE_NONE → not a shadow sampler
-    }
-}
-
-// Decode an NGAPI packed 48-bit sampler state into an MTLSamplerState.
-// INLINE_SAMPLER 32-bit literals are widened to this form before the call
-// (lodBias 0 encoded as 128, minLod 0, maxLod unbounded).
-//
-// Bit layout (from Sampler.h NGAPI_SAMPLER_BITS + STATIC_SAMPLER):
-//   bit  0     minFilter        bits 17-18  borderColor
-//   bit  1     magFilter        bits 19-22  compareOp (0 = none, 1..8 = VK-style ops)
-//   bit  2     mipFilter        bits 23-30  lodBias, (bias+8)*16 — no Metal equivalent
-//   bits 3-5   addressU         bits 31-38  minLod, lod*16
-//   bits 6-8   addressV         bits 39-46  maxLod, lod*16 (255 = unbounded)
-//   bits 9-11  addressW
-//   bits 12-16 maxAnisotropy
-static id<MTLSamplerState> createSamplerFromState(id<MTLDevice> device, uint64_t state)
-{
-    MTLSamplerDescriptor* desc = [MTLSamplerDescriptor new];
-    desc.minFilter       = (state & 0x01) ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
-    desc.magFilter       = (state & 0x02) ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
-    desc.mipFilter       = (state & 0x04) ? MTLSamplerMipFilterLinear   : MTLSamplerMipFilterNearest;
-    desc.sAddressMode    = metalAddressMode((uint32_t)(state >>  3) & 0x7);
-    desc.tAddressMode    = metalAddressMode((uint32_t)(state >>  6) & 0x7);
-    desc.rAddressMode    = metalAddressMode((uint32_t)(state >>  9) & 0x7);
-    // The field is 5 bits (0-31) but MTLSamplerDescriptor.maxAnisotropy is valid
-    // only in [1, 16]; an out-of-range value aborts under the Metal debug layer.
-    // Clamp like the Vulkan backend does against maxSamplerAnisotropy.
-    uint32_t aniso       = (uint32_t)(state >> 12) & 0x1F;
-    desc.maxAnisotropy   = (aniso < 1) ? 1 : (aniso > 16) ? 16 : aniso;
-    desc.borderColor     = metalBorderColor((uint32_t)(state >> 17) & 0x3);
-    desc.compareFunction = metalCompareFunction((uint32_t)(state >> 19) & 0xF);
-
-    // Metal samplers have no LOD bias; every shader in the repo declares 0.0.
-    const float lodBias = (float)((state >> 23) & 255) / 16.0f - 8.0f;
-    if (lodBias != 0.0f)
-        NSLog(@"NoGraphicsAPI Metal: sampler lodBias %.3f ignored (MTLSamplerDescriptor has no LOD bias)", lodBias);
-
-    desc.lodMinClamp = (float)((state >> 31) & 255) / 16.0f;
-    const uint32_t maxLodBits = (uint32_t)(state >> 39) & 255;
-    desc.lodMaxClamp = (maxLodBits == 255) ? FLT_MAX : (float)maxLodBits / 16.0f;
-
-    // Required for samplers written through an MTLArgumentEncoder.
-    desc.supportArgumentBuffers = YES;
-    return [device newSamplerStateWithDescriptor:desc];
-}
-
-// Packed state of the device default sampler at heap slot 0: min/mag LINEAR,
-// mip NEAREST, repeat xyz, aniso off, opaque-black border, no compare,
-// lodBias 0 (encoded 128), minLod 0, maxLod 0 — the exact zero-initialized
-// VkSamplerCreateInfo the Vulkan backend builds in gpuCreateDevice (maxLod 0
-// clamps to the base mip; it is NOT unbounded).
-static constexpr uint64_t kDefaultSamplerState = 0x3ull | (1ull << 17) | (128ull << 23);
-
-// Result of scanning one MSL source for sampler declarations. Slot 0 is
-// always the device default sampler — the Vulkan backend reserves heap slot 0
-// the same way, and shaders may read `ngapiSamplerHeap[0]` raw (samplerbench's
-// benchHardware does).
-struct SamplerScanResult
-{
-    std::vector<id<MTLSamplerState>> samplers;                      // heap slot -> sampler
-    std::vector<std::pair<NSUInteger, uint64_t>> functionConstants; // [[function_constant(i)]] -> value to specialize
-};
-
-// Scan MSL source for both Slang sampler-declaration forms:
-//
-//   INLINE_SAMPLER  — tagged 32-bit literals (top byte 0x4E): decoded, deduped
-//                     and patched in-place to the allocated heap slot.
-//   STATIC_SAMPLER  — slangc lowers the 64-bit spec constant to
-//                       constant ulong fc_X [[function_constant(N)]];
-//                       constant ulong X = is_function_constant_defined(fc_X)
-//                                              ? fc_X : <0x4E47-magic>ULL;
-//                     The packed state lives in the default literal; the heap
-//                     slot is injected by specializing constant N at function
-//                     creation (out.functionConstants). The source is left
-//                     untouched — once the constant is defined, the ternary
-//                     folds to it and the magic default is dead code.
-//
-// Both forms dedup on the canonical 48-bit state (inline literals widened with
-// neutral LOD fields exactly like the Vulkan backend), so identical effective
-// states share one hardware sampler. Returns the patched MSL string.
-static std::string patchSamplerLiterals(
-    const std::string& src,
-    id<MTLDevice>      device,
-    SamplerScanResult& out)
-{
-    out.samplers.push_back(createSamplerFromState(device, kDefaultSamplerState));
-
-    // Canonical 48-bit state -> heap slot (slots start at 1; slot 0 is the
-    // default sampler and is not part of the dedup map, matching Vulkan).
-    std::vector<std::pair<uint64_t, uint32_t>> seen;
-    auto slotFor = [&](uint64_t state) -> uint32_t {
-        for (const auto& e : seen)
-            if (e.first == state) return e.second;
-        uint32_t slot = (uint32_t)out.samplers.size();
-        seen.push_back({state, slot});
-        out.samplers.push_back(createSamplerFromState(device, state));
-        return slot;
-    };
-
-    // --- STATIC_SAMPLER: function-constant declarations -------------------
-    static const char kFcAttr[] = "[[function_constant(";
-    const size_t kFcAttrLen = sizeof(kFcAttr) - 1;
-    for (size_t at = src.find(kFcAttr); at != std::string::npos; at = src.find(kFcAttr, at + 1))
-    {
-        // Constant index inside the attribute.
-        size_t d = at + kFcAttrLen;
-        bool haveIndex = d < src.size() && isdigit((unsigned char)src[d]);
-        NSUInteger index = 0;
-        while (d < src.size() && isdigit((unsigned char)src[d]))
-            index = index * 10 + (NSUInteger)(src[d++] - '0');
-
-        // Declared name: walk back over whitespace, then identifier chars.
-        size_t end = at;
-        while (end > 0 && isspace((unsigned char)src[end - 1])) --end;
-        size_t begin = end;
-        while (begin > 0 && (isalnum((unsigned char)src[begin - 1]) || src[begin - 1] == '_')) --begin;
-        std::string name = src.substr(begin, end - begin);
-        if (!haveIndex || name.empty())
-            continue;
-
-        // Paired default: the first `<name> : <digits>ULL` after the
-        // declaration (the false arm of the is_function_constant_defined
-        // ternary slangc emits).
-        uint64_t value = 0;
-        bool haveValue = false;
-        for (size_t use = src.find(name, at + 1); use != std::string::npos; use = src.find(name, use + 1))
-        {
-            size_t p = use + name.size();
-            while (p < src.size() && isspace((unsigned char)src[p])) ++p;
-            if (p >= src.size() || src[p] != ':') continue;
-            ++p;
-            while (p < src.size() && isspace((unsigned char)src[p])) ++p;
-            if (p >= src.size() || !isdigit((unsigned char)src[p])) continue;
-            uint64_t v = 0;
-            while (p < src.size() && isdigit((unsigned char)src[p]))
-                v = v * 10 + (uint64_t)(src[p++] - '0');
-            value = v;
-            haveValue = true;
-            break;
-        }
-        if (!haveValue)
-        {
-            // Every function constant MUST be specialized (see friction log 6);
-            // leaving it unset makes function creation fail with an NSError,
-            // which gpuCreateComputePipeline reports.
-            assert(false && "Metal: [[function_constant]] without a parsable integer default");
-            continue;
-        }
-
-        if ((value & STATIC_SAMPLER_MAGIC_MASK) == STATIC_SAMPLER_MAGIC)
-            out.functionConstants.push_back({index, (uint64_t)slotFor(value & ~STATIC_SAMPLER_MAGIC_MASK)});
-        else
-            // Not a sampler constant (nothing in the repo emits these today):
-            // specialize it to its own default, which preserves semantics.
-            out.functionConstants.push_back({index, value});
-    }
-
-    // --- INLINE_SAMPLER: tagged 32-bit literals, patched in place ---------
-    // Inline sampler magic: top byte == 0x4E (see INLINE_SAMPLER_MAGIC in Sampler.h)
-    static constexpr uint32_t MAGIC_MASK = 0xFF000000u;
-    static constexpr uint32_t MAGIC_VAL  = 0x4E000000u;
-
-    std::string result;
-    result.reserve(src.size());
-
-    size_t i = 0;
-    while (i < src.size())
-    {
-        if (!isdigit((unsigned char)src[i]))
-        {
-            result += src[i++];
-            continue;
-        }
-
-        // Scan a run of digits
-        size_t j = i;
-        while (j < src.size() && isdigit((unsigned char)src[j])) ++j;
-
-        bool hasU = (j < src.size()) && (src[j] == 'U' || src[j] == 'u');
-        if (!hasU)
-        {
-            result.append(src, i, j - i);
-            i = j;
-            continue;
-        }
-
-        // Parse the number; cap at uint32 to avoid overflow (64-bit ULL
-        // literals — including STATIC_SAMPLER defaults — are left verbatim,
-        // they are handled by the function-constant pass above).
-        uint64_t val64 = 0;
-        bool overflow = false;
-        for (size_t k = i; k < j; ++k)
-        {
-            val64 = val64 * 10 + (unsigned char)(src[k] - '0');
-            if (val64 > 0xFFFFFFFFull) { overflow = true; break; }
-        }
-
-        if (!overflow && ((uint32_t)val64 & MAGIC_MASK) == MAGIC_VAL)
-        {
-            // Canonicalize to the 48-bit layout exactly like the Vulkan
-            // backend: bits 0-22 of the literal, lodBias 0 (encoded 128),
-            // minLod 0, maxLod unbounded.
-            const uint64_t state = (val64 & 0x7fffff) | (128ull << 23) | (255ull << 39);
-            result += std::to_string(slotFor(state));
-            result += src[j]; // 'U' or 'u'
-            i = j + 1;
-            continue;
-        }
-
-        // Not a sampler literal — copy verbatim including the U suffix
-        result.append(src, i, (j - i) + 1);
-        i = j + 1;
-    }
-
-    return result;
-}
-
-// Find the name of the function carrying `attr` ("[[kernel]]", "[[vertex]]",
-// "[[fragment]]") in MSL source by locating the '(' that opens its parameter
-// list and walking back over the identifier. library.functionNames exposes
-// only entry points and slangc renames entries ('main' -> 'main_0'; render
-// libraries contain non-entry helpers with entry-like names), so the source
-// is the only reliable name authority. When `entry` is non-null, prefers the
-// attributed function whose name matches or starts with it; falls back to the
-// first attributed function (per-entry .metal files contain exactly one).
-// Returns "" when no attributed function exists.
-static std::string findEntryName(const std::string& src, const char* attr, const char* entry)
-{
-    std::string first;
-    int count = 0;
-    const size_t attrLen = strlen(attr);
-    for (size_t at = src.find(attr); at != std::string::npos; at = src.find(attr, at + 1))
-    {
-        size_t paren = src.find('(', at + attrLen);
-        if (paren == std::string::npos) continue;
-        size_t end = paren;
-        while (end > at && isspace((unsigned char)src[end - 1])) --end;
-        size_t begin = end;
-        while (begin > at && (isalnum((unsigned char)src[begin - 1]) || src[begin - 1] == '_')) --begin;
-        std::string name = src.substr(begin, end - begin);
-        if (name.empty()) continue;
-        ++count;
-        if (entry && name.compare(0, strlen(entry), entry) == 0) return name;
-        if (first.empty()) first = name;
-    }
-    // With no requested entry, or a file holding exactly one attributed
-    // function (the per-entry .metal convention, where slangc may have renamed
-    // the entry so it no longer textually matches), the sole function is
-    // unambiguous. But if a specific entry was requested and there were several
-    // candidates, none matching, fail loudly rather than silently compiling the
-    // wrong kernel under the requested name.
-    if (!entry || count <= 1) return first;
-    return {};
-}
-
-// Build a Tier-2 sampler argument buffer holding `samplers` at indices [0, n).
-// Used by both compute and render pipelines (one buffer per stage).
-static id<MTLBuffer> buildSamplerArgBuf(MetalDevice* md,
-                                        const std::vector<id<MTLSamplerState>>& samplers)
-{
-    MTLArgumentDescriptor* ad = [MTLArgumentDescriptor argumentDescriptor];
-    ad.dataType    = MTLDataTypeSampler;
-    ad.index       = 0;
-    ad.arrayLength = samplers.size();
-
-    id<MTLArgumentEncoder> enc = [md->device newArgumentEncoderWithArguments:@[ad]];
-    id<MTLBuffer> argBuf = [md->device newBufferWithLength:enc.encodedLength
-                                                   options:MTLResourceStorageModeShared];
-    [enc setArgumentBuffer:argBuf offset:0];
-    for (NSUInteger i = 0; i < (NSUInteger)samplers.size(); ++i)
-        [enc setSamplerState:samplers[i] atIndex:i];
-    return argBuf;
-}
-
-// Discover the buffer indices of the entry-point params and the bindless
-// heaps from one stage's reflection bindings. The same name prefixes appear
-// in compute (refl.bindings) and render (refl.vertexBindings /
-// refl.fragmentBindings) reflection. Order matters: "rwTextureHeap" is
-// prefix-tested BEFORE "textureHeap".
-static void discoverHeapBindings(NSArray<id<MTLBinding>>* bindings,
-                                 NSUInteger* params, NSUInteger* tex,
-                                 NSUInteger* rwTex, NSUInteger* samp)
-{
-    for (id<MTLBinding> b in bindings)
-    {
-        if (b.type != MTLBindingTypeBuffer) continue;
-        if ([b.name hasPrefix:@"rwTextureHeap"])         *rwTex  = b.index;
-        else if ([b.name hasPrefix:@"textureHeap"])      *tex    = b.index;
-        else if ([b.name hasPrefix:@"ngapiSamplerHeap"]) *samp   = b.index;
-        else if ([b.name hasPrefix:@"entryPointParams"]) *params = b.index;
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Textures
-// ---------------------------------------------------------------------------
-
-GpuTextureSizeAlign gpuTextureSizeAlign(GpuDevice, GpuTextureDesc)
-{
-    // Metal creates textures as standalone objects; the caller's gpuMalloc
-    // allocation (texturePtr) is a token we ignore at texture creation time.
-    // Return a minimal size so gpuMalloc doesn't allocate a zero-byte buffer.
-    return { GPU_DEFAULT_ALIGNMENT, GPU_DEFAULT_ALIGNMENT };
-}
-
-GpuTexture gpuCreateTexture(GpuDevice device, GpuTextureDesc desc, void* /*ptrGpu*/)
-{
-    MTLTextureDescriptor* td = [MTLTextureDescriptor new];
-    td.textureType      = metalTextureType(desc.type);
-    td.pixelFormat      = metalPixelFormat(desc.format);
-    assert(td.pixelFormat != MTLPixelFormatInvalid &&
-           "gpuCreateTexture: format has no Metal equivalent");
-    td.width            = desc.dimensions.x;
-    td.height           = (desc.type == TEXTURE_1D) ? 1 : desc.dimensions.y;
-    td.depth            = (desc.type == TEXTURE_3D) ? desc.dimensions.z : 1;
-    td.mipmapLevelCount = desc.mipCount;
-    td.arrayLength      = (desc.type == TEXTURE_2D_ARRAY || desc.type == TEXTURE_CUBE_ARRAY)
-                              ? desc.layerCount : 1;
-    td.sampleCount      = desc.sampleCount;
-    if (desc.sampleCount > 1)
-    {
-        // Metal has a distinct multisample texture type; leaving textureType at
-        // the plain 2D value with sampleCount > 1 fails descriptor validation
-        // (process abort), where the Vulkan backend just creates the MSAA image.
-        assert((desc.type == TEXTURE_2D || desc.type == TEXTURE_2D_ARRAY) &&
-               "Metal: multisampling is only supported for 2D textures");
-        td.textureType = (desc.type == TEXTURE_2D_ARRAY) ? MTLTextureType2DMultisampleArray
-                                                         : MTLTextureType2DMultisample;
-    }
-    td.usage            = metalTextureUsage(desc.usage);
-    td.storageMode      = MTLStorageModePrivate;
-
-    id<MTLTexture> tex = [device->metalDevice->device newTextureWithDescriptor:td];
-    if (!tex)
-    {
-        NSLog(@"gpuCreateTexture: newTextureWithDescriptor failed");
+        report("can't create the %s texture (%s, %u x %u x %u, %u mips, %u layers): %s",
+               textureTypeNames[std::min(desc.type, TEXTURE_NONE)], formatInfo(desc.format).name,
+               desc.dimensions.x, desc.dimensions.y, desc.dimensions.z, desc.mipCount, desc.layerCount, problem.c_str());
         return nullptr;
     }
+    const Allocation alloc = metalDevice->findAllocation(ptrGpu);
+    if (alloc.heap == nil)
     {
-        std::lock_guard lock(device->metalDevice->allocMutex);
-        device->metalDevice->textures.push_back((__bridge const void*)tex);
+        report("can't create a texture: its memory isn't a GPU pointer from gpuMalloc");
+        return nullptr;
     }
-    return new GpuTexture_T{ tex, device };
+    @autoreleasepool
+    {
+        const auto address = reinterpret_cast<uint64_t>(ptrGpu);
+        const std::string name = metalDevice->nameAt(address);
+        const uint64_t align = metalDevice->textureSizeAlign(desc).align;
+        if ((address - alloc.address) % align != 0)
+        {
+            report("can't create a texture: its memory%s isn't at a multiple of %llu bytes. Give gpuMalloc the align of gpuTextureSizeAlign",
+                   forName(name.c_str()).c_str(), static_cast<unsigned long long>(align));
+            return nullptr;
+        }
+        id<MTLTexture> texture = [alloc.heap newTextureWithDescriptor:metalDevice->textureDescriptor(desc, alloc.heap.storageMode) offset:address - alloc.address];
+        if (texture == nil)
+        {
+            report("can't create a texture: there is no memory left, or not as much there as gpuTextureSizeAlign says");
+            return nullptr;
+        }
+        if (!name.empty())
+        {
+            texture.label = @(name.c_str());
+        }
+        return newTexture(desc, texture, device);
+    }
 }
 
 void gpuDestroyTexture(GpuTexture texture)
 {
-    if (!texture) return;
-    auto* md = texture->device->metalDevice;
+    NGAPI_PROFILE("gpu.destroy_texture");
+    @autoreleasepool
     {
-        std::lock_guard lock(md->allocMutex);
-        auto& v = md->textures;
-        v.erase(std::remove(v.begin(), v.end(), (__bridge const void*)texture->texture), v.end());
+        delete texture;
     }
-    delete texture;
 }
 
-// Pack the id<MTLTexture> raw pointer into GpuTextureDescriptor so gpuDispatch
-// can reconstruct it. data[1]=0 → sampled (textureHeap[]), data[1]=1 → storage
-// (rwTextureHeap[]). The caller must keep the owning GpuTexture alive.
-GpuTextureDescriptor gpuTextureViewDescriptor(GpuTexture texture, GpuViewDesc)
+// Fills in a view's defaults. Returns what is wrong with it, or nothing.
+static std::string completeView(MetalDevice* metalDevice, const GpuTextureDesc& texture, const GpuViewDesc& desc, bool writable, TextureViewKey* key)
 {
-    GpuTextureDescriptor d = {};
-    d.data[0] = (uint64_t)(__bridge void*)texture->texture;
-    d.data[1] = 0; // sampled
-    return d;
-}
-
-GpuTextureDescriptor gpuRWTextureViewDescriptor(GpuTexture texture, GpuViewDesc)
-{
-    GpuTextureDescriptor d = {};
-    d.data[0] = (uint64_t)(__bridge void*)texture->texture;
-    d.data[1] = 1; // storage / read-write
-    return d;
-}
-
-// ---------------------------------------------------------------------------
-// Pipelines
-// ---------------------------------------------------------------------------
-
-GpuPipeline gpuCreateComputePipeline(GpuDevice device, ByteSpan ir, const char* entry)
-{
-    auto* md = device->metalDevice;
-    NSError* err = nil;
-    id<MTLLibrary> lib = nil;
-
-    // Detect compiled .metallib by its "MTLB" magic (4D 54 4C 42).
-    bool isMetallib = ir.size() >= 4
-        && ir[0] == 0x4D && ir[1] == 0x54 && ir[2] == 0x4C && ir[3] == 0x42;
-
-    // --- Threadgroup size: read "// NGAPI_THREADS X Y Z" from first line ---
-    uint3 tgSize = {64, 1, 1};
-    if (!isMetallib && ir.size() > 20)
+    *key = { .type = desc.type == TEXTURE_NONE ? texture.type : desc.type,
+             .format = desc.format == FORMAT_NONE ? texture.format : desc.format,
+             .baseMip = desc.baseMip,
+             .baseLayer = desc.baseLayer };
+    if (writable && isCube(key->type))
     {
-        const char* p = reinterpret_cast<const char*>(ir.data());
-        if (strncmp(p, "// NGAPI_THREADS ", 17) == 0)
+        key->type = TEXTURE_2D_ARRAY; // shaders have no writable cubes
+    }
+    const std::string as = std::string("viewed as ") + textureTypeNames[std::min(key->type, TEXTURE_NONE)] + ", ";
+
+    if (!(texture.usage & (writable ? USAGE_STORAGE : USAGE_SAMPLED)))
+    {
+        return writable ? "for shaders to write to it, it needs USAGE_STORAGE" : "for shaders to read it, it needs USAGE_SAMPLED";
+    }
+    if (key->type >= TEXTURE_NONE || is1D(key->type) != is1D(texture.type) || (key->type == TEXTURE_3D) != (texture.type == TEXTURE_3D) ||
+        (isCube(key->type) && !isCube(texture.type)))
+    {
+        return as + "which it can't be";
+    }
+
+    const FormatInfo& format = formatInfo(texture.format);
+    if (key->format != texture.format && (key->format != format.twin || format.twin == FORMAT_NONE))
+    {
+        return std::string("viewed as ") + formatInfo(key->format).name + ", but a view's format is the texture's own, or its _SRGB or _UNORM twin";
+    }
+    if (!(formatFeatures(metalDevice, key->format) & (writable ? FEATURE_WRITE : FEATURE_READ)))
+    {
+        const std::string what = std::string("the device's shaders can't ") + (writable ? "write to " : "read ") + formatInfo(key->format).name;
+        return format.twin == FORMAT_NONE ? what : what + "; view it as its _UNORM twin";
+    }
+
+    if (key->baseMip >= texture.mipCount)
+    {
+        return "the view starts past its last mip";
+    }
+    const uint32_t mips = texture.mipCount - key->baseMip;
+    key->mipCount = writable ? 1 : desc.mipCount == ALL_MIPS ? mips
+                                                             : desc.mipCount;
+    if (key->mipCount == 0 || key->mipCount > mips)
+    {
+        return "the view has more mips than there are, or none";
+    }
+
+    if (texture.type == TEXTURE_3D)
+    {
+        key->baseLayer = 0; // no layers: a shader picks the slice
+        key->layerCount = 1;
+        return {};
+    }
+    if (key->baseLayer >= texture.layerCount)
+    {
+        return "the view starts past its last layer";
+    }
+    const uint32_t layers = texture.layerCount - key->baseLayer;
+    const uint32_t unit = isCube(key->type) ? 6 : 1; // layers come in sixes in a cube
+    key->layerCount = desc.layerCount != ALL_LAYERS ? desc.layerCount : isArray(key->type) ? layers / unit * unit
+                                                                                           : unit;
+    if (key->layerCount == 0 || key->layerCount > layers || key->layerCount % unit != 0 || (!isArray(key->type) && key->layerCount != unit))
+    {
+        if (isCube(key->type))
         {
-            unsigned x = 64, y = 1, z = 1;
-            sscanf(p + 17, "%u %u %u", &x, &y, &z);
-            tgSize = {x, y, z};
+            return as + "which takes 6 layers for each cube; view one face as TEXTURE_2D";
+        }
+        return as + (isArray(key->type) ? "with more layers than there are, or none" : "which takes 1 layer");
+    }
+    return {};
+}
+
+// The view of a texture that `key` says, made when it is first asked for; nil if there is no memory for it.
+static id<MTLTexture> viewOf(GpuTexture texture, const TextureViewKey& key)
+{
+    std::lock_guard lock(texture->viewsMutex);
+    const auto view = std::find_if(texture->views.begin(), texture->views.end(), [&](const TextureView& existing)
+                                   { return existing.key == key; });
+    if (view != texture->views.end())
+    {
+        return view->view;
+    }
+    const id<MTLTexture> made = [texture->texture newTextureViewWithPixelFormat:formatInfo(key.format).pixelFormat
+                                                                    textureType:textureType(key.type, texture->desc.sampleCount)
+                                                                         levels:NSMakeRange(key.baseMip, key.mipCount)
+                                                                         slices:NSMakeRange(key.baseLayer, key.layerCount)
+                                                                        swizzle:isDepth(key.format) ? MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleZero, MTLTextureSwizzleZero, MTLTextureSwizzleOne) // as in Vulkan
+                                                                                                    : MTLTextureSwizzleChannelsDefault];
+    if (made != nil)
+    {
+        texture->views.push_back({ key, made });
+    }
+    return made;
+}
+
+static GpuTextureDescriptor viewDescriptor(GpuTexture texture, const GpuViewDesc& desc, bool writable)
+{
+    if (texture == nullptr)
+    {
+        report("no descriptor for a null texture");
+        return {};
+    }
+    TextureViewKey key;
+    const std::string problem = completeView(texture->device->metalDevice, texture->desc, desc, writable, &key);
+    if (!problem.empty())
+    {
+        report("no descriptor for the %s texture (%s): %s", textureTypeNames[texture->desc.type], formatInfo(texture->desc.format).name, problem.c_str());
+        return {};
+    }
+    @autoreleasepool
+    {
+        const id<MTLTexture> view = viewOf(texture, key);
+        if (view == nil)
+        {
+            report("no descriptor: there is no memory left");
+            return {};
+        }
+        return { { view.gpuResourceID._impl } }; // what slang's DescriptorHandle is on Metal
+    }
+}
+
+GpuTextureDescriptor gpuTextureViewDescriptor(GpuTexture texture, GpuViewDesc desc)
+{
+    return viewDescriptor(texture, desc, false);
+}
+
+GpuTextureDescriptor gpuRWTextureViewDescriptor(GpuTexture texture, GpuViewDesc desc)
+{
+    return viewDescriptor(texture, desc, true);
+}
+
+// The slot of the sampler with this packed state (see Sampler.h), made when it is first asked for. None if
+// it can't be.
+static std::optional<uint32_t> samplerSlot(MetalDevice* metalDevice, uint64_t packedState)
+{
+    std::lock_guard lock(metalDevice->samplerMutex);
+    const auto existing = metalDevice->samplerSlots.find(packedState);
+    if (existing != metalDevice->samplerSlots.end())
+    {
+        return existing->second;
+    }
+    const uint32_t slot = static_cast<uint32_t>(metalDevice->samplers.size());
+    if (slot == MetalDevice::samplerCount)
+    {
+        report("can't create a pipeline: there are %u different static samplers already, and can't be more", slot - 1); // without the default one
+        return std::nullopt;
+    }
+
+    constexpr MTLSamplerAddressMode addressModes[8] = { MTLSamplerAddressModeRepeat, MTLSamplerAddressModeClampToEdge, MTLSamplerAddressModeMirrorRepeat,
+                                                        MTLSamplerAddressModeClampToBorderColor, MTLSamplerAddressModeMirrorClampToEdge };
+    constexpr MTLSamplerBorderColor borderColors[4] = { MTLSamplerBorderColorTransparentBlack, MTLSamplerBorderColorOpaqueBlack, MTLSamplerBorderColorOpaqueWhite };
+    MTLSamplerDescriptor* descriptor = [MTLSamplerDescriptor new];
+    descriptor.minFilter = packedState & 1 ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
+    descriptor.magFilter = (packedState >> 1) & 1 ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
+    descriptor.mipFilter = (packedState >> 2) & 1 ? MTLSamplerMipFilterLinear : MTLSamplerMipFilterNearest;
+    descriptor.sAddressMode = addressModes[(packedState >> 3) & 7];
+    descriptor.tAddressMode = addressModes[(packedState >> 6) & 7];
+    descriptor.rAddressMode = addressModes[(packedState >> 9) & 7];
+    descriptor.maxAnisotropy = std::clamp<NSUInteger>((packedState >> 12) & 31, 1, 16);
+    descriptor.borderColor = borderColors[(packedState >> 17) & 3];
+    const uint32_t compare = (packedState >> 19) & 15;
+    if (compare > 0)
+    {
+        descriptor.compareFunction = static_cast<MTLCompareFunction>(compare - 1);
+    }
+    descriptor.lodBias = static_cast<float>((packedState >> 23) & 255) / 16.0f - 8.0f;
+    descriptor.lodMinClamp = static_cast<float>((packedState >> 31) & 255) / 16.0f;
+    const uint32_t maxLod = (packedState >> 39) & 255;
+    descriptor.lodMaxClamp = maxLod == 255 ? FLT_MAX : static_cast<float>(maxLod) / 16.0f;
+    descriptor.supportArgumentBuffers = YES;
+    const id<MTLSamplerState> sampler = [metalDevice->device newSamplerStateWithDescriptor:descriptor];
+    if (sampler == nil)
+    {
+        report("can't create a pipeline's static sampler: there is no memory left");
+        return std::nullopt;
+    }
+    metalDevice->samplers.push_back(sampler);
+    metalDevice->samplerHeap[slot] = sampler.gpuResourceID;
+    metalDevice->samplerSlots[packedState] = slot;
+    return slot;
+}
+
+// The library's own shaders.
+static constexpr const char* ownShaders = R"(
+#include <metal_stdlib>
+using namespace metal;
+
+// A triangle over the whole target.
+vertex float4 cover(uint index [[vertex_id]])
+{
+    return float4(index == 1 ? 3 : -1, index == 2 ? 3 : -1, 0, 1);
+}
+
+// Where gpuBlitTexture reads from, for a pixel of the target. Nearest texels are within the region, but linear
+// filtering also takes those beside it, as in Vulkan.
+struct Blit
+{
+    ulong from;
+    uint layer;  // or what a 3D texture's slice is, as z
+    uint linear;
+    float2 destOffset;
+    float2 scale;
+    float2 offset;
+    float2 size;
+    float2 whole; // all of the mip
+    float z, depth;
+
+    float2 at(float4 pixel) constant { return offset + (pixel.xy - destOffset) * scale; }
+    uint2 texel(float4 pixel) constant { return uint2(clamp(floor(at(pixel)), offset, offset + size - 1)); }
+};
+template <typename T> struct Blit2D { texture2d_array<T> from; };
+template <typename T> struct Blit3D { texture3d<T> from; };
+struct BlitDepth { depth2d_array<float> from; };
+constexpr sampler linear(filter::linear, address::clamp_to_edge);
+
+template <typename T> vec<T, 4> nearest2D(float4 pixel, constant Blit& blit)
+{
+    return reinterpret_cast<constant Blit2D<T>&>(blit).from.read(blit.texel(pixel), blit.layer);
+}
+template <typename T> vec<T, 4> nearest3D(float4 pixel, constant Blit& blit)
+{
+    return reinterpret_cast<constant Blit3D<T>&>(blit).from.read(uint3(blit.texel(pixel), blit.layer));
+}
+fragment float4 blitFloat2D(float4 pixel [[position]], constant Blit& blit [[buffer(1)]])
+{
+    if (!blit.linear) return nearest2D<float>(pixel, blit);
+    return reinterpret_cast<constant Blit2D<float>&>(blit).from.sample(linear, blit.at(pixel) / blit.whole, blit.layer, level(0));
+}
+fragment float4 blitFloat3D(float4 pixel [[position]], constant Blit& blit [[buffer(1)]])
+{
+    if (!blit.linear) return nearest3D<float>(pixel, blit);
+    return reinterpret_cast<constant Blit3D<float>&>(blit).from.sample(linear, float3(blit.at(pixel) / blit.whole, blit.z / blit.depth), level(0));
+}
+fragment uint4 blitUint2D(float4 pixel [[position]], constant Blit& blit [[buffer(1)]]) { return nearest2D<uint>(pixel, blit); }
+fragment uint4 blitUint3D(float4 pixel [[position]], constant Blit& blit [[buffer(1)]]) { return nearest3D<uint>(pixel, blit); }
+fragment int4 blitInt2D(float4 pixel [[position]], constant Blit& blit [[buffer(1)]]) { return nearest2D<int>(pixel, blit); }
+fragment int4 blitInt3D(float4 pixel [[position]], constant Blit& blit [[buffer(1)]]) { return nearest3D<int>(pixel, blit); }
+struct Depth { float value [[depth(any)]]; };
+fragment Depth blitDepth2D(float4 pixel [[position]], constant Blit& blit [[buffer(1)]])
+{
+    return { reinterpret_cast<constant BlitDepth&>(blit).from.read(blit.texel(pixel), blit.layer) };
+}
+
+// Integers resolve to their first sample, the others to the average.
+template <typename T> struct Samples { texture2d_ms<T> from; };
+fragment float4 resolveFloat(float4 pixel [[position]], constant Samples<float>& samples [[buffer(1)]])
+{
+    float4 sum = 0;
+    for (uint i = 0; i < samples.from.get_num_samples(); i++) sum += samples.from.read(uint2(pixel.xy), i);
+    return sum / samples.from.get_num_samples();
+}
+fragment uint4 resolveUint(float4 pixel [[position]], constant Samples<uint>& samples [[buffer(1)]]) { return samples.from.read(uint2(pixel.xy), 0); }
+fragment int4 resolveInt(float4 pixel [[position]], constant Samples<int>& samples [[buffer(1)]]) { return samples.from.read(uint2(pixel.xy), 0); }
+
+// For gpuBeginRenderPass.
+fragment float4 clearFloat(constant float4& color [[buffer(1)]]) { return color; }
+fragment uint4 clearUint(constant uint4& color [[buffer(1)]]) { return color; }
+fragment int4 clearInt(constant int4& color [[buffer(1)]]) { return color; }
+fragment Depth clearDepth(constant float& depth [[buffer(1)]]) { return { depth }; }
+
+// gpuDrawIndexedInstancedIndirectMulti: Metal draws once for each call, doesn't take the number of them from
+// memory, and has no draw index. So these are copies of the arguments with no instances past the last draw, and the
+// index where the first instance was, which is where shaders look for it (SV_DrawIndex in Texture.h).
+struct Arguments { uint indexCount, instanceCount, firstIndex; int vertexOffset; uint firstInstance; };
+struct Draws { const device Arguments* from; device Arguments* to; const device uint* count; uint most; };
+vertex void convertDraws(uint index [[vertex_id]], constant Draws& draws [[buffer(1)]])
+{
+    Arguments arguments = draws.from[index];
+    arguments.firstInstance = index;
+    arguments.instanceCount = index < (draws.count ? *draws.count : draws.most) ? arguments.instanceCount : 0;
+    draws.to[index] = arguments;
+}
+
+// GpuAccelerationStructureInstanceDesc as Metal has it. A structure's memory starts with Metal's handle of it.
+struct Instance { float4 rows[3]; uint idAndMask; uint hitGroupAndFlags; const device ulong* structure; };
+struct MetalInstance { packed_float3 columns[4]; uint options, mask, hitGroup, id; uint2 structure; };
+struct Instances { const device void* from; device MetalInstance* to; uint pointers; };
+kernel void convertInstances(uint index [[thread_position_in_grid]], constant Instances& instances [[buffer(1)]])
+{
+    const Instance instance = instances.pointers ? *((const device Instance* const device*)instances.from)[index] : ((const device Instance*)instances.from)[index];
+    MetalInstance to;
+    for (int i = 0; i < 4; i++) to.columns[i] = float3(instance.rows[0][i], instance.rows[1][i], instance.rows[2][i]);
+    to.options = instance.hitGroupAndFlags >> 24; // the same bits
+    to.hitGroup = instance.hitGroupAndFlags & 0xffffff;
+    to.id = instance.idAndMask & 0xffffff;
+    to.mask = instance.structure ? instance.idAndMask >> 24 : 0;
+    to.structure = instance.structure ? as_type<uint2>(*instance.structure) : uint2(0);
+    instances.to[index] = to;
+}
+)";
+
+static id<MTLLibrary> newLibrary(MetalDevice* metalDevice, NSString* source, NSError** error)
+{
+    MTL4LibraryDescriptor* descriptor = [MTL4LibraryDescriptor new];
+    descriptor.source = source;
+    descriptor.options = [MTLCompileOptions new];
+    descriptor.options.languageVersion = MTLLanguageVersion4_0;
+    // Infinity and NaN are what they are in Vulkan, and shaders can test for them.
+    descriptor.options.mathMode = MTLMathModeRelaxed;
+    return [metalDevice->compiler newLibraryWithDescriptor:descriptor error:error];
+}
+
+static MTL4LibraryFunctionDescriptor* ownFunction(MetalDevice* metalDevice, NSString* name)
+{
+    std::call_once(metalDevice->ownLibraryOnce, [&]
+                   {
+                       NSError* error = nil;
+                       metalDevice->ownLibrary = newLibrary(metalDevice, @(ownShaders), &error);
+                       if (metalDevice->ownLibrary == nil)
+                       {
+                           report("can't compile the library's own shaders: %s", why(error).c_str());
+                       }
+                   });
+    MTL4LibraryFunctionDescriptor* function = [MTL4LibraryFunctionDescriptor new];
+    function.library = metalDevice->ownLibrary;
+    function.name = name;
+    return metalDevice->ownLibrary != nil ? function : nil;
+}
+
+// A pipeline of the library's own: a vertex shader, and a pixel shader if there is one. nil, having said why,
+// if it can't be.
+static id<MTLRenderPipelineState> ownDraw(MetalDevice* metalDevice, NSString* vertexName, NSString* pixelName, FORMAT format, uint32_t sampleCount)
+{
+    const std::string key = std::string(vertexName.UTF8String) + " " + (pixelName != nil ? pixelName.UTF8String : "") + " " + std::to_string(format) + " " + std::to_string(sampleCount);
+    std::lock_guard lock(metalDevice->ownPipelinesMutex);
+    id<MTLRenderPipelineState> __strong& pipeline = metalDevice->ownDraws[key];
+    if (pipeline == nil)
+    {
+        MTL4RenderPipelineDescriptor* descriptor = [MTL4RenderPipelineDescriptor new];
+        descriptor.vertexFunctionDescriptor = ownFunction(metalDevice, vertexName);
+        descriptor.fragmentFunctionDescriptor = pixelName != nil ? ownFunction(metalDevice, pixelName) : nil;
+        descriptor.rasterizationEnabled = pixelName != nil;
+        descriptor.rasterSampleCount = sampleCount;
+        if (format != FORMAT_NONE && !isDepth(format))
+        {
+            descriptor.colorAttachments[0].pixelFormat = formatInfo(format).pixelFormat;
+        }
+        NSError* error = nil;
+        if (descriptor.vertexFunctionDescriptor != nil)
+        {
+            pipeline = [metalDevice->compiler newRenderPipelineStateWithDescriptor:descriptor compilerTaskOptions:nil error:&error];
+            if (pipeline == nil)
+            {
+                report("can't create a pipeline of the library's own: %s", why(error).c_str());
+            }
         }
     }
-
-    SamplerScanResult samplerScan; // MSL source path only; samplers[0] = default
-    std::string patched;           // patched MSL source (kept for the scans below)
-
-    if (isMetallib)
-    {
-        dispatch_data_t data = dispatch_data_create(
-            ir.data(), ir.size(), nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-        lib = [md->device newLibraryWithData:data error:&err];
-    }
-    else
-    {
-        // Treat bytes as UTF-8 MSL source. Patch inline sampler magic literals
-        // before compilation so the ngapiSamplerHeap index stays small, and
-        // collect the STATIC_SAMPLER function-constant slots.
-        std::string src(reinterpret_cast<const char*>(ir.data()), ir.size());
-        patched = patchSamplerLiterals(src, md->device, samplerScan);
-
-        NSString* msl = [NSString stringWithUTF8String:patched.c_str()];
-        MTLCompileOptions* opts = [MTLCompileOptions new];
-        opts.languageVersion = MTLLanguageVersion3_1;
-        lib = [md->device newLibraryWithSource:msl options:opts error:&err];
-    }
-
-    if (!lib)
-    {
-        NSLog(@"gpuCreateComputePipeline: library error: %@", err);
-        return nullptr;
-    }
-
-    // Entry-name resolution. For MSL source, scan for the [[kernel]] function
-    // (see findEntryName — functionNames/hardcoded fallbacks are unreliable);
-    // for .metallib there is no source, keep the historical 'main_0' mapping.
-    NSString* entryName = nil;
-    if (isMetallib)
-    {
-        entryName = entry ? [NSString stringWithUTF8String:entry] : @"main_0";
-        if ([entryName isEqualToString:@"main"]) entryName = @"main_0";
-    }
-    else
-    {
-        std::string scanned = findEntryName(patched, "[[kernel]]", entry);
-        if (scanned.empty())
-        {
-            NSLog(@"gpuCreateComputePipeline: no [[kernel]] function in MSL source (entry '%s')",
-                  entry ? entry : "(default)");
-            return nullptr;
-        }
-        entryName = [NSString stringWithUTF8String:scanned.c_str()];
-    }
-
-    // A library whose source declares function constants MUST have its
-    // functions created via newFunctionWithName:constantValues:error: with
-    // every constant set — building any pipeline state from a plain-fetched
-    // function out of such a library aborts the process (uncatchable Metal
-    // validateWithDevice assertion; there is no NSError fallback).
-    id<MTLFunction> fn = nil;
-    if (!isMetallib && patched.find("[[function_constant(") != std::string::npos)
-    {
-        MTLFunctionConstantValues* cv = [MTLFunctionConstantValues new];
-        for (const auto& fc : samplerScan.functionConstants)
-        {
-            uint64_t value = fc.second;
-            [cv setConstantValue:&value type:MTLDataTypeULong atIndex:fc.first];
-        }
-        fn = [lib newFunctionWithName:entryName constantValues:cv error:&err];
-    }
-    else
-    {
-        fn = [lib newFunctionWithName:entryName];
-    }
-    if (!fn)
-    {
-        NSLog(@"gpuCreateComputePipeline: entry '%@' not found or specialization failed: %@",
-              entryName, err);
-        return nullptr;
-    }
-
-    MTLComputePipelineReflection* refl = nil;
-    id<MTLComputePipelineState> pso =
-        [md->device newComputePipelineStateWithFunction:fn
-                                               options:MTLPipelineOptionBindingInfo
-                                            reflection:&refl
-                                                 error:&err];
-    if (!pso)
-    {
-        NSLog(@"gpuCreateComputePipeline: pipeline error: %@", err);
-        return nullptr;
-    }
-
-    // Discover binding indices from reflection.
-    NSUInteger paramsIndex    = 0;
-    NSUInteger texHeapIdx     = NSUIntegerMax;
-    NSUInteger rwTexHeapIdx   = NSUIntegerMax;
-    NSUInteger samplerHeapIdx = NSUIntegerMax;
-    discoverHeapBindings(refl.bindings, &paramsIndex, &texHeapIdx, &rwTexHeapIdx, &samplerHeapIdx);
-
-    // Pre-build sampler argument buffer (stays constant for this pipeline).
-    // The samplers vector is never empty on the MSL source path (slot 0 is the
-    // default sampler), so any kernel that binds ngapiSamplerHeap gets a real
-    // heap — including ones with zero patched literals that read slot 0 raw.
-    id<MTLBuffer> samplerArgBuf = nil;
-    if (!samplerScan.samplers.empty() && samplerHeapIdx != NSUIntegerMax)
-        samplerArgBuf = buildSamplerArgBuf(md, samplerScan.samplers);
-
-    auto* p              = new GpuPipeline_T{};
-    p->pso               = pso;
-    p->device            = device;
-    p->entryParamsIndex  = paramsIndex;
-    p->threadgroupSize   = tgSize;
-    p->textureHeapIndex  = texHeapIdx;
-    p->rwTextureHeapIndex= rwTexHeapIdx;
-    p->samplerHeapIndex  = samplerHeapIdx;
-    p->samplerArgBuf     = samplerArgBuf;
-    p->samplers          = std::move(samplerScan.samplers);
-    return p;
+    return pipeline;
 }
 
-// Compile one render-stage MSL source and produce its (specialized) function:
-// patch sampler literals, scan for the attributed entry name, and — when the
-// source declares [[function_constant(...)]] (STATIC_SAMPLER slots) — create
-// the function via newFunctionWithName:constantValues:error:. Building any
-// pipeline state from a plain-fetched function out of a library that declares
-// function constants aborts the process (see friction log 6), so the
-// constantValues path is mandatory. Returns nil on failure (logged).
-static id<MTLFunction> createRenderStageFunction(MetalDevice* md, ByteSpan ir,
-                                                 const char* attr, // "[[vertex]]" / "[[fragment]]"
-                                                 SamplerScanResult& scan)
+// The shader stages, as slang names them.
+static const char* stageName(std::string_view stage)
 {
-    std::string src(reinterpret_cast<const char*>(ir.data()), ir.size());
-    std::string patched = patchSamplerLiterals(src, md->device, scan);
-
-    NSError* err = nil;
-    NSString* msl = [NSString stringWithUTF8String:patched.c_str()];
-    MTLCompileOptions* opts = [MTLCompileOptions new];
-    opts.languageVersion = MTLLanguageVersion3_1;
-    id<MTLLibrary> lib = [md->device newLibraryWithSource:msl options:opts error:&err];
-    if (!lib)
-    {
-        NSLog(@"gpuCreateGraphicsPipeline: %s library error: %@", attr, err);
-        return nil;
-    }
-
-    // The source is the only reliable name authority: slangc renames entries
-    // ('main' -> main_0/main_1) and render libraries contain non-entry helpers
-    // with entry-like names, so never fall back to a hardcoded mapping here.
-    std::string scanned = findEntryName(patched, attr, nullptr);
-    if (scanned.empty())
-    {
-        NSLog(@"gpuCreateGraphicsPipeline: no %s function in MSL source", attr);
-        return nil;
-    }
-    NSString* entryName = [NSString stringWithUTF8String:scanned.c_str()];
-
-    id<MTLFunction> fn = nil;
-    if (patched.find("[[function_constant(") != std::string::npos)
-    {
-        MTLFunctionConstantValues* cv = [MTLFunctionConstantValues new];
-        for (const auto& fc : scan.functionConstants)
-        {
-            uint64_t value = fc.second;
-            [cv setConstantValue:&value type:MTLDataTypeULong atIndex:fc.first];
-        }
-        fn = [lib newFunctionWithName:entryName constantValues:cv error:&err];
-    }
-    else
-    {
-        fn = [lib newFunctionWithName:entryName];
-    }
-    if (!fn)
-        NSLog(@"gpuCreateGraphicsPipeline: %s entry '%@' not found or specialization failed: %@",
-              attr, entryName, err);
-    return fn;
+    return stage == "vertex"     ? "vertex"
+           : stage == "fragment" ? "pixel"
+           : stage == "compute"  ? "compute"
+           : stage == "mesh"     ? "mesh"
+           : stage == "amplification" ? "task"
+                                      : "another stage";
 }
 
-GpuPipeline gpuCreateGraphicsPipeline(GpuDevice device, ByteSpan vertexIR, ByteSpan pixelIR,
-                                      GpuRasterDesc desc)
+// An entry point of a shader file.
+struct Shader
 {
-    auto* md = device->metalDevice;
+    std::string source;
+    std::string function; // what it is called there
+    MTLSize threads = { 1, 1, 1 };
+};
 
-    auto isMetallib = [](const ByteSpan& ir) {
-        return ir.size() >= 4
-            && ir[0] == 0x4D && ir[1] == 0x54 && ir[2] == 0x4C && ir[3] == 0x42;
+static bool isWord(char c)
+{
+    return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
+}
+
+// Finds `entry` in `ir`, by the comments that FinishMetalShader.cmake starts it with; says so if it isn't there.
+static bool findShader(ByteSpan ir, std::string_view stage, std::string_view entry, Shader* shader)
+{
+    if (ir.empty())
+    {
+        report("can't create a pipeline: the %s shader is empty", stageName(stage));
+        return false;
+    }
+    const std::string_view source(reinterpret_cast<const char*>(ir.data()), ir.size());
+    std::string_view rest = source;
+    const auto line = [&]
+    {
+        const size_t end = std::min(rest.find('\n'), rest.size());
+        const std::string_view one = rest.substr(0, end);
+        rest.remove_prefix(std::min(end + 1, rest.size()));
+        return one;
     };
-    assert(!isMetallib(vertexIR) && !isMetallib(pixelIR) &&
-           "Metal: graphics pipelines support runtime MSL only (no .metallib yet)");
-
-    // Per-stage source handling. Vertex and fragment are separate MSL files
-    // with independent sampler slot numbering, so each stage gets its own
-    // sampler scan (and later its own argument buffer).
-    SamplerScanResult vsScan, fsScan;
-    id<MTLFunction> vertexFn = createRenderStageFunction(md, vertexIR, "[[vertex]]", vsScan);
-    if (!vertexFn) return nullptr;
-    id<MTLFunction> fragmentFn = createRenderStageFunction(md, pixelIR, "[[fragment]]", fsScan);
-    if (!fragmentFn) return nullptr;
-
-    MTLRenderPipelineDescriptor* rd = [MTLRenderPipelineDescriptor new];
-    rd.vertexFunction   = vertexFn;
-    rd.fragmentFunction = fragmentFn;
-
-    // Color targets + blend. Vulkan semantics: ONE GpuBlendDesc applies to ALL
-    // targets when desc.blendState != nullptr; otherwise blending is disabled
-    // and only the per-target ColorTarget.writeMask applies.
-    for (uint32_t i = 0; i < desc.colorTargets.size(); ++i)
+    if (line() != "// NoGraphicsAPI shader for Metal")
     {
-        const ColorTarget& t = desc.colorTargets[i];
-        MTLRenderPipelineColorAttachmentDescriptor* ca = rd.colorAttachments[i];
-        ca.pixelFormat = metalPixelFormat(t.format);
-        assert(ca.pixelFormat != MTLPixelFormatInvalid &&
-               "gpuCreateGraphicsPipeline: color target format has no Metal equivalent");
-        if (desc.blendState)
+        report("can't create a pipeline: the %s shader isn't one that compile_shader (CompileShaders.cmake) made for Metal", stageName(stage));
+        return false;
+    }
+
+    std::string others;
+    while (true)
+    {
+        char name[256], its[32], inSource[256];
+        unsigned x = 1, y = 1, z = 1;
+        if (std::sscanf(std::string(line()).c_str(), "// entry %255s %31s %u %u %u %255s", name, its, &x, &y, &z, inSource) != 6)
         {
-            const GpuBlendDesc& b = *desc.blendState;
-            ca.blendingEnabled             = YES;
-            ca.rgbBlendOperation           = metalBlendOp(b.colorOp);
-            ca.alphaBlendOperation         = metalBlendOp(b.alphaOp);
-            ca.sourceRGBBlendFactor        = metalBlendFactor(b.srcColorFactor);
-            ca.destinationRGBBlendFactor   = metalBlendFactor(b.dstColorFactor);
-            ca.sourceAlphaBlendFactor      = metalBlendFactor(b.srcAlphaFactor);
-            ca.destinationAlphaBlendFactor = metalBlendFactor(b.dstAlphaFactor);
-            ca.writeMask                   = metalWriteMask(b.colorWriteMask);
+            report("can't create a pipeline: the shader has no %s entry point \"%s\"%s", stageName(stage), std::string(entry).c_str(), others.c_str());
+            return false;
+        }
+        if (stage == its && entry == name)
+        {
+            shader->threads = { x, y, z };
+            shader->function = inSource;
+            break;
+        }
+        others += std::string(others.empty() ? ", only \"" : ", \"") + name + "\" (" + stageName(its) + ")";
+    }
+
+    // Metal keeps the name "main" to itself, so slangc adds a number to it.
+    const std::string attribute = std::string("[[") + (stage == "compute" ? "kernel" : std::string(stage)) + "]]";
+    for (size_t at = source.find(attribute); at != std::string_view::npos; at = source.find(attribute, at + 1))
+    {
+        const size_t end = source.find('(', at);
+        size_t start = std::min(end, source.size());
+        while (start > at && isWord(source[start - 1]))
+        {
+            start--;
+        }
+        const std::string_view name = source.substr(start, end - start);
+        if (name == shader->function || (shader->function == "main" && name.starts_with("main_")))
+        {
+            shader->source = source;
+            shader->function = name;
+            return true;
+        }
+    }
+    report("can't create a pipeline: slangc gave the %s entry point \"%s\" another name", stageName(stage), std::string(entry).c_str());
+    return false;
+}
+
+// The function for a pipeline, with its samplers in their slots: those of STATIC_SAMPLER are constants that are
+// given here, and those of INLINE_SAMPLER numbers in the text (see Sampler.h). nil, having said why, if there is none.
+static MTL4FunctionDescriptor* functionOf(MetalDevice* metalDevice, Shader shader)
+{
+    std::string& source = shader.source;
+    const auto number = [&](size_t at, uint64_t* value)
+    {
+        size_t end = at;
+        *value = 0;
+        while (end < source.size() && std::isdigit(static_cast<unsigned char>(source[end])))
+        {
+            *value = *value * 10 + (source[end++] - '0');
+        }
+        return end;
+    };
+
+    MTLFunctionConstantValues* constants = nil;
+    constexpr std::string_view declaration = " [[function_constant(";
+    for (size_t at = source.find(declaration); at != std::string::npos; at = source.find(declaration, at + 1))
+    {
+        uint64_t index = 0;
+        number(at + declaration.size(), &index);
+        // constant ulong fc_x [[function_constant(0)]];
+        // constant ulong x = is_function_constant_defined(fc_x) ? fc_x : 5640617247111122947ULL;
+        const size_t next = source.find('\n', at);
+        const std::string_view line = std::string_view(source).substr(next + 1, source.find('\n', next + 1) - next - 1);
+        const size_t colon = line.rfind(" : ");
+        uint64_t value = 0;
+        if (next == std::string::npos || colon == std::string_view::npos || !line.starts_with("constant ulong "))
+        {
+            continue;
+        }
+        number(next + 1 + colon + 3, &value);
+        if ((value & STATIC_SAMPLER_MAGIC_MASK) != STATIC_SAMPLER_MAGIC)
+        {
+            continue;
+        }
+        const auto slot = samplerSlot(metalDevice, value & ~STATIC_SAMPLER_MAGIC_MASK);
+        if (!slot)
+        {
+            return nil;
+        }
+        const uint64_t constantValue = *slot;
+        constants = constants != nil ? constants : [MTLFunctionConstantValues new];
+        [constants setConstantValue:&constantValue type:MTLDataTypeULong atIndex:index];
+    }
+
+    for (size_t at = source.find("13"); at != std::string::npos; at = source.find("13", at + 1))
+    {
+        uint64_t value = 0;
+        const size_t end = number(at, &value);
+        if ((at > 0 && (isWord(source[at - 1]) || source[at - 1] == '.')) || end == source.size() || source[end] != 'U' || (end + 1 < source.size() && isWord(source[end + 1])) ||
+            value > UINT32_MAX || (value & INLINE_SAMPLER_MAGIC_MASK) != INLINE_SAMPLER_MAGIC)
+        {
+            continue;
+        }
+        // Without what an inline sampler doesn't have: a bias of 0, and no last mip.
+        const auto slot = samplerSlot(metalDevice, (value & 0x7fffff) | (128ull << 23) | (255ull << 39));
+        if (!slot)
+        {
+            return nil;
+        }
+        source.replace(at, end - at, std::to_string(*slot));
+    }
+
+    std::shared_ptr<MetalDevice::Library> library;
+    {
+        std::lock_guard lock(metalDevice->librariesMutex);
+        auto& libraries = metalDevice->libraries;
+        const auto found = std::find_if(libraries.begin(), libraries.end(), [&](const auto& other)
+                                        { return other->source == source; });
+        if (found != libraries.end())
+        {
+            library = *found;
         }
         else
         {
-            ca.blendingEnabled = NO;
-            ca.writeMask       = metalWriteMask(t.writeMask);
+            library = std::make_shared<MetalDevice::Library>();
+            library->source = std::move(source);
+            libraries.push_front(library);
+            libraries.resize(std::min<size_t>(libraries.size(), 16));
         }
     }
-
-    if (desc.depthFormat != FORMAT_NONE)
+    std::call_once(library->once, [&]
+                   {
+                       NSError* error = nil;
+                       library->library = newLibrary(metalDevice, @(library->source.c_str()), &error);
+                       library->problem = why(error);
+                   });
+    if (library->library == nil)
     {
-        rd.depthAttachmentPixelFormat = metalPixelFormat(desc.depthFormat);
-        assert(rd.depthAttachmentPixelFormat != MTLPixelFormatInvalid &&
-               "gpuCreateGraphicsPipeline: depth format has no Metal equivalent");
+        report("can't create a pipeline: %s", library->problem.c_str());
+        return nil;
     }
-    assert(desc.stencilFormat == FORMAT_NONE &&
-           "Metal: stencil attachments not implemented (nothing uses them)");
 
-    rd.rasterSampleCount      = desc.sampleCount;
-    rd.alphaToCoverageEnabled = desc.alphaToCoverage ? YES : NO;
-
-    NSError* err = nil;
-    MTLRenderPipelineReflection* refl = nil;
-    id<MTLRenderPipelineState> rpso =
-        [md->device newRenderPipelineStateWithDescriptor:rd
-                                                 options:MTLPipelineOptionBindingInfo
-                                              reflection:&refl
-                                                   error:&err];
-    if (!rpso)
+    MTL4LibraryFunctionDescriptor* function = [MTL4LibraryFunctionDescriptor new];
+    function.library = library->library;
+    function.name = @(shader.function.c_str());
+    if (constants == nil)
     {
-        NSLog(@"gpuCreateGraphicsPipeline: pipeline error: %@", err);
+        return function;
+    }
+    MTL4SpecializedFunctionDescriptor* specialized = [MTL4SpecializedFunctionDescriptor new];
+    specialized.functionDescriptor = function;
+    specialized.constantValues = constants;
+    return specialized;
+}
+
+// (requiredSubgroupSize: Apple's GPUs only have 32.)
+GpuPipeline gpuCreateComputePipeline(GpuDevice device, ByteSpan computeIR, const char* entry, uint32_t)
+{
+    NGAPI_PROFILE("gpu.create_compute_pipeline");
+    MetalDevice* metalDevice = device->metalDevice;
+    Shader shader;
+    if (!findShader(computeIR, "compute", entry, &shader))
+    {
         return nullptr;
     }
-
-    auto* p      = new GpuPipeline_T{};
-    p->kind      = PIPELINE_GRAPHICS;
-    p->device    = device;
-    p->renderPso = rpso;
-
-    // Per-stage binding discovery — same prefix-match logic as compute, run
-    // once per stage on the render reflection arrays.
-    discoverHeapBindings(refl.vertexBindings,   &p->vsEntryParamsIndex, &p->vsTextureHeapIndex,
-                         &p->vsRwTextureHeapIndex, &p->vsSamplerHeapIndex);
-    discoverHeapBindings(refl.fragmentBindings, &p->fsEntryParamsIndex, &p->fsTextureHeapIndex,
-                         &p->fsRwTextureHeapIndex, &p->fsSamplerHeapIndex);
-
-    // Topology. TOPOLOGY_TRIANGLE_FAN has no MTLPrimitiveType — assert, don't mis-map.
-    switch (desc.topology)
+    @autoreleasepool
     {
-    case TOPOLOGY_TRIANGLE_LIST:  p->primitiveType = MTLPrimitiveTypeTriangle;      break;
-    case TOPOLOGY_TRIANGLE_STRIP: p->primitiveType = MTLPrimitiveTypeTriangleStrip; break;
-    default: assert(false && "Metal: TOPOLOGY_TRIANGLE_FAN unsupported");           break;
+        const MTLSize threads = shader.threads;
+        MTL4ComputePipelineDescriptor* descriptor = [MTL4ComputePipelineDescriptor new];
+        descriptor.label = @(entry);
+        descriptor.computeFunctionDescriptor = functionOf(metalDevice, std::move(shader));
+        descriptor.requiredThreadsPerThreadgroup = threads;
+        if (descriptor.computeFunctionDescriptor == nil)
+        {
+            return nullptr;
+        }
+        NSError* error = nil;
+        const id<MTLComputePipelineState> compute = [metalDevice->compiler newComputePipelineStateWithDescriptor:descriptor compilerTaskOptions:nil error:&error];
+        if (compute == nil)
+        {
+            report("can't create a compute pipeline: %s", why(error).c_str());
+            return nullptr;
+        }
+        GpuPipeline pipeline = new GpuPipeline_T{};
+        pipeline->device = device;
+        pipeline->compute = compute;
+        pipeline->threads = threads;
+        return pipeline;
     }
-
-    // CULL quirk — replicate Vulkan EXACTLY: anything but CULL_NONE culls BACK
-    // faces; the cull value only picks the front-face winding. With the
-    // flipped viewport (kFlipViewportY) the winding enum maps 1:1.
-    p->cullMode     = desc.cull != CULL_NONE ? MTLCullModeBack : MTLCullModeNone;
-    p->frontWinding = desc.cull == CULL_CW ? MTLWindingClockwise : MTLWindingCounterClockwise;
-
-    // Per-stage sampler argument buffers (always built when the stage binds
-    // the sampler heap — the samplers vector is never empty, slot 0 default).
-    if (p->vsSamplerHeapIndex != NSUIntegerMax && !vsScan.samplers.empty())
-        p->vsSamplerArgBuf = buildSamplerArgBuf(md, vsScan.samplers);
-    if (p->fsSamplerHeapIndex != NSUIntegerMax && !fsScan.samplers.empty())
-        p->fsSamplerArgBuf = buildSamplerArgBuf(md, fsScan.samplers);
-    p->vsSamplers = std::move(vsScan.samplers);
-    p->fsSamplers = std::move(fsScan.samplers);
-
-    return p;
 }
 
-GpuPipeline gpuCreateGraphicsMeshletPipeline(GpuDevice, ByteSpan, ByteSpan, GpuRasterDesc)
+static MTLBlendOperation blendOperation(BLEND blend)
 {
-    assert(false && "Metal: meshlet pipelines not implemented (no sample or test exercises them)");
-    return nullptr;
+    switch (blend)
+    {
+    case BLEND_SUBTRACT:
+        return MTLBlendOperationSubtract;
+    case BLEND_REV_SUBTRACT:
+        return MTLBlendOperationReverseSubtract;
+    case BLEND_MIN:
+        return MTLBlendOperationMin;
+    case BLEND_MAX:
+        return MTLBlendOperationMax;
+    default:
+        return MTLBlendOperationAdd;
+    }
 }
 
-void gpuFreePipeline(GpuPipeline pipeline) { delete pipeline; }
+static MTLBlendFactor blendFactor(FACTOR factor)
+{
+    switch (factor)
+    {
+    case FACTOR_ZERO:
+        return MTLBlendFactorZero;
+    case FACTOR_SRC_COLOR:
+        return MTLBlendFactorSourceColor;
+    case FACTOR_DST_COLOR:
+        return MTLBlendFactorDestinationColor;
+    case FACTOR_SRC_ALPHA:
+        return MTLBlendFactorSourceAlpha;
+    case FACTOR_ONE_MINUS_SRC_COLOR:
+        return MTLBlendFactorOneMinusSourceColor;
+    case FACTOR_ONE_MINUS_DST_COLOR:
+        return MTLBlendFactorOneMinusDestinationColor;
+    case FACTOR_ONE_MINUS_SRC_ALPHA:
+        return MTLBlendFactorOneMinusSourceAlpha;
+    case FACTOR_DST_ALPHA:
+        return MTLBlendFactorDestinationAlpha;
+    case FACTOR_ONE_MINUS_DST_ALPHA:
+        return MTLBlendFactorOneMinusDestinationAlpha;
+    default:
+        return MTLBlendFactorOne;
+    }
+}
 
-// ---------------------------------------------------------------------------
-// State objects (stubs)
-// ---------------------------------------------------------------------------
+// How a target is blended to: by `blend`, or not at all when there is none or its format can't be, as
+// integers can't.
+static void setBlend(MTL4RenderPipelineColorAttachmentDescriptor* attachment, const MetalDevice* metalDevice, const ColorTarget& target, const GpuBlendDesc* blend)
+{
+    const GpuBlendDesc opaque = {};
+    const GpuBlendDesc& desc = blend != nullptr ? *blend : opaque;
+    const uint8_t writeMask = target.writeMask & desc.colorWriteMask;
+    attachment.pixelFormat = formatInfo(target.format).pixelFormat;
+    attachment.blendingState = blend != nullptr && (formatFeatures(metalDevice, target.format) & FEATURE_BLEND) ? MTL4BlendStateEnabled : MTL4BlendStateDisabled;
+    attachment.sourceRGBBlendFactor = blendFactor(desc.srcColorFactor);
+    attachment.destinationRGBBlendFactor = blendFactor(desc.dstColorFactor);
+    attachment.rgbBlendOperation = blendOperation(desc.colorOp);
+    attachment.sourceAlphaBlendFactor = blendFactor(desc.srcAlphaFactor);
+    attachment.destinationAlphaBlendFactor = blendFactor(desc.dstAlphaFactor);
+    attachment.alphaBlendOperation = blendOperation(desc.alphaOp);
+    attachment.writeMask = ((writeMask & 0x1) ? MTLColorWriteMaskRed : 0) | ((writeMask & 0x2) ? MTLColorWriteMaskGreen : 0) |
+                           ((writeMask & 0x4) ? MTLColorWriteMaskBlue : 0) | ((writeMask & 0x8) ? MTLColorWriteMaskAlpha : 0);
+}
+
+// Leaves it for later. The format too: with only the rest left open, a target that the pixel shader doesn't write
+// hangs the GPU (macOS 27.2, M4).
+static void leaveBlendOpen(MTL4RenderPipelineColorAttachmentDescriptor* attachment)
+{
+    attachment.pixelFormat = MTLPixelFormatUnspecialized;
+    attachment.blendingState = MTL4BlendStateUnspecialized;
+    attachment.sourceRGBBlendFactor = attachment.destinationRGBBlendFactor = MTLBlendFactorUnspecialized;
+    attachment.sourceAlphaBlendFactor = attachment.destinationAlphaBlendFactor = MTLBlendFactorUnspecialized;
+    attachment.rgbBlendOperation = attachment.alphaBlendOperation = MTLBlendOperationUnspecialized;
+    attachment.writeMask = MTLColorWriteMaskUnspecialized;
+}
+
+static constexpr size_t maxColorTargets = std::size(GpuRenderPassDesc{}.color);
+
+static MTL4RenderPipelineColorAttachmentDescriptorArray* colorAttachments(MTL4PipelineDescriptor* descriptor, bool meshlets)
+{
+    return meshlets ? static_cast<MTL4MeshRenderPipelineDescriptor*>(descriptor).colorAttachments : static_cast<MTL4RenderPipelineDescriptor*>(descriptor).colorAttachments;
+}
+
+static GpuPipeline createGraphicsPipeline(GpuDevice device, ByteSpan vertexIR, bool meshlets, ByteSpan pixelIR, const GpuRasterDesc& desc)
+{
+    MetalDevice* metalDevice = device->metalDevice;
+    if (desc.colorTargets.size() > maxColorTargets)
+    {
+        report("can't create a pipeline with %zu colour targets: a render pass has at most %zu", desc.colorTargets.size(), maxColorTargets);
+        return nullptr;
+    }
+    if (pixelIR.empty() && !desc.colorTargets.empty())
+    {
+        report("can't create a pipeline with colour targets but no pixel shader");
+        return nullptr;
+    }
+    if (desc.topology == TOPOLOGY_TRIANGLE_FAN)
+    {
+        report("can't create a pipeline that draws triangle fans: Metal has none");
+        return nullptr;
+    }
+    Shader vertexShader, pixelShader;
+    if (!findShader(vertexIR, meshlets ? "mesh" : "vertex", "main", &vertexShader) || (!pixelIR.empty() && !findShader(pixelIR, "fragment", "main", &pixelShader)))
+    {
+        return nullptr;
+    }
+    @autoreleasepool
+    {
+        auto pipeline = std::make_unique<GpuPipeline_T>();
+        pipeline->device = device;
+        pipeline->meshlets = meshlets;
+        pipeline->threads = vertexShader.threads;
+        pipeline->primitive = desc.topology == TOPOLOGY_TRIANGLE_STRIP ? MTLPrimitiveTypeTriangleStrip : MTLPrimitiveTypeTriangle;
+        pipeline->cull = desc.cull == CULL_CCW ? MTLCullModeFront : desc.cull == CULL_CW ? MTLCullModeBack
+                                                                                         : MTLCullModeNone; // the front is counter-clockwise
+        pipeline->cullAll = desc.cull == CULL_ALL;
+        pipeline->sampleCount = std::max<uint32_t>(desc.sampleCount, 1);
+
+        MTL4FunctionDescriptor* vertexFunction = functionOf(metalDevice, std::move(vertexShader));
+        MTL4FunctionDescriptor* pixelFunction = pixelIR.empty() || vertexFunction == nil ? nil : functionOf(metalDevice, std::move(pixelShader));
+        if (vertexFunction == nil || (pixelFunction == nil && !pixelIR.empty()))
+        {
+            return nullptr;
+        }
+        MTL4PipelineDescriptor* descriptor = nil;
+        const MTL4AlphaToCoverageState alphaToCoverage = desc.alphaToCoverage ? MTL4AlphaToCoverageStateEnabled : MTL4AlphaToCoverageStateDisabled;
+        if (meshlets)
+        {
+            MTL4MeshRenderPipelineDescriptor* mesh = [MTL4MeshRenderPipelineDescriptor new];
+            mesh.meshFunctionDescriptor = vertexFunction;
+            mesh.fragmentFunctionDescriptor = pixelFunction;
+            mesh.requiredThreadsPerMeshThreadgroup = pipeline->threads;
+            mesh.rasterSampleCount = pipeline->sampleCount;
+            mesh.alphaToCoverageState = alphaToCoverage;
+            descriptor = mesh;
+        }
+        else
+        {
+            MTL4RenderPipelineDescriptor* render = [MTL4RenderPipelineDescriptor new];
+            render.vertexFunctionDescriptor = vertexFunction;
+            render.fragmentFunctionDescriptor = pixelFunction;
+            render.inputPrimitiveTopology = MTLPrimitiveTopologyClassTriangle;
+            render.rasterSampleCount = pipeline->sampleCount;
+            render.alphaToCoverageState = alphaToCoverage;
+            descriptor = render;
+        }
+        for (size_t i = 0; i < desc.colorTargets.size(); i++)
+        {
+            MTL4RenderPipelineColorAttachmentDescriptor* attachment = colorAttachments(descriptor, meshlets)[i];
+            if (desc.blendState != nullptr || formatInfo(desc.colorTargets[i].format).pixelFormat == MTLPixelFormatInvalid)
+            {
+                setBlend(attachment, metalDevice, desc.colorTargets[i], desc.blendState);
+            }
+            else
+            {
+                leaveBlendOpen(attachment);
+            }
+        }
+        NSError* error = nil;
+        pipeline->graphics = [metalDevice->compiler newRenderPipelineStateWithDescriptor:descriptor compilerTaskOptions:nil error:&error];
+        if (pipeline->graphics == nil)
+        {
+            report("can't create a graphics pipeline: %s", why(error).c_str());
+            return nullptr;
+        }
+        if (desc.blendState == nullptr && !desc.colorTargets.empty())
+        {
+            pipeline->blendTargets.assign(desc.colorTargets.begin(), desc.colorTargets.end());
+            pipeline->descriptor = descriptor;
+        }
+        return pipeline.release();
+    }
+}
+
+// The one to draw with: blending by `blend`, if that is up to gpuSetBlendState. nil, having said why, if there is none.
+static id<MTLRenderPipelineState> blendedPipeline(GpuPipeline pipeline, const std::optional<GpuBlendDesc>& blend)
+{
+    if (pipeline->blendTargets.empty())
+    {
+        return pipeline->graphics;
+    }
+    uint64_t key = UINT64_MAX;
+    if (blend)
+    {
+        key = blend->colorWriteMask;
+        for (const int part : { int(blend->colorOp), int(blend->srcColorFactor), int(blend->dstColorFactor), int(blend->alphaOp), int(blend->srcAlphaFactor), int(blend->dstAlphaFactor) })
+        {
+            key = (key << 8) | (part & 0xff);
+        }
+    }
+    std::lock_guard lock(pipeline->blendedMutex);
+    id<MTLRenderPipelineState> __strong& blended = pipeline->blended[key];
+    if (blended == nil)
+    {
+        MetalDevice* metalDevice = pipeline->device->metalDevice;
+        MTL4PipelineDescriptor* descriptor = [pipeline->descriptor copy];
+        for (size_t i = 0; i < pipeline->blendTargets.size(); i++)
+        {
+            setBlend(colorAttachments(descriptor, pipeline->meshlets)[i], metalDevice, pipeline->blendTargets[i], blend ? &*blend : nullptr);
+        }
+        NSError* error = nil;
+        blended = [metalDevice->compiler newRenderPipelineStateBySpecializationWithDescriptor:descriptor pipeline:pipeline->graphics error:&error];
+        if (blended == nil)
+        {
+            report("can't draw with this blend state: %s", why(error).c_str());
+        }
+    }
+    return blended;
+}
+
+GpuPipeline gpuCreateGraphicsPipeline(GpuDevice device, ByteSpan vertexIR, ByteSpan pixelIR, GpuRasterDesc desc)
+{
+    NGAPI_PROFILE("gpu.create_graphics_pipeline");
+    return createGraphicsPipeline(device, vertexIR, false, pixelIR, desc);
+}
+
+GpuPipeline gpuCreateGraphicsMeshletPipeline(GpuDevice device, ByteSpan meshletIR, ByteSpan pixelIR, GpuRasterDesc desc)
+{
+    NGAPI_PROFILE("gpu.create_meshlet_pipeline");
+    return createGraphicsPipeline(device, meshletIR, true, pixelIR, desc);
+}
+
+void gpuFreePipeline(GpuPipeline pipeline)
+{
+    NGAPI_PROFILE("gpu.free_pipeline");
+    @autoreleasepool
+    {
+        delete pipeline;
+    }
+}
 
 GpuDepthStencilState gpuCreateDepthStencilState(GpuDepthStencilDesc desc)
 {
@@ -1411,819 +2465,2071 @@ GpuBlendState gpuCreateBlendState(GpuBlendDesc desc)
     return new GpuBlendState_T{ desc };
 }
 
-void gpuFreeDepthStencilState(GpuDepthStencilState s) { delete s; }
-void gpuFreeBlendState(GpuBlendState s)               { delete s; }
-
-// ---------------------------------------------------------------------------
-// Queue
-// ---------------------------------------------------------------------------
-
-GpuQueue gpuCreateQueue(GpuDevice device)
+void gpuFreeDepthStencilState(GpuDepthStencilState state)
 {
-    id<MTLCommandQueue> q = [device->metalDevice->device newCommandQueue];
-    return new GpuQueue_T{ q, device };
+    delete state;
 }
 
-void gpuDestroyQueue(GpuQueue queue) { delete queue; }
+void gpuFreeBlendState(GpuBlendState state)
+{
+    delete state;
+}
 
-// ---------------------------------------------------------------------------
-// Command buffer
-// ---------------------------------------------------------------------------
+static MTLCompareFunction compareFunction(OP op)
+{
+    return op <= OP_ALWAYS ? static_cast<MTLCompareFunction>(op) : MTLCompareFunctionAlways;
+}
+static_assert(OP_NEVER == int(MTLCompareFunctionNever) && OP_LESS == int(MTLCompareFunctionLess) && OP_EQUAL == int(MTLCompareFunctionEqual) &&
+              OP_LESS_EQUAL == int(MTLCompareFunctionLessEqual) && OP_GREATER == int(MTLCompareFunctionGreater) && OP_NOT_EQUAL == int(MTLCompareFunctionNotEqual) &&
+              OP_GREATER_EQUAL == int(MTLCompareFunctionGreaterEqual) && OP_ALWAYS == int(MTLCompareFunctionAlways));
+
+static MTLStencilOperation stencilOperation(OP op)
+{
+    switch (op)
+    {
+    case OP_ZERO:
+        return MTLStencilOperationZero;
+    case OP_REPLACE:
+        return MTLStencilOperationReplace;
+    case OP_INCREMENT:
+        return MTLStencilOperationIncrementWrap;
+    case OP_DECREMENT:
+        return MTLStencilOperationDecrementWrap;
+    case OP_INCREMENT_CLAMP:
+        return MTLStencilOperationIncrementClamp;
+    case OP_DECREMENT_CLAMP:
+        return MTLStencilOperationDecrementClamp;
+    case OP_INVERT:
+        return MTLStencilOperationInvert;
+    default:
+        return MTLStencilOperationKeep;
+    }
+}
+
+// Metal's object for what of a depth-stencil state isn't set by itself. Without what the render pass has no target for.
+static id<MTLDepthStencilState> depthStencilState(MetalDevice* metalDevice, const GpuDepthStencilDesc& desc, bool hasDepth, bool hasStencil)
+{
+    const bool depth = hasDepth && desc.depthMode != DEPTH_UNDEFINED;
+    const bool stencil = hasStencil && desc.stencilTest;
+    const MTLCompareFunction test = depth && (desc.depthMode & DEPTH_READ) ? compareFunction(desc.depthTest) : MTLCompareFunctionAlways;
+    const bool write = depth && (desc.depthMode & DEPTH_WRITE);
+    uint64_t key = test | (write ? 8 : 0);
+    if (stencil)
+    {
+        key = (key << 1 | 1) << 8 | desc.stencilReadMask;
+        key = key << 8 | desc.stencilWriteMask;
+        for (const Stencil* side : { &desc.stencilFront, &desc.stencilBack })
+        {
+            for (const OP op : { side->test, side->failOp, side->passOp, side->depthFailOp })
+            {
+                key = key << 4 | (op & 15);
+            }
+        }
+    }
+    std::lock_guard lock(metalDevice->depthStencilMutex);
+    id<MTLDepthStencilState> __strong& state = metalDevice->depthStencilStates[key];
+    if (state == nil)
+    {
+        MTLDepthStencilDescriptor* descriptor = [MTLDepthStencilDescriptor new];
+        descriptor.depthCompareFunction = test;
+        descriptor.depthWriteEnabled = write;
+        if (stencil)
+        {
+            const auto side = [&](const Stencil& from)
+            {
+                MTLStencilDescriptor* to = [MTLStencilDescriptor new];
+                to.stencilCompareFunction = compareFunction(from.test);
+                to.stencilFailureOperation = stencilOperation(from.failOp);
+                to.depthFailureOperation = stencilOperation(from.depthFailOp);
+                to.depthStencilPassOperation = stencilOperation(from.passOp);
+                to.readMask = desc.stencilReadMask;
+                to.writeMask = desc.stencilWriteMask;
+                return to;
+            };
+            descriptor.frontFaceStencil = side(desc.stencilFront);
+            descriptor.backFaceStencil = side(desc.stencilBack);
+        }
+        state = [metalDevice->device newDepthStencilStateWithDescriptor:descriptor];
+    }
+    return state;
+}
+
+GpuQueue gpuCreateQueue(GpuDevice device, QUEUE kind)
+{
+    return new GpuQueue_T{ &device->metalDevice->queues[kind], device, kind };
+}
+
+void gpuDestroyQueue(GpuQueue queue)
+{
+    delete queue;
+}
+
+// For pools whose command buffers the GPU is done with, or never got.
+static void recycleCommandPools(MetalDevice* metalDevice, DeviceQueue* queue, std::vector<CommandPool> pools)
+{
+    for (CommandPool& pool : pools)
+    {
+        [pool.allocator reset];
+        pool.chunk = 0;
+        pool.used = 0;
+        pool.heaps.clear();
+    }
+    std::lock_guard lock(metalDevice->poolFreeListMutex);
+    std::move(pools.begin(), pools.end(), std::back_inserter(queue->freePools));
+}
 
 GpuCommandBuffer gpuStartCommandRecording(GpuQueue queue)
 {
-    id<MTLCommandBuffer> cb = [queue->queue commandBuffer];
-    auto* gcb = new GpuCommandBuffer_T{};
-    gcb->cb     = cb;
-    gcb->device = queue->device;
-    return gcb;
+    MetalDevice* metalDevice = queue->device->metalDevice;
+    @autoreleasepool
+    {
+        CommandPool pool;
+        {
+            std::lock_guard lock(metalDevice->poolFreeListMutex);
+            if (!queue->queue->freePools.empty())
+            {
+                pool = std::move(queue->queue->freePools.back());
+                queue->queue->freePools.pop_back();
+            }
+        }
+        if (pool.allocator == nil)
+        {
+            pool.allocator = [metalDevice->device newCommandAllocator];
+            pool.commandBuffer = [metalDevice->device newCommandBuffer];
+            MTL4ArgumentTableDescriptor* descriptor = [MTL4ArgumentTableDescriptor new];
+            descriptor.maxBufferBindCount = 2;
+            NSError* error = nil;
+            pool.arguments = [metalDevice->device newArgumentTableWithDescriptor:descriptor error:&error];
+            if (pool.allocator == nil || pool.commandBuffer == nil || pool.arguments == nil)
+            {
+                report("can't start a command buffer: %s", why(error).c_str());
+                return nullptr;
+            }
+        }
+        auto cb = new GpuCommandBuffer_T{};
+        cb->commandBuffer = pool.commandBuffer;
+        cb->device = queue->device;
+        cb->queue = queue->queue;
+        cb->kind = queue->kind;
+        cb->pool = std::move(pool);
+        cb->heaps = metalDevice->noTextureHeap;
+        [cb->commandBuffer beginCommandBufferWithAllocator:cb->pool.allocator];
+        [cb->pool.arguments setAddress:cb->heaps atIndex:0];
+        return cb;
+    }
 }
 
-void gpuSetPipeline(GpuCommandBuffer cb, GpuPipeline pipeline)
+// Whether the command buffer's queue does what `needed` does; says so if not. By the kind of queue that was
+// asked for, so that a mistake shows here too, where all of Metal's queues do everything.
+static bool runsOn(GpuCommandBuffer cb, QUEUE needed, const char* function)
 {
-    // Record-only for both kinds. Compute used to bind the PSO eagerly on the
-    // current encoder, but that binding is lost the moment the encoder is torn
-    // down by an intervening copy/blit/render pass before the dispatch; the PSO
-    // is now (re)bound lazily in gpuDispatch/gpuDispatchIndirect. Graphics binds
-    // lazily at the first draw because the API order is setPipeline ->
-    // beginRenderPass and the render encoder does not exist yet.
-    cb->currentPipeline = pipeline;
-    if (pipeline->kind == PIPELINE_GRAPHICS)
-        cb->graphicsStateBound = false;
+    if (cb->kind <= needed)
+    {
+        return true;
+    }
+    report("%s does nothing: a %s queue can't do that", function, cb->kind == QUEUE_COMPUTE ? "compute" : "transfer");
+    return false;
+}
+
+// For what would end the render pass it is in.
+static bool outsideRenderPass(GpuCommandBuffer cb, const char* function)
+{
+    if (cb->targetSize.x != 0)
+    {
+        report("%s does nothing inside a render pass", function);
+    }
+    return cb->targetSize.x == 0;
+}
+
+// Memory for what the library tells a shader, until the GPU is done with the command buffer. Null, having said why, if
+// there is none left.
+static void* tell(GpuCommandBuffer cb, size_t bytes, uint64_t* address)
+{
+    CommandPool& pool = cb->pool;
+    bytes = (bytes + 31) & ~size_t(31);
+    while (pool.chunk < pool.chunks.size() && pool.used + bytes > pool.chunks[pool.chunk].size)
+    {
+        pool.chunk++;
+        pool.used = 0;
+    }
+    if (pool.chunk == pool.chunks.size())
+    {
+        const size_t size = std::max<size_t>(bytes, 64 << 10);
+        void* memory = gpuMallocHidden(cb->device->metalDevice, size, 256, MEMORY_DEFAULT);
+        if (memory == nullptr)
+        {
+            return nullptr;
+        }
+        pool.chunks.push_back({ static_cast<uint8_t*>(memory), reinterpret_cast<uint64_t>(gpuHostToDevicePointer(cb->device, memory)), size });
+    }
+    const CommandPool::Chunk& chunk = pool.chunks[pool.chunk];
+    void* ptr = chunk.ptr + pool.used;
+    *address = chunk.address + pool.used;
+    pool.used += bytes;
+    return ptr;
+}
+
+template <typename T>
+static bool tellShader(GpuCommandBuffer cb, const T& data)
+{
+    uint64_t address = 0;
+    void* memory = tell(cb, sizeof(T), &address);
+    if (memory != nullptr)
+    {
+        memcpy(memory, &data, sizeof(T));
+        [cb->pool.arguments setAddress:address atIndex:1];
+    }
+    return memory != nullptr;
+}
+
+static id<MTL4CommandEncoder> openEncoder(GpuCommandBuffer cb)
+{
+    return cb->compute != nil ? static_cast<id<MTL4CommandEncoder>>(cb->compute) : cb->render;
+}
+
+static void endEncoder(GpuCommandBuffer cb)
+{
+    if (const id<MTL4CommandEncoder> encoder = openEncoder(cb))
+    {
+        for (size_t i = 0; i < cb->markers.size(); i++)
+        {
+            [encoder popDebugGroup];
+        }
+        [encoder endEncoding];
+        cb->compute = nil;
+        cb->render = nil;
+    }
+}
+
+// Markers are of an encoder, so each has those that are open.
+static void startedEncoder(GpuCommandBuffer cb)
+{
+    for (NSString* marker : cb->markers)
+    {
+        [openEncoder(cb) pushDebugGroup:marker];
+    }
+    cb->stateChanged = true;
+}
+
+static id<MTL4ComputeCommandEncoder> computeEncoder(GpuCommandBuffer cb)
+{
+    if (cb->compute == nil)
+    {
+        endEncoder(cb);
+        cb->compute = [cb->commandBuffer computeCommandEncoder];
+        [cb->compute setArgumentTable:cb->pool.arguments];
+        startedEncoder(cb);
+    }
+    return cb->compute;
+}
+
+static id<MTL4RenderCommandEncoder> renderEncoder(GpuCommandBuffer cb, MTL4RenderPassDescriptor* descriptor)
+{
+    endEncoder(cb);
+    cb->render = [cb->commandBuffer renderCommandEncoderWithDescriptor:descriptor];
+    [cb->render setArgumentTable:cb->pool.arguments atStages:MTLRenderStageVertex | MTLRenderStageMesh | MTLRenderStageFragment];
+    [cb->render setFrontFacingWinding:MTLWindingCounterClockwise];
+    startedEncoder(cb);
+    return cb->render;
+}
+
+static constexpr MTL4VisibilityOptions visible = MTL4VisibilityOptionDevice;
+
+// What comes later in `after` waits for all so far in `before`. That takes up to three of Metal's: for what comes
+// in other encoders, and in this one for what was in others and in it.
+static void wait(GpuCommandBuffer cb, MTLStages before, MTLStages after, MTL4VisibilityOptions visibility = visible)
+{
+    if (cb->targetSize.x != 0)
+    {
+        // Pixels can't be waited for in a pass.
+        constexpr MTLStages geometry = MTLStageVertex | MTLStageObject | MTLStageMesh;
+        if (cb->render != nil && (before & geometry) && (after & (geometry | MTLStageFragment)))
+        {
+            [cb->render barrierAfterEncoderStages:before & geometry beforeEncoderStages:after & (geometry | MTLStageFragment) visibilityOptions:visibility];
+        }
+        return;
+    }
+    const id<MTL4CommandEncoder> encoder = openEncoder(cb) != nil ? openEncoder(cb) : computeEncoder(cb);
+    [encoder barrierAfterStages:before beforeQueueStages:after visibilityOptions:visibility];
+    const MTLStages own = cb->compute != nil ? after & computeStages : 0;
+    if (own != 0)
+    {
+        [encoder barrierAfterQueueStages:before beforeStages:own visibilityOptions:visibility];
+        if (before & computeStages)
+        {
+            [encoder barrierAfterEncoderStages:before & computeStages beforeEncoderStages:own visibilityOptions:visibility];
+        }
+    }
+}
+
+// Before every command that uses memory, which it does in `stages`. With NGAPI_FULL_BARRIERS it then waits for all
+// that came before it on the queue, to find out whether the app lacks a barrier (docs/synchronization.md). Not draws.
+static void beforeWork(GpuCommandBuffer cb, MTLStages stages)
+{
+    for (size_t i = 0; i < std::size(stageList); i++)
+    {
+        if (stages & stageList[i])
+        {
+            cb->passedOn[i] = 0;
+        }
+    }
+    if (cb->device->metalDevice->fullBarriers && cb->targetSize.x == 0)
+    {
+        wait(cb, everyStage, everyStage, MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias);
+    }
+}
+
+// Takes back what the queue's submissions that are done used, and returns their pools (recycleCommandPools). With
+// submitMutex held.
+static std::vector<CommandPool> takeFinished(MetalDevice* metalDevice, DeviceQueue* queue)
+{
+    std::vector<CommandPool> pools;
+    if (metalDevice->loss->lost)
+    {
+        return pools; // which are left alone
+    }
+    const uint64_t done = queue->progress.signaledValue;
+    while (!queue->inUse.empty() && queue->inUse.front().until <= done)
+    {
+        queue->inUse.front().pool.heaps.clear(); // already here, so that no other thread sees them in use
+        pools.push_back(std::move(queue->inUse.front().pool));
+        queue->inUse.pop_front();
+    }
+    return pools;
+}
+
+// For all queues, to use it again.
+static void takeBackFinished(MetalDevice* metalDevice)
+{
+    for (DeviceQueue& queue : metalDevice->queues)
+    {
+        std::vector<CommandPool> pools;
+        {
+            std::lock_guard lock(metalDevice->submitMutex);
+            pools = takeFinished(metalDevice, &queue);
+        }
+        recycleCommandPools(metalDevice, &queue, std::move(pools));
+    }
+}
+
+// Whether a command buffer uses the texture heap that the GPU isn't done with, or hasn't got yet; says so if one
+// does. Other memory stays in its pool when it is freed, but a heap is gone then. A lost device does nothing any more.
+static bool isHeapInUse(MetalDevice* metalDevice, uint64_t address)
+{
+    takeBackFinished(metalDevice);
+    std::string name;
+    {
+        std::shared_lock lock(metalDevice->allocationsMutex);
+        const auto heap = metalDevice->liveDescriptors.find(address);
+        if (metalDevice->loss->lost || heap == metalDevice->liveDescriptors.end() || heap->second.use_count() == 1)
+        {
+            return false;
+        }
+        name = heap->second->name;
+    }
+    report("gpuFree does nothing: the GPU isn't done with a command buffer that uses the texture heap%s", name.empty() ? "" : (" \"" + name + "\"").c_str());
+    return true;
+}
+
+// Waits on the CPU until the event is there, for up to `timeout` nanoseconds. Not for a lost device, which may never get
+// it there.
+static bool waitForEvent(MetalDevice* metalDevice, id<MTLSharedEvent> event, uint64_t value, uint64_t timeout = UINT64_MAX)
+{
+    const auto start = std::chrono::steady_clock::now();
+    while (event.signaledValue < value)
+    {
+        const uint64_t waited = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
+        if (metalDevice->loss->lost || waited >= timeout)
+        {
+            return false;
+        }
+        [event waitUntilSignaledValue:value timeoutMS:std::clamp<uint64_t>((timeout - waited) / 1000000, 1, 100)];
+    }
+    return true;
+}
+
+// Waits for everything on every queue.
+static void waitForDevice(MetalDevice* metalDevice)
+{
+    for (DeviceQueue& queue : metalDevice->queues)
+    {
+        uint64_t submitted = 0;
+        {
+            std::lock_guard lock(metalDevice->submitMutex);
+            submitted = queue.submitted;
+        }
+        waitForEvent(metalDevice, queue.progress, submitted);
+    }
+    takeBackFinished(metalDevice);
+}
+
+// What comes after the last command: gpuWriteTimestamp's times are written where they go.
+static void endRecording(GpuCommandBuffer cb)
+{
+    endEncoder(cb);
+    for (uint32_t i = 0; i < cb->timestamps.size(); i++)
+    {
+        [cb->commandBuffer resolveCounterHeap:cb->pool.timestamps[i / timestampsPerHeap]
+                                    withRange:NSMakeRange(i % timestampsPerHeap, 1)
+                                   intoBuffer:MTL4BufferRangeMake(reinterpret_cast<uint64_t>(cb->timestamps[i]), sizeof(uint64_t))
+                                    waitFence:nil
+                                  updateFence:nil];
+    }
+    [cb->commandBuffer endCommandBuffer];
+}
+
+RESULT gpuSubmit(GpuQueue gpuQueue, Span<GpuCommandBuffer> commandBuffers, GpuSemaphore semaphore, uint64_t value)
+{
+    NGAPI_PROFILE("gpu.submit");
+    MetalDevice* metalDevice = gpuQueue->device->metalDevice;
+    DeviceQueue* queue = gpuQueue->queue;
+    @autoreleasepool
+    {
+        const bool otherKind = std::any_of(commandBuffers.begin(), commandBuffers.end(), [&](GpuCommandBuffer cb)
+                                           { return cb->kind != gpuQueue->kind; });
+        std::vector<id<MTL4CommandBuffer>> metalBuffers;
+        std::vector<CommandPool> pools;
+        for (GpuCommandBuffer cb : commandBuffers)
+        {
+            endRecording(cb);
+            if (otherKind)
+            {
+                recycleCommandPools(metalDevice, cb->queue, { std::move(cb->pool) });
+            }
+            else
+            {
+                metalBuffers.push_back(cb->commandBuffer);
+                pools.push_back(std::move(cb->pool));
+            }
+            delete cb; // the pool lives until the submission is done
+        }
+        if (otherKind)
+        {
+            report("work not submitted: a command buffer was started on another kind of queue");
+            return RESULT_FAILURE;
+        }
+
+        MTL4CommitOptions* options = [MTL4CommitOptions new];
+        const std::shared_ptr<Loss> loss = metalDevice->loss;
+        [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+            if (feedback.error != nil)
+            {
+                std::lock_guard lock(loss->mutex);
+                if (loss->why.empty())
+                {
+                    loss->why = why(feedback.error);
+                }
+                loss->lost = true;
+            }
+        }];
+
+        std::vector<CommandPool> finished;
+        {
+            std::lock_guard lock(metalDevice->submitMutex);
+            finished = takeFinished(metalDevice, queue);
+            const uint64_t progress = queue->submitted + 1;
+            for (CommandPool& pool : pools)
+            {
+                queue->inUse.push_back({ progress, std::move(pool) });
+            }
+            if (!loss->lost)
+            {
+                for (const DeviceQueue::Wait& wait : queue->waits)
+                {
+                    [queue->queue waitForEvent:wait.event value:wait.value];
+                }
+                queue->waits.clear();
+                if (!metalBuffers.empty())
+                {
+                    [queue->queue commit:metalBuffers.data() count:metalBuffers.size() options:options];
+                }
+                // Who waits for the semaphore has to find the work done (takeFinished), so `progress` comes before it.
+                [queue->queue signalEvent:queue->progress value:progress];
+                [queue->queue signalEvent:semaphore->event value:value];
+                queue->submitted = progress;
+                semaphore->submitted = std::max(semaphore->submitted, value);
+            }
+        }
+        recycleCommandPools(metalDevice, queue, std::move(finished));
+        if (loss->lost)
+        {
+            reportLost(metalDevice);
+            return RESULT_FAILURE;
+        }
+        return RESULT_SUCCESS;
+    }
+}
+
+GpuSemaphore gpuCreateSemaphore(GpuDevice device, uint64_t initValue)
+{
+    const id<MTLSharedEvent> event = [device->metalDevice->device newSharedEvent];
+    if (event == nil)
+    {
+        report("can't create a semaphore: there is no memory left");
+        return nullptr;
+    }
+    event.signaledValue = initValue;
+    return new GpuSemaphore_T{ event, device, initValue };
+}
+
+RESULT gpuWaitSemaphore(GpuSemaphore sema, uint64_t value, uint64_t timeout)
+{
+    NGAPI_PROFILE("gpu.wait");
+    MetalDevice* metalDevice = sema->device->metalDevice;
+    @autoreleasepool
+    {
+        const bool there = waitForEvent(metalDevice, sema->event, value, timeout);
+        if (there)
+        {
+            takeBackFinished(metalDevice); // as something is done
+        }
+        if (metalDevice->loss->lost)
+        {
+            reportLost(metalDevice); // so what it waited for isn't there
+            return RESULT_FAILURE;
+        }
+        return there ? RESULT_SUCCESS : RESULT_FAILURE;
+    }
+}
+
+RESULT gpuWaitSemaphore(GpuQueue queue, GpuSemaphore sema, uint64_t value)
+{
+    std::lock_guard lock(sema->device->metalDevice->submitMutex);
+    // Waiting for what is still to be submitted would work between two queues, but where
+    // both are the same one it would never end.
+    if (sema->submitted < value)
+    {
+        report("the queue doesn't wait: nothing submitted so far gets the semaphore to %llu, only to %llu",
+               static_cast<unsigned long long>(value), static_cast<unsigned long long>(sema->submitted));
+        return RESULT_FAILURE;
+    }
+    queue->queue->waits.push_back({ sema->event, value });
+    return RESULT_SUCCESS;
+}
+
+void gpuDestroySemaphore(GpuSemaphore sema)
+{
+    MetalDevice* metalDevice = sema->device->metalDevice;
+    {
+        std::lock_guard lock(metalDevice->submitMutex);
+        for (DeviceQueue& queue : metalDevice->queues)
+        {
+            // Of a queue that nothing was submitted to since.
+            std::erase_if(queue.waits, [&](const DeviceQueue::Wait& wait)
+                          { return wait.event == sema->event; });
+        }
+    }
+    delete sema;
+}
+
+void gpuMemCpy(GpuCommandBuffer cb, void* destGpu, void* srcGpu, uint64_t size)
+{
+    if (!outsideRenderPass(cb, "gpuMemCpy") || size == 0)
+    {
+        return;
+    }
+    MetalDevice* metalDevice = cb->device->metalDevice;
+    const Allocation src = metalDevice->findAllocation(srcGpu);
+    const Allocation dst = metalDevice->findAllocation(destGpu);
+    if (src.buffer == nil || dst.buffer == nil)
+    {
+        report("gpuMemCpy does nothing: that isn't a GPU pointer from gpuMalloc");
+        return;
+    }
+    @autoreleasepool
+    {
+        beforeWork(cb, MTLStageBlit);
+        [computeEncoder(cb) copyFromBuffer:src.buffer
+                              sourceOffset:reinterpret_cast<uint64_t>(srcGpu) - src.address
+                                  toBuffer:dst.buffer
+                         destinationOffset:reinterpret_cast<uint64_t>(destGpu) - dst.address
+                                      size:size];
+    }
+}
+
+// Whether the command buffer's queue can copy the texture; says so if not. As with Vulkan, whose other queues can't.
+static bool copiesOn(GpuCommandBuffer cb, GpuTexture texture, void* ptrGpu)
+{
+    if (cb->kind == QUEUE_GRAPHICS)
+    {
+        return true;
+    }
+    if (texture->swapchain || isDepth(texture->desc.format))
+    {
+        report("texture not copied: only the graphics queue can copy %s", texture->swapchain ? "swapchain images" : "depth");
+        return false;
+    }
+    if (reinterpret_cast<uintptr_t>(ptrGpu) % 4 != 0)
+    {
+        report("texture not copied: except on the graphics queue, the memory has to start at a multiple of 4 bytes");
+        return false;
+    }
+    return true;
+}
+
+static void copyTexture(GpuCommandBuffer cb, void* ptrGpu, GpuTexture texture, GpuTextureRegion region, const GpuTextureLayout& layout, bool toTexture)
+{
+    if (!outsideRenderPass(cb, toTexture ? "gpuCopyToTexture" : "gpuCopyFromTexture"))
+    {
+        return;
+    }
+    const GpuTextureDesc& desc = texture->desc;
+    const FormatInfo& format = formatInfo(desc.format);
+    if (!completeRegion(desc, &region))
+    {
+        const uint3 size = gpuMipDimensions(desc.dimensions, region.mip);
+        report("texture not copied: the region isn't inside the texture (mip %u of %u is %u x %u x %u, in %u layers)",
+               region.mip, desc.mipCount, size.x, size.y, size.z, desc.layerCount);
+        return;
+    }
+    const uint32_t row = blockCount(region.size.x, format) * format.blockBytes;
+    const uint32_t rowPitch = layout.rowPitch != 0 ? layout.rowPitch : row;
+    const uint32_t slice = blockCount(region.size.y, format) * rowPitch;
+    const uint32_t slicePitch = layout.slicePitch != 0 ? layout.slicePitch : slice;
+    if (rowPitch < row || rowPitch % format.blockBytes != 0 || slicePitch < slice || slicePitch % rowPitch != 0)
+    {
+        report("texture not copied: with this region and format, rowPitch must be a multiple of %u bytes, at least %u, and slicePitch a multiple of rowPitch, at least %u",
+               format.blockBytes, row, slice);
+        return;
+    }
+    if (!copiesOn(cb, texture, ptrGpu))
+    {
+        return;
+    }
+    const Allocation memory = cb->device->metalDevice->findAllocation(ptrGpu);
+    if (memory.buffer == nil)
+    {
+        report("texture not copied: that isn't a GPU pointer from gpuMalloc");
+        return;
+    }
+    @autoreleasepool
+    {
+        beforeWork(cb, MTLStageBlit);
+        const id<MTL4ComputeCommandEncoder> encoder = computeEncoder(cb);
+        const MTLOrigin origin = { region.offset.x, region.offset.y, region.offset.z };
+        const MTLSize size = { region.size.x, region.size.y, region.size.z };
+        const MTLBlitOption options = hasStencil(desc.format) ? MTLBlitOptionDepthFromDepthStencil : MTLBlitOptionNone;
+        for (uint32_t i = 0; i < region.layerCount; i++)
+        {
+            const uint64_t offset = reinterpret_cast<uint64_t>(ptrGpu) - memory.address + uint64_t(i) * slicePitch;
+            if (toTexture)
+            {
+                [encoder copyFromBuffer:memory.buffer
+                           sourceOffset:offset
+                      sourceBytesPerRow:rowPitch
+                    sourceBytesPerImage:slicePitch
+                             sourceSize:size
+                              toTexture:texture->texture
+                       destinationSlice:region.baseLayer + i
+                       destinationLevel:region.mip
+                      destinationOrigin:origin
+                                options:options];
+            }
+            else
+            {
+                [encoder copyFromTexture:texture->texture
+                             sourceSlice:region.baseLayer + i
+                             sourceLevel:region.mip
+                            sourceOrigin:origin
+                              sourceSize:size
+                                toBuffer:memory.buffer
+                       destinationOffset:offset
+                  destinationBytesPerRow:rowPitch
+                destinationBytesPerImage:slicePitch
+                                 options:options];
+            }
+        }
+    }
+}
+
+void gpuCopyToTexture(GpuCommandBuffer cb, void* srcGpu, GpuTexture texture, GpuTextureRegion region, GpuTextureLayout layout)
+{
+    copyTexture(cb, srcGpu, texture, region, layout, true);
+}
+
+void gpuCopyFromTexture(GpuCommandBuffer cb, void* destGpu, GpuTexture texture, GpuTextureRegion region, GpuTextureLayout layout)
+{
+    copyTexture(cb, destGpu, texture, region, layout, false);
+}
+
+static void setTarget(MTLRenderPassAttachmentDescriptor* attachment, const GpuTextureSlice& slice, LOAD_OP loadOp, STORE_OP storeOp)
+{
+    const bool has3D = slice.texture->desc.type == TEXTURE_3D;
+    attachment.texture = slice.texture->texture;
+    attachment.level = slice.mip;
+    attachment.slice = has3D ? 0 : slice.layer;
+    attachment.depthPlane = has3D ? slice.layer : 0;
+    attachment.loadAction = loadOp == LOAD_OP_LOAD ? MTLLoadActionLoad : loadOp == LOAD_OP_CLEAR ? MTLLoadActionClear
+                                                                                                 : MTLLoadActionDontCare;
+    attachment.storeAction = storeOp == STORE_OP_STORE ? MTLStoreActionStore : MTLStoreActionDontCare;
+}
+
+// A render pass of the library's own, which draws one triangle over `scissor` of a target. It can set the stencil too.
+static void drawOver(GpuCommandBuffer cb, const GpuTextureSlice& to, const MTLScissorRect& scissor, NSString* pixelName, std::optional<uint8_t> stencil = std::nullopt)
+{
+    const GpuTextureDesc& desc = to.texture->desc;
+    const uint3 size = gpuMipDimensions(desc.dimensions, to.mip);
+    const bool all = scissor.x == 0 && scissor.y == 0 && scissor.width == size.x && scissor.height == size.y;
+    const id<MTLRenderPipelineState> pipeline = ownDraw(cb->device->metalDevice, @"cover", pixelName, desc.format, desc.sampleCount);
+    if (pipeline == nil)
+    {
+        return;
+    }
+    MTL4RenderPassDescriptor* pass = [MTL4RenderPassDescriptor new];
+    if (isDepth(desc.format))
+    {
+        setTarget(pass.depthAttachment, to, all ? LOAD_OP_DONT_CARE : LOAD_OP_LOAD, STORE_OP_STORE);
+        if (hasStencil(desc.format))
+        {
+            setTarget(pass.stencilAttachment, to, LOAD_OP_LOAD, STORE_OP_STORE);
+        }
+    }
+    else
+    {
+        setTarget(pass.colorAttachments[0], to, all ? LOAD_OP_DONT_CARE : LOAD_OP_LOAD, STORE_OP_STORE);
+    }
+    const id<MTL4RenderCommandEncoder> encoder = renderEncoder(cb, pass);
+    [encoder setRenderPipelineState:pipeline];
+    [encoder setScissorRect:scissor];
+    if (isDepth(desc.format))
+    {
+        const Stencil replace = { .test = OP_ALWAYS, .passOp = OP_REPLACE };
+        const GpuDepthStencilDesc writeAll = { .depthMode = DEPTH_WRITE, .stencilTest = stencil.has_value(), .stencilFront = replace, .stencilBack = replace };
+        [encoder setDepthStencilState:depthStencilState(cb->device->metalDevice, writeAll, true, hasStencil(desc.format))];
+        [encoder setStencilReferenceValue:stencil.value_or(0)];
+    }
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+}
+
+void gpuBlitTexture(GpuCommandBuffer cb, GpuTexture destTexture, GpuTexture srcTexture, GpuTextureRegion destRegion, GpuTextureRegion srcRegion, FILTER filter)
+{
+    if (!runsOn(cb, QUEUE_GRAPHICS, "gpuBlitTexture") || !outsideRenderPass(cb, "gpuBlitTexture"))
+    {
+        return;
+    }
+    MetalDevice* metalDevice = cb->device->metalDevice;
+    const GpuTextureDesc& src = srcTexture->desc;
+    const GpuTextureDesc& dest = destTexture->desc;
+    const uint32_t srcFeatures = formatFeatures(metalDevice, src.format);
+    if (!(srcFeatures & FEATURE_READ) || !(formatFeatures(metalDevice, dest.format) & (FEATURE_DRAW | FEATURE_DEPTH)) ||
+        isSignedInteger(src.format) != isSignedInteger(dest.format) || isUnsignedInteger(src.format) != isUnsignedInteger(dest.format))
+    {
+        report("texture not blitted: the device can't blit from %s to %s", formatInfo(src.format).name, formatInfo(dest.format).name);
+        return;
+    }
+    if (src.format != dest.format && (isDepth(src.format) || isDepth(dest.format)))
+    {
+        report("texture not blitted: depth can only be blitted to the same format, not from %s to %s", formatInfo(src.format).name, formatInfo(dest.format).name);
+        return;
+    }
+
+    // Left out, the layers are as many as both have.
+    const bool matchLayers = srcRegion.layerCount == ALL_LAYERS || destRegion.layerCount == ALL_LAYERS;
+    if (!completeRegion(src, &srcRegion) || !completeRegion(dest, &destRegion))
+    {
+        report("texture not blitted: a region isn't inside its texture");
+        return;
+    }
+    if (matchLayers)
+    {
+        srcRegion.layerCount = destRegion.layerCount = std::min(srcRegion.layerCount, destRegion.layerCount);
+    }
+
+    @autoreleasepool
+    {
+        beforeWork(cb, MTLStageBlit | MTLStageFragment);
+        const bool sameSize = srcRegion.size.x == destRegion.size.x && srcRegion.size.y == destRegion.size.y && srcRegion.size.z == destRegion.size.z;
+        if (sameSize && src.format == dest.format && !hasStencil(src.format))
+        {
+            // Nothing to scale or convert
+            const id<MTL4ComputeCommandEncoder> encoder = computeEncoder(cb);
+            for (uint32_t i = 0; i < destRegion.layerCount; i++)
+            {
+                [encoder copyFromTexture:srcTexture->texture
+                             sourceSlice:srcRegion.baseLayer + i
+                             sourceLevel:srcRegion.mip
+                            sourceOrigin:{ srcRegion.offset.x, srcRegion.offset.y, srcRegion.offset.z }
+                              sourceSize:{ srcRegion.size.x, srcRegion.size.y, srcRegion.size.z }
+                               toTexture:destTexture->texture
+                        destinationSlice:destRegion.baseLayer + i
+                        destinationLevel:destRegion.mip
+                       destinationOrigin:{ destRegion.offset.x, destRegion.offset.y, destRegion.offset.z }];
+            }
+            return;
+        }
+
+        const bool from3D = src.type == TEXTURE_3D;
+        const bool to3D = dest.type == TEXTURE_3D;
+        const id<MTLTexture> view = viewOf(srcTexture, { .type = from3D ? TEXTURE_3D : TEXTURE_2D_ARRAY,
+                                                         .format = src.format,
+                                                         .baseMip = srcRegion.mip,
+                                                         .mipCount = 1,
+                                                         .baseLayer = 0,
+                                                         .layerCount = src.layerCount });
+        if (view == nil)
+        {
+            report("texture not blitted: there is no memory left");
+            return;
+        }
+        const char* kind = isDepth(src.format) ? "Depth" : isSignedInteger(src.format) ? "Int" : isUnsignedInteger(src.format) ? "Uint" : "Float";
+        NSString* pixelName = [NSString stringWithFormat:@"blit%s%s", kind, from3D ? "3D" : "2D"];
+        const uint3 whole = gpuMipDimensions(src.dimensions, srcRegion.mip);
+        const uint32_t count = to3D ? destRegion.size.z : destRegion.layerCount;
+        for (uint32_t i = 0; i < count; i++)
+        {
+            struct // Blit, in ownShaders
+            {
+                MTLResourceID from;
+                uint32_t layer, linear;
+                float2 destOffset, scale, offset, size, whole;
+                float z, depth;
+            } blit = {};
+            const float slices = static_cast<float>(srcRegion.size.z) / static_cast<float>(destRegion.size.z);
+            const float z = static_cast<float>(srcRegion.offset.z) + ((to3D ? static_cast<float>(i) : 0.0f) + 0.5f) * slices;
+            blit.from = view.gpuResourceID;
+            blit.layer = from3D ? std::min(static_cast<uint32_t>(z), srcRegion.offset.z + srcRegion.size.z - 1) : srcRegion.baseLayer + (to3D ? 0 : i);
+            blit.linear = filter == FILTER_LINEAR && (srcFeatures & FEATURE_FILTER);
+            blit.destOffset = { static_cast<float>(destRegion.offset.x), static_cast<float>(destRegion.offset.y) };
+            blit.scale = { static_cast<float>(srcRegion.size.x) / static_cast<float>(destRegion.size.x), static_cast<float>(srcRegion.size.y) / static_cast<float>(destRegion.size.y) };
+            blit.offset = { static_cast<float>(srcRegion.offset.x), static_cast<float>(srcRegion.offset.y) };
+            blit.size = { static_cast<float>(srcRegion.size.x), static_cast<float>(srcRegion.size.y) };
+            blit.whole = { static_cast<float>(whole.x), static_cast<float>(whole.y) };
+            blit.z = z;
+            blit.depth = static_cast<float>(whole.z);
+            if (!tellShader(cb, blit))
+            {
+                return;
+            }
+            const uint16_t layer = static_cast<uint16_t>(to3D ? destRegion.offset.z + i : destRegion.baseLayer + i);
+            drawOver(cb, { destTexture, destRegion.mip, layer }, { destRegion.offset.x, destRegion.offset.y, destRegion.size.x, destRegion.size.y }, pixelName);
+        }
+    }
 }
 
 void gpuSetActiveTextureHeapPtr(GpuCommandBuffer cb, void* ptrGpu)
 {
-    cb->activeTextureHeapGpu = ptrGpu;
+    if (!runsOn(cb, QUEUE_COMPUTE, "gpuSetActiveTextureHeapPtr"))
+    {
+        return;
+    }
+    MetalDevice* metalDevice = cb->device->metalDevice;
+    const Allocation alloc = metalDevice->findAllocation(ptrGpu);
+    if (!alloc.descriptors)
+    {
+        report("gpuSetActiveTextureHeapPtr does nothing: that isn't a device address in MEMORY_DESCRIPTOR");
+        return;
+    }
+    // Any entry would do for Metal. This is so that what works here does elsewhere.
+    constexpr uint64_t alignment = 64;
+    if (reinterpret_cast<uint64_t>(ptrGpu) % alignment != 0)
+    {
+        report("gpuSetActiveTextureHeapPtr does nothing: the heap has to start at a multiple of %llu bytes", static_cast<unsigned long long>(alignment));
+        return;
+    }
+    {
+        std::shared_lock lock(metalDevice->allocationsMutex);
+        const auto heap = metalDevice->liveDescriptors.find(alloc.address);
+        if (heap != metalDevice->liveDescriptors.end() && std::find(cb->pool.heaps.begin(), cb->pool.heaps.end(), heap->second) == cb->pool.heaps.end())
+        {
+            cb->pool.heaps.push_back(heap->second);
+        }
+    }
+    uint64_t address = 0;
+    if (auto heaps = static_cast<uint64_t*>(tell(cb, 2 * sizeof(uint64_t), &address)))
+    {
+        heaps[0] = reinterpret_cast<uint64_t>(ptrGpu);
+        heaps[1] = metalDevice->samplerHeapAddress;
+        cb->heaps = address;
+        [cb->pool.arguments setAddress:address atIndex:0];
+    }
 }
 
-// ---------------------------------------------------------------------------
-// Dispatch
-// ---------------------------------------------------------------------------
-//
-// Slang's MSL output wraps entry-point parameters in
-//   `device EntryPointParams_N* entryPointParams_N [[buffer(N)]]`
-// (after the address-space patch applied at build time). We pass the 8-byte
-// GPU address of the user struct and let the shader dereference it.
-//
-// For textured compute shaders, we also build Tier-2 argument buffers for
-// textureHeap[], rwTextureHeap[], and ngapiSamplerHeap[] and bind them at
-// the buffer indices discovered via reflection at pipeline creation.
-
-// Tier-2 texture argument buffers built from the descriptor heap at heapGpu,
-// plus the textures that must be declared resident alongside them. Shared by
-// gpuDispatch (compute encoder) and the draw path (render encoder) — only the
-// bind/useResource calls differ per encoder type.
-struct HeapArgBufs
+static MTLStages metalStages(STAGE stage)
 {
-    bool heapResolved = false;               // heapGpu found in a CPU-visible allocation
-    id<MTLBuffer> tex = nil;                 // sampled-texture arg buffer (or nil)
-    id<MTLBuffer> rw  = nil;                 // storage-texture arg buffer (or nil)
-    std::vector<id<MTLTexture>> texResident; // need useResource(Read)
-    std::vector<id<MTLTexture>> rwResident;  // need useResource(Read|Write)
-};
+    switch (stage)
+    {
+    case STAGE_TRANSFER:
+        return MTLStageBlit | MTLStageFragment; // blits can be draws
+    case STAGE_COMPUTE:
+        return MTLStageDispatch;
+    case STAGE_RASTER_COLOR_OUT:
+    case STAGE_PIXEL_SHADER:
+        return MTLStageFragment; // depth too
+    case STAGE_VERTEX_SHADER:
+        return MTLStageVertex;
+    case STAGE_ACCELERATION_STRUCTURE_BUILD:
+        return MTLStageAccelerationStructure | MTLStageDispatch | MTLStageBlit; // see gpuBuildAccelerationStructures
+    case STAGE_TASK_SHADER:
+        return MTLStageObject;
+    case STAGE_MESH_SHADER:
+        return MTLStageMesh;
+    default:
+        return everyStage;
+    }
+}
 
-static HeapArgBufs buildHeapArgBuffers(MetalDevice* md, void* heapGpu, bool wantTex, bool wantRw)
+// What a barrier waits for or holds up. Everything, having said so, if the command buffer's queue has no such stage.
+static MTLStages stagesFor(GpuCommandBuffer cb, STAGE stage, const char* function)
 {
-    HeapArgBufs out;
-    uint64_t heapGpuAddr = reinterpret_cast<uint64_t>(heapGpu);
+    const bool has = cb->kind == QUEUE_GRAPHICS || stage == STAGE_TRANSFER ||
+                     (cb->kind == QUEUE_COMPUTE && (stage == STAGE_COMPUTE || stage == STAGE_ACCELERATION_STRUCTURE_BUILD));
+    if (!has)
+    {
+        report("%s: a %s queue has no such stage. To wait for another queue, use gpuWaitSemaphore", function, cb->kind == QUEUE_COMPUTE ? "compute" : "transfer");
+        return everyStage;
+    }
+    return metalStages(stage);
+}
 
-    // Find the CPU-accessible allocation that backs the texture heap. Copy it
-    // by value — the pointer would dangle if another thread reallocs the
-    // allocation vector before we read cpuPtr/gpuAddr/size below.
-    MetalAllocation heapAlloc;
-    if (!md->findByGpuValue(heapGpuAddr, heapAlloc) || !heapAlloc.cpuPtr)
-        return out;
-    out.heapResolved = true;
+static void recordBarrier(GpuCommandBuffer cb, MTLStages before, MTLStages after, HAZARD_FLAGS hazards)
+{
+    if (hazards & HAZARD_DRAW_ARGUMENTS)
+    {
+        after |= MTLStageVertex | MTLStageObject | MTLStageMesh | MTLStageDispatch;
+    }
+    if (hazards & HAZARD_DESCRIPTORS)
+    {
+        after |= shaderStages;
+    }
+    if (hazards & HAZARD_DEPTH_STENCIL)
+    {
+        after |= MTLStageFragment;
+    }
+    if (hazards & HAZARD_ACCELERATION_STRUCTURE)
+    {
+        after |= MTLStageAccelerationStructure | shaderStages;
+    }
 
-    size_t offset = (size_t)(heapGpuAddr - heapAlloc.gpuAddr);
-    const auto* descs = reinterpret_cast<const GpuTextureDescriptor*>(
-        static_cast<const uint8_t*>(heapAlloc.cpuPtr) + offset);
-    NSUInteger numDescs = (NSUInteger)((heapAlloc.size - offset) / sizeof(GpuTextureDescriptor));
+    // In Vulkan, waiting for a stage also waits for what that stage waits for, even if it then did nothing. Metal
+    // only waits for work.
+    MTLStages all = before;
+    for (size_t i = 0; i < std::size(stageList); i++)
+    {
+        all |= before & stageList[i] ? cb->passedOn[i] : 0;
+    }
+    for (size_t i = 0; i < std::size(stageList); i++)
+    {
+        cb->passedOn[i] |= after & stageList[i] ? all : 0;
+    }
+    @autoreleasepool
+    {
+        wait(cb, all, after);
+    }
+}
 
-    // The lock guards the texture registry; the heap may be a suballocation
-    // of a larger gpuMalloc page whose tail holds unrelated user data, so a
-    // slot only counts as occupied when data[0] is a live gpuCreateTexture
-    // texture.
-    std::lock_guard lock(md->allocMutex);
-    auto occupied = [&](NSUInteger k) {
-        return descs[k].data[0] && md->isLiveTexture((const void*)descs[k].data[0]);
+void gpuBarrier(GpuCommandBuffer cb, STAGE before, STAGE after, HAZARD_FLAGS hazards)
+{
+    const MTLStages waitsFor = stagesFor(cb, before, "gpuBarrier");
+    recordBarrier(cb, waitsFor, stagesFor(cb, after, "gpuBarrier"), hazards);
+}
+
+// Metal's fences could split a barrier in two, but only between encoders. So a signal is only noted, and the
+// wait is a barrier after the stages of those that make its condition true: right, if more than it asks for.
+// Nothing is written to ptrGpu, which only tells signals apart.
+void gpuSignalAfter(GpuCommandBuffer cb, STAGE before, void* ptrGpu, uint64_t value, SIGNAL signal)
+{
+    cb->signals.push_back({ stagesFor(cb, before, "gpuSignalAfter"), ptrGpu, value, signal });
+}
+
+void gpuWaitBefore(GpuCommandBuffer cb, STAGE after, void* ptrGpu, uint64_t value, OP op, HAZARD_FLAGS hazards, uint64_t mask)
+{
+    const MTLStages stages = stagesFor(cb, after, "gpuWaitBefore");
+    const auto holds = [&](uint64_t memory)
+    {
+        switch (op)
+        {
+        case OP_LESS:
+            return (memory & mask) < value;
+        case OP_EQUAL:
+            return (memory & mask) == value;
+        case OP_LESS_EQUAL:
+            return (memory & mask) <= value;
+        case OP_GREATER:
+            return (memory & mask) > value;
+        case OP_NOT_EQUAL:
+            return (memory & mask) != value;
+        case OP_GREATER_EQUAL:
+            return (memory & mask) >= value;
+        default:
+            return false;
+        }
     };
 
-    // Scan descriptors to find the highest occupied slot for each heap type.
-    NSUInteger maxSampledSlot = 0, maxStorageSlot = 0;
-    for (NSUInteger k = 0; k < numDescs; ++k)
+    // What the signals would have written, up to where that is what is waited for. All
+    // of the bits in it may be needed, but otherwise only the last signal is.
+    MTLStages before = 0;
+    uint64_t memory = 0;
+    for (const auto& signal : cb->signals)
     {
-        if (!occupied(k)) continue;
-        if (descs[k].data[1] == 0) maxSampledSlot = k + 1;
-        else                       maxStorageSlot = k + 1;
-    }
-
-    // Build the sampled-texture argument buffer.
-    if (wantTex && maxSampledSlot > 0)
-    {
-        MTLArgumentDescriptor* ad = [MTLArgumentDescriptor argumentDescriptor];
-        ad.dataType    = MTLDataTypeTexture;
-        ad.textureType = MTLTextureType2D;
-        ad.access      = MTLBindingAccessReadOnly;
-        ad.index       = 0;
-        ad.arrayLength = maxSampledSlot;
-
-        id<MTLArgumentEncoder> argEnc = [md->device newArgumentEncoderWithArguments:@[ad]];
-        id<MTLBuffer> argBuf = [md->device newBufferWithLength:argEnc.encodedLength
-                                                       options:MTLResourceStorageModeShared];
-        [argEnc setArgumentBuffer:argBuf offset:0];
-        for (NSUInteger k = 0; k < maxSampledSlot; ++k)
+        if (signal.ptrGpu != ptrGpu)
         {
-            if (occupied(k) && descs[k].data[1] == 0)
-            {
-                auto tex = (__bridge id<MTLTexture>)(void*)descs[k].data[0];
-                [argEnc setTexture:tex atIndex:k];
-                out.texResident.push_back(tex);
-            }
+            continue;
         }
-        out.tex = argBuf;
-    }
-
-    // Build the storage-texture argument buffer.
-    if (wantRw && maxStorageSlot > 0)
-    {
-        MTLArgumentDescriptor* ad = [MTLArgumentDescriptor argumentDescriptor];
-        ad.dataType    = MTLDataTypeTexture;
-        ad.textureType = MTLTextureType2D;
-        ad.access      = MTLBindingAccessReadWrite;
-        ad.index       = 0;
-        ad.arrayLength = maxStorageSlot;
-
-        id<MTLArgumentEncoder> argEnc = [md->device newArgumentEncoderWithArguments:@[ad]];
-        id<MTLBuffer> argBuf = [md->device newBufferWithLength:argEnc.encodedLength
-                                                       options:MTLResourceStorageModeShared];
-        [argEnc setArgumentBuffer:argBuf offset:0];
-        for (NSUInteger k = 0; k < maxStorageSlot; ++k)
+        switch (signal.signal)
         {
-            if (occupied(k) && descs[k].data[1] == 1)
-            {
-                auto tex = (__bridge id<MTLTexture>)(void*)descs[k].data[0];
-                [argEnc setTexture:tex atIndex:k];
-                out.rwResident.push_back(tex);
-            }
+        case SIGNAL_ATOMIC_OR:
+            before |= (signal.value & mask) != 0 ? signal.before : 0;
+            memory |= signal.value;
+            break;
+        case SIGNAL_ATOMIC_MAX:
+            before = signal.before;
+            memory = std::max(memory, signal.value);
+            break;
+        default:
+            before = signal.before;
+            memory = signal.value;
+            break;
         }
-        out.rw = argBuf;
+        if (holds(memory) && before != 0)
+        {
+            recordBarrier(cb, before, stages, hazards);
+            return;
+        }
     }
-
-    return out;
+    // The signal is in a command buffer that was submitted before this one, and a barrier
+    // after everything until now includes it.
+    recordBarrier(cb, everyStage, stages, hazards);
 }
 
-// Shared compute prologue for gpuDispatch / gpuDispatchIndirect: (re)bind the
-// pipeline PSO if the live encoder lost it (see boundComputePipeline), bind the
-// entry-point param buffer (the GPU address of the user data struct), the
-// texture/sampler heap argument buffers, and declare residency over every live
-// allocation so device-pointer indirection works. Both dispatch flavors need
-// the identical setup; only the final dispatch call differs.
-static void bindComputeState(GpuCommandBuffer cb, id<MTLComputeCommandEncoder> enc, void* dataGpu)
+void gpuWriteTimestamp(GpuCommandBuffer cb, void* ptrGpu)
 {
-    auto* md = cb->device->metalDevice;
-    auto* pl = cb->currentPipeline;
-
-    if (cb->boundComputePipeline != pl)
+    if (!runsOn(cb, QUEUE_COMPUTE, "gpuWriteTimestamp") || !outsideRenderPass(cb, "gpuWriteTimestamp"))
     {
-        [enc setComputePipelineState:pl->pso];
-        cb->boundComputePipeline = pl;
+        return;
     }
-
-    uint64_t addr = reinterpret_cast<uint64_t>(dataGpu);
-    id<MTLBuffer> paramBuf = [md->device newBufferWithBytes:&addr
-                                                     length:sizeof(addr)
-                                                    options:MTLResourceStorageModeShared];
-    [enc setBuffer:paramBuf offset:0 atIndex:pl->entryParamsIndex];
-
-    // Bind texture / sampler argument buffers when the heap pointer has been set
-    // and the pipeline uses resource arrays.
-    bool needsTexHeap = cb->activeTextureHeapGpu &&
-        (pl->textureHeapIndex   != NSUIntegerMax ||
-         pl->rwTextureHeapIndex != NSUIntegerMax ||
-         pl->samplerHeapIndex   != NSUIntegerMax);
-
-    if (needsTexHeap)
+    @autoreleasepool
     {
-        HeapArgBufs h = buildHeapArgBuffers(md, cb->activeTextureHeapGpu,
-                                            pl->textureHeapIndex   != NSUIntegerMax,
-                                            pl->rwTextureHeapIndex != NSUIntegerMax);
-        if (h.tex)
+        const size_t heap = cb->timestamps.size() / timestampsPerHeap;
+        if (heap == cb->pool.timestamps.size())
         {
-            for (id<MTLTexture> t : h.texResident)
-                [enc useResource:t usage:MTLResourceUsageRead];
-            [enc setBuffer:h.tex offset:0 atIndex:pl->textureHeapIndex];
-            [enc useResource:h.tex usage:MTLResourceUsageRead];
+            MTL4CounterHeapDescriptor* descriptor = [MTL4CounterHeapDescriptor new];
+            descriptor.type = MTL4CounterHeapTypeTimestamp;
+            descriptor.count = timestampsPerHeap;
+            NSError* error = nil;
+            const id<MTL4CounterHeap> created = [cb->device->metalDevice->device newCounterHeapWithDescriptor:descriptor error:&error];
+            if (created == nil)
+            {
+                report("gpuWriteTimestamp does nothing: %s", why(error).c_str());
+                return;
+            }
+            cb->pool.timestamps.push_back(created);
         }
-        if (h.rw)
-        {
-            for (id<MTLTexture> t : h.rwResident)
-                [enc useResource:t usage:MTLResourceUsageRead | MTLResourceUsageWrite];
-            [enc setBuffer:h.rw offset:0 atIndex:pl->rwTextureHeapIndex];
-            [enc useResource:h.rw usage:MTLResourceUsageRead];
-        }
-
-        // Bind the pre-built sampler argument buffer.
-        if (h.heapResolved && pl->samplerHeapIndex != NSUIntegerMax && pl->samplerArgBuf)
-        {
-            [enc setBuffer:pl->samplerArgBuf offset:0 atIndex:pl->samplerHeapIndex];
-            [enc useResource:pl->samplerArgBuf usage:MTLResourceUsageRead];
-        }
+        endEncoder(cb);
+        [cb->commandBuffer writeTimestampIntoHeap:cb->pool.timestamps[heap] atIndex:cb->timestamps.size() % timestampsPerHeap];
+        cb->timestamps.push_back(ptrGpu); // see endRecording
     }
+}
 
-    // Declare all live GPU allocations so the GPU can access them via device
-    // pointer indirection. (An MTLHeap would be more efficient.)
+// Metal's markers have no colours.
+void gpuBeginMarker(GpuCommandBuffer cb, const char* name, float3)
+{
+    @autoreleasepool
     {
-        std::lock_guard lock(md->allocMutex);
-        for (auto& a : md->allocations)
-            [enc useResource:a.buffer usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+        NSString* marker = [NSString stringWithUTF8String:name != nullptr ? name : ""] ?: @"";
+        cb->markers.push_back(marker);
+        [openEncoder(cb) pushDebugGroup:marker];
     }
-    [enc useResource:paramBuf usage:MTLResourceUsageRead];
+}
+
+void gpuEndMarker(GpuCommandBuffer cb)
+{
+    if (!cb->markers.empty())
+    {
+        cb->markers.pop_back();
+        [openEncoder(cb) popDebugGroup];
+    }
+}
+
+void gpuInsertMarker(GpuCommandBuffer cb, const char* name, float3)
+{
+    @autoreleasepool
+    {
+        [openEncoder(cb) insertDebugSignpost:[NSString stringWithUTF8String:name != nullptr ? name : ""] ?: @""];
+    }
+}
+
+void gpuSetPipeline(GpuCommandBuffer cb, GpuPipeline pipeline)
+{
+    if (!runsOn(cb, pipeline->compute != nil ? QUEUE_COMPUTE : QUEUE_GRAPHICS, "gpuSetPipeline"))
+    {
+        return;
+    }
+    (pipeline->compute != nil ? cb->computePipeline : cb->graphicsPipeline) = pipeline;
+    cb->stateChanged = true;
+}
+
+void gpuSetDepthStencilState(GpuCommandBuffer cb, GpuDepthStencilState state)
+{
+    if (!runsOn(cb, QUEUE_GRAPHICS, "gpuSetDepthStencilState"))
+    {
+        return;
+    }
+    cb->depthStencil = state != nullptr ? state->desc : GpuDepthStencilDesc{};
+    cb->stateChanged = true;
+}
+
+void gpuSetBlendState(GpuCommandBuffer cb, GpuBlendState state)
+{
+    if (!runsOn(cb, QUEUE_GRAPHICS, "gpuSetBlendState"))
+    {
+        return;
+    }
+    cb->blend = state != nullptr ? std::optional(state->desc) : std::nullopt;
+    cb->stateChanged = true;
+}
+
+// Ready to dispatch; nil, having said why, if it can't be.
+static id<MTL4ComputeCommandEncoder> beginDispatch(GpuCommandBuffer cb, void* dataGpu, const char* function)
+{
+    if (!runsOn(cb, QUEUE_COMPUTE, function) || !outsideRenderPass(cb, function))
+    {
+        return nil;
+    }
+    if (cb->computePipeline == nullptr)
+    {
+        report("%s does nothing: there is no compute pipeline set", function);
+        return nil;
+    }
+    beforeWork(cb, MTLStageDispatch);
+    const id<MTL4ComputeCommandEncoder> encoder = computeEncoder(cb);
+    if (!tellShader(cb, dataGpu))
+    {
+        return nil;
+    }
+    if (cb->stateChanged)
+    {
+        [encoder setComputePipelineState:cb->computePipeline->compute];
+        cb->stateChanged = false;
+    }
+    return encoder;
 }
 
 void gpuDispatch(GpuCommandBuffer cb, void* dataGpu, uint3 gridDimensions)
 {
-    auto  enc = cb->compute();
-    auto* pl  = cb->currentPipeline;
-    bindComputeState(cb, enc, dataGpu);
-
-    MTLSize grid        = MTLSizeMake(gridDimensions.x, gridDimensions.y, gridDimensions.z);
-    MTLSize threadgroup = MTLSizeMake(pl->threadgroupSize.x, pl->threadgroupSize.y, pl->threadgroupSize.z);
-    [enc dispatchThreadgroups:grid threadsPerThreadgroup:threadgroup];
+    @autoreleasepool
+    {
+        const id<MTL4ComputeCommandEncoder> encoder = beginDispatch(cb, dataGpu, "gpuDispatch");
+        if (encoder != nil && gridDimensions.x != 0 && gridDimensions.y != 0 && gridDimensions.z != 0)
+        {
+            [encoder dispatchThreadgroups:{ gridDimensions.x, gridDimensions.y, gridDimensions.z } threadsPerThreadgroup:cb->computePipeline->threads];
+        }
+    }
 }
 
 void gpuDispatchIndirect(GpuCommandBuffer cb, void* dataGpu, void* gridDimensionsGpu)
 {
-    auto* md  = cb->device->metalDevice;
-    auto  enc = cb->compute();
-    auto* pl  = cb->currentPipeline;
-
-    // Same prologue as gpuDispatch — without it a textured indirect dispatch
-    // would read unbound heap slots and the user data buffer would not be
-    // resident (the Vulkan reference treats direct and indirect identically).
-    bindComputeState(cb, enc, dataGpu);
-
-    uint64_t gridAddr = reinterpret_cast<uint64_t>(gridDimensionsGpu);
-    std::lock_guard lock(md->allocMutex);
-    MetalAllocation* ga = md->findByGpu(gridAddr);
-    if (ga)
-        [enc dispatchThreadgroupsWithIndirectBuffer:ga->buffer
-                              indirectBufferOffset:(NSUInteger)(gridAddr - ga->gpuAddr)
-                             threadsPerThreadgroup:MTLSizeMake(
-                                 pl->threadgroupSize.x,
-                                 pl->threadgroupSize.y,
-                                 pl->threadgroupSize.z)];
-}
-
-// ---------------------------------------------------------------------------
-// Submit
-// ---------------------------------------------------------------------------
-
-void gpuSubmit(GpuQueue /*queue*/, Span<GpuCommandBuffer> commandBuffers,
-               GpuSemaphore semaphore, uint64_t value)
-{
-    // Commit in order; only the LAST command buffer signals `value`, so the
-    // timeline reaches it when ALL submitted work has completed (command buffers
-    // on one queue complete in commit order) rather than when the first does.
-    // This matches the Vulkan backend's single trailing signal.
-    for (size_t i = 0; i < commandBuffers.size(); ++i)
+    @autoreleasepool
     {
-        GpuCommandBuffer gcb = commandBuffers[i];
-        gcb->endAll();
-        if (i + 1 == commandBuffers.size())
-            [gcb->cb encodeSignalEvent:semaphore->event value:value];
-        [gcb->cb commit];
-        delete gcb;
+        const id<MTL4ComputeCommandEncoder> encoder = beginDispatch(cb, dataGpu, "gpuDispatchIndirect");
+        if (encoder == nil)
+        {
+            return;
+        }
+        [encoder dispatchThreadgroupsWithIndirectBuffer:reinterpret_cast<uint64_t>(gridDimensionsGpu) threadsPerThreadgroup:cb->computePipeline->threads];
     }
-
-    // An empty batch still advances the timeline (Vulkan signals even with zero
-    // command buffers); there is no GPU work to order against, so signal the
-    // shared event directly.
-    if (commandBuffers.size() == 0)
-        semaphore->event.signaledValue = value;
 }
 
-// ---------------------------------------------------------------------------
-// Semaphores
-// ---------------------------------------------------------------------------
-
-GpuSemaphore gpuCreateSemaphore(GpuDevice device, uint64_t initValue)
+// Whether a render pass can draw to it; says why if not.
+static bool canDrawTo(const GpuTextureSlice& slice, USAGE_FLAGS usage)
 {
-    id<MTLSharedEvent> ev = [device->metalDevice->device newSharedEvent];
-    ev.signaledValue = initValue;
-    return new GpuSemaphore_T{ ev, device };
+    const GpuTextureDesc& desc = slice.texture->desc;
+    if (!(desc.usage & usage))
+    {
+        report("a render pass can't draw to the %s texture (%s) as %s", textureTypeNames[desc.type], formatInfo(desc.format).name,
+               usage == USAGE_COLOR_ATTACHMENT ? "a colour target: it needs USAGE_COLOR_ATTACHMENT" : "its depth target: it needs USAGE_DEPTH_STENCIL_ATTACHMENT");
+        return false;
+    }
+    // A 3D texture has fewer slices in each mip.
+    const uint32_t layers = desc.type == TEXTURE_3D ? gpuMipDimensions(desc.dimensions, slice.mip).z : desc.layerCount;
+    if (slice.mip >= desc.mipCount || slice.layer >= layers)
+    {
+        report("a render pass can't draw to layer %u of mip %u of the %s texture: it has %u mips, and %u layers there",
+               slice.layer, slice.mip, textureTypeNames[desc.type], desc.mipCount, layers);
+        return false;
+    }
+    return true;
 }
 
-void gpuWaitSemaphore(GpuSemaphore sema, uint64_t value, uint64_t timeout)
+static MTLClearColor clearColor(FORMAT format, const float4& color)
 {
-    if (sema->event.signaledValue >= value) return;
-
-    dispatch_semaphore_t dsema = dispatch_semaphore_create(0);
-    auto* listener = [[MTLSharedEventListener alloc] init];
-    [sema->event notifyListener:listener
-                        atValue:value
-                          block:^(id<MTLSharedEvent>, uint64_t) {
-        dispatch_semaphore_signal(dsema);
-    }];
-    // Honor a finite timeout (nanoseconds) like the Vulkan backend's
-    // vkWaitSemaphores; the default UINT64_MAX waits indefinitely.
-    dispatch_time_t deadline = timeout == UINT64_MAX
-        ? DISPATCH_TIME_FOREVER
-        : dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeout);
-    dispatch_semaphore_wait(dsema, deadline);
+    const auto channel = [format](float value) -> double
+    {
+        // Compared so that a NaN ends up as 0.
+        const double rounded = std::round(static_cast<double>(value));
+        if (isUnsignedInteger(format))
+        {
+            return rounded > 0 ? std::min<double>(rounded, UINT32_MAX) : 0;
+        }
+        if (isSignedInteger(format))
+        {
+            return rounded == rounded ? std::clamp<double>(rounded, INT32_MIN, INT32_MAX) : 0;
+        }
+        return value;
+    };
+    return { channel(color.x), channel(color.y), channel(color.z), channel(color.w) };
 }
 
-void gpuDestroySemaphore(GpuSemaphore sema) { delete sema; }
-
-// ---------------------------------------------------------------------------
-// Commands — blit / barrier / texture copy
-// ---------------------------------------------------------------------------
-
-void gpuMemCpy(GpuCommandBuffer cb, void* destGpu, void* srcGpu, uint64_t size)
+// Metal loads, and so clears, whole tiles, also past the end of a pass that is smaller than its target. There they keep
+// what they had, so the part that the pass covers is cleared by drawing to it before.
+static void clearParts(GpuCommandBuffer cb, const GpuRenderPassDesc& desc, MTL4RenderPassDescriptor* pass, uint2 size)
 {
-    auto* md = cb->device->metalDevice;
-    uint64_t srcAddr  = reinterpret_cast<uint64_t>(srcGpu);
-    uint64_t dstAddr  = reinterpret_cast<uint64_t>(destGpu);
-
-    std::lock_guard lock(md->allocMutex);
-    MetalAllocation* src = md->findByGpu(srcAddr);
-    MetalAllocation* dst = md->findByGpu(dstAddr);
-    if (!src || !dst) { NSLog(@"gpuMemCpy: allocation not found"); return; }
-
-    auto enc = cb->blit();
-    [enc copyFromBuffer:src->buffer
-           sourceOffset:(NSUInteger)(srcAddr - src->gpuAddr)
-               toBuffer:dst->buffer
-      destinationOffset:(NSUInteger)(dstAddr - dst->gpuAddr)
-                   size:(NSUInteger)size];
+    const auto isLarger = [&](const GpuTextureSlice& slice)
+    {
+        const uint3 own = gpuMipDimensions(slice.texture->desc.dimensions, slice.mip);
+        return own.x > size.x || own.y > size.y;
+    };
+    const MTLScissorRect part = { 0, 0, size.x, size.y };
+    bool cleared = false;
+    for (uint32_t i = 0; i < maxColorTargets; i++)
+    {
+        const GpuColorAttachment& target = desc.color[i];
+        MTLRenderPassColorAttachmentDescriptor* attachment = pass.colorAttachments[i];
+        const GpuTextureSlice slice = { target.texture, target.mip, target.layer };
+        if (attachment.texture == nil || !isLarger(slice))
+        {
+            continue;
+        }
+        const FORMAT format = target.texture->desc.format;
+        if (target.loadOp == LOAD_OP_CLEAR)
+        {
+            const MTLClearColor color = attachment.clearColor;
+            bool told = false;
+            if (isUnsignedInteger(format))
+            {
+                told = tellShader(cb, std::array{ uint32_t(color.red), uint32_t(color.green), uint32_t(color.blue), uint32_t(color.alpha) });
+            }
+            else if (isSignedInteger(format))
+            {
+                told = tellShader(cb, std::array{ int32_t(color.red), int32_t(color.green), int32_t(color.blue), int32_t(color.alpha) });
+            }
+            else
+            {
+                told = tellShader(cb, target.clearColor);
+            }
+            if (told)
+            {
+                drawOver(cb, slice, part, isUnsignedInteger(format) ? @"clearUint" : isSignedInteger(format) ? @"clearInt" : @"clearFloat");
+                cleared = true;
+            }
+        }
+        attachment.loadAction = MTLLoadActionLoad;
+    }
+    const GpuTextureSlice depth = { desc.depth.texture, desc.depth.mip, desc.depth.layer };
+    if (pass.depthAttachment.texture != nil && isLarger(depth))
+    {
+        if (desc.depth.loadOp == LOAD_OP_CLEAR && tellShader(cb, desc.depth.clearDepth))
+        {
+            drawOver(cb, depth, part, @"clearDepth", static_cast<uint8_t>(desc.depth.clearStencil));
+            cleared = true;
+        }
+        pass.depthAttachment.loadAction = MTLLoadActionLoad;
+        pass.stencilAttachment.loadAction = MTLLoadActionLoad;
+    }
+    if (cleared)
+    {
+        wait(cb, MTLStageFragment, MTLStageFragment);
+    }
 }
 
-void gpuBarrier(GpuCommandBuffer cb, STAGE /*before*/, STAGE /*after*/, HAZARD_FLAGS /*hazards*/)
-{
-    // Metal's memory model for buffers on Apple Silicon is coherent within a
-    // command buffer; explicit barriers between blit and compute encoders are
-    // implied by ending one encoder before starting the next.
-    (void)cb;
-}
-
-void gpuCopyToTexture(GpuCommandBuffer cb, void* srcGpu, GpuTexture texture)
-{
-    auto* md = cb->device->metalDevice;
-    uint64_t srcAddr = reinterpret_cast<uint64_t>(srcGpu);
-
-    MetalAllocation src;
-    if (!md->findByGpuValue(srcAddr, src)) { NSLog(@"gpuCopyToTexture: src buffer not found"); return; }
-
-    id<MTLTexture> tex     = texture->texture;
-    NSUInteger     w       = tex.width;
-    NSUInteger     h       = tex.height;
-    NSUInteger     bpr     = w * metalBytesPerPixel(tex.pixelFormat);
-    NSUInteger     srcOff  = (NSUInteger)(srcAddr - src.gpuAddr);
-
-    auto enc = cb->blit();
-    [enc copyFromBuffer:src.buffer
-          sourceOffset:srcOff
-     sourceBytesPerRow:bpr
-   sourceBytesPerImage:bpr * h
-            sourceSize:MTLSizeMake(w, h, 1)
-             toTexture:tex
-      destinationSlice:0
-      destinationLevel:0
-     destinationOrigin:MTLOriginMake(0, 0, 0)];
-}
-
-void gpuCopyFromTexture(GpuCommandBuffer cb, void* dstGpu, GpuTexture texture)
-{
-    auto* md = cb->device->metalDevice;
-    uint64_t dstAddr = reinterpret_cast<uint64_t>(dstGpu);
-
-    MetalAllocation dst;
-    if (!md->findByGpuValue(dstAddr, dst)) { NSLog(@"gpuCopyFromTexture: dst buffer not found"); return; }
-
-    id<MTLTexture> tex    = texture->texture;
-    NSUInteger     w      = tex.width;
-    NSUInteger     h      = tex.height;
-    NSUInteger     bpr    = w * metalBytesPerPixel(tex.pixelFormat);
-    NSUInteger     dstOff = (NSUInteger)(dstAddr - dst.gpuAddr);
-
-    auto enc = cb->blit();
-    [enc copyFromTexture:tex
-            sourceSlice:0
-            sourceLevel:0
-           sourceOrigin:MTLOriginMake(0, 0, 0)
-             sourceSize:MTLSizeMake(w, h, 1)
-               toBuffer:dst.buffer
-      destinationOffset:dstOff
- destinationBytesPerRow:bpr
-destinationBytesPerImage:bpr * h];
-}
-
-// Inline blit shader: copies src (any readable format) → dst (read_write).
-// Metal's texture interface always presents channels as float4(r,g,b,a)
-// regardless of the underlying byte layout, so RGBA→BGRA copies are correct.
-static constexpr const char* kBlitMSL =
-    "#include <metal_stdlib>\n"
-    "using namespace metal;\n"
-    "[[kernel]] void ngapi_blit(\n"
-    "    texture2d<float, access::read>       src [[texture(0)]],\n"
-    "    texture2d<float, access::read_write> dst [[texture(1)]],\n"
-    "    uint2 gid [[thread_position_in_grid]])\n"
-    "{\n"
-    "    if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;\n"
-    "    dst.write(src.read(gid), gid);\n"
-    "}\n";
-
-static id<MTLComputePipelineState> getBlitPso(MetalDevice* md)
-{
-    // call_once: two threads recording gpuBlitTexture into different command
-    // buffers may reach this concurrently (the threading contract allows it).
-    // The same guard pattern as GpuDepthStencilState_T's lazy init.
-    std::call_once(md->blitPsoOnce, [&] {
-        NSError* err = nil;
-        NSString* msl = [NSString stringWithUTF8String:kBlitMSL];
-        MTLCompileOptions* opts = [MTLCompileOptions new];
-        opts.languageVersion = MTLLanguageVersion3_1;
-        id<MTLLibrary> lib = [md->device newLibraryWithSource:msl options:opts error:&err];
-        if (!lib) { NSLog(@"getBlitPso: %@", err); return; }
-        id<MTLFunction> fn = [lib newFunctionWithName:@"ngapi_blit"];
-        md->blitPso = [md->device newComputePipelineStateWithFunction:fn error:&err];
-        if (!md->blitPso) NSLog(@"getBlitPso pipeline: %@", err);
-    });
-    return md->blitPso;
-}
-
-void gpuBlitTexture(GpuCommandBuffer cb, GpuTexture dst, GpuTexture src)
-{
-    auto* md  = cb->device->metalDevice;
-    auto  pso = getBlitPso(md);
-    if (!pso || !src || !dst) return;
-
-    auto enc = cb->compute();
-    [enc setComputePipelineState:pso];
-    // This overwrote the user's compute PSO on the shared encoder; mark it lost
-    // so the next gpuDispatch re-binds currentPipeline rather than dispatching
-    // the blit kernel.
-    cb->boundComputePipeline = nullptr;
-    [enc setTexture:src->texture atIndex:0];
-    [enc setTexture:dst->texture atIndex:1];
-    [enc useResource:src->texture usage:MTLResourceUsageRead];
-    [enc useResource:dst->texture usage:MTLResourceUsageRead | MTLResourceUsageWrite];
-
-    NSUInteger w = dst->texture.width;
-    NSUInteger h = dst->texture.height;
-    [enc dispatchThreadgroups:MTLSizeMake((w + 7) / 8, (h + 7) / 8, 1)
-        threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
-}
-
-// Call-site contract (matches the Vulkan backend + samples): called INSIDE
-// the render pass, after gpuBeginRenderPass. Applies directly to the live
-// render encoder.
-void gpuSetDepthStencilState(GpuCommandBuffer cb, GpuDepthStencilState state)
-{
-    assert(cb->renderEnc && "gpuSetDepthStencilState must be called inside a render pass");
-    const GpuDepthStencilDesc& d = state->desc;
-
-    // Stencil: nothing in the repo uses it; fail loudly rather than mis-render.
-    assert(d.stencilFront.test == OP_ALWAYS && d.stencilBack.test == OP_ALWAYS &&
-           "Metal: stencil not implemented");
-
-    std::call_once(state->once, [&] {
-        MTLDepthStencilDescriptor* dd = [MTLDepthStencilDescriptor new];
-        bool read  = d.depthMode & DEPTH_READ;
-        bool write = d.depthMode & DEPTH_WRITE;
-        // Vulkan semantics: with depthTestEnable=FALSE neither test NOR write
-        // occur (cmdSetDepthTestEnable gates both). Replicate: no READ ->
-        // compare Always, write disabled even if DEPTH_WRITE is set.
-        dd.depthCompareFunction = read ? metalCompareFromOp(d.depthTest) : MTLCompareFunctionAlways;
-        dd.depthWriteEnabled    = (read && write) ? YES : NO;
-        state->mtl       = [cb->device->metalDevice->device newDepthStencilStateWithDescriptor:dd];
-        state->mtlDevice = cb->device->metalDevice->device;
-    });
-    assert(state->mtlDevice == cb->device->metalDevice->device &&
-           "Metal: depth-stencil state reused across devices");
-
-    [cb->renderEnc setDepthStencilState:state->mtl];
-
-    // Depth bias is encoder state on Metal (not part of MTLDepthStencilState) —
-    // mirrors Vulkan's dynamic vkCmdSetDepthBias.
-    if (d.depthBias != 0.0f || d.depthBiasSlopeFactor != 0.0f)
-        [cb->renderEnc setDepthBias:d.depthBias slopeScale:d.depthBiasSlopeFactor clamp:d.depthBiasClamp];
-    else
-        [cb->renderEnc setDepthBias:0 slopeScale:0 clamp:0];
-}
-
-// Match the Vulkan reference, where these are also TODO no-ops; nothing in
-// the repo calls them.
-void gpuSetBlendState(GpuCommandBuffer, GpuBlendState) {} // TODO: implement (TODO in Vulkan too)
-
-void gpuSignalAfter(GpuCommandBuffer, STAGE, void*, uint64_t, SIGNAL)   {} // TODO: implement (TODO in Vulkan too)
-void gpuWaitBefore(GpuCommandBuffer, STAGE, void*, uint64_t, OP, HAZARD_FLAGS, uint64_t) {} // TODO: implement (TODO in Vulkan too)
-
-// ---------------------------------------------------------------------------
-// Render pass / draws
-// ---------------------------------------------------------------------------
-
-// Vulkan reference semantics replicated exactly: color loadOp from desc.loadOp
-// with clear {0,0,0,1}; depth loadOp ALWAYS clear to 1.0 regardless of
-// desc.loadOp; all stores Store; viewport+scissor from colorTargets[0]
-// dimensions; no stencil attachment.
 void gpuBeginRenderPass(GpuCommandBuffer cb, GpuRenderPassDesc desc)
 {
-    assert(!cb->renderEnc && "Metal: nested render pass");
-    cb->endAll(); // end any blit/compute encoder (Vulkan has no such split; we must)
-
-    MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
-    for (uint32_t i = 0; i < desc.colorTargets.size(); ++i)
+    if (!runsOn(cb, QUEUE_GRAPHICS, "gpuBeginRenderPass") || !outsideRenderPass(cb, "gpuBeginRenderPass"))
     {
-        GpuTexture t = desc.colorTargets[i];
-        rp.colorAttachments[i].texture     = t->texture;
-        rp.colorAttachments[i].loadAction  = desc.loadOp == LOAD_OP_LOAD ? MTLLoadActionLoad
-                                                                         : MTLLoadActionClear;
-        rp.colorAttachments[i].clearColor  = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
-        rp.colorAttachments[i].storeAction = MTLStoreActionStore;
+        return;
     }
-    if (desc.depthStencilTarget)
+    @autoreleasepool
     {
-        rp.depthAttachment.texture     = desc.depthStencilTarget->texture;
-        rp.depthAttachment.loadAction  = MTLLoadActionClear; // Vulkan ref ALWAYS clears depth
-        rp.depthAttachment.clearDepth  = 1.0;
-        rp.depthAttachment.storeAction = MTLStoreActionStore;
+        // The pass covers what all of its targets have.
+        uint2 size = { UINT32_MAX, UINT32_MAX };
+        bool sameSize = true;
+        const auto attach = [&](const GpuTextureSlice& slice, USAGE_FLAGS usage)
+        {
+            if (!canDrawTo(slice, usage))
+            {
+                return false;
+            }
+            const uint3 own = gpuMipDimensions(slice.texture->desc.dimensions, slice.mip);
+            sameSize = sameSize && (size.x == UINT32_MAX || (size.x == own.x && size.y == own.y));
+            size = { std::min(size.x, own.x), std::min(size.y, own.y) };
+            return true;
+        };
+
+        MTL4RenderPassDescriptor* pass = [MTL4RenderPassDescriptor new];
+        bool anyColor = false;
+        uint32_t ownResolves = 0; // the targets that gpuEndRenderPass resolves, rather than Metal
+        cb->resolves.clear();
+        for (uint32_t i = 0; i < maxColorTargets; i++)
+        {
+            const GpuColorAttachment& target = desc.color[i];
+            if (target.texture == nullptr)
+            {
+                continue;
+            }
+            anyColor = true;
+            const GpuTextureSlice from = { target.texture, target.mip, target.layer };
+            if (!attach(from, USAGE_COLOR_ATTACHMENT))
+            {
+                continue;
+            }
+            const GpuTextureDesc& texture = target.texture->desc;
+            MTLRenderPassColorAttachmentDescriptor* attachment = pass.colorAttachments[i];
+            setTarget(attachment, from, target.loadOp, target.storeOp);
+            attachment.clearColor = clearColor(texture.format, target.clearColor);
+
+            if (target.resolve.texture == nullptr)
+            {
+                continue;
+            }
+            const GpuTextureDesc& resolve = target.resolve.texture->desc;
+            if (texture.sampleCount == 1 || resolve.sampleCount != 1 || texture.format != resolve.format)
+            {
+                report("a render pass can't resolve %s with %u samples to %s with %u: it takes several to one, in the same format",
+                       formatInfo(texture.format).name, texture.sampleCount, formatInfo(resolve.format).name, resolve.sampleCount);
+                continue;
+            }
+            if (!attach(target.resolve, USAGE_COLOR_ATTACHMENT))
+            {
+                continue;
+            }
+            if (isInteger(texture.format))
+            {
+                ownResolves |= 1u << i;
+            }
+            const bool has3D = resolve.type == TEXTURE_3D;
+            attachment.resolveTexture = target.resolve.texture->texture;
+            attachment.resolveLevel = target.resolve.mip;
+            attachment.resolveSlice = has3D ? 0 : target.resolve.layer;
+            attachment.resolveDepthPlane = has3D ? target.resolve.layer : 0;
+            attachment.storeAction = target.storeOp == STORE_OP_STORE ? MTLStoreActionStoreAndMultisampleResolve : MTLStoreActionMultisampleResolve;
+        }
+
+        cb->hasDepth = false;
+        cb->hasStencil = false;
+        if (desc.depth.texture != nullptr)
+        {
+            const GpuTextureSlice to = { desc.depth.texture, desc.depth.mip, desc.depth.layer };
+            cb->hasDepth = attach(to, USAGE_DEPTH_STENCIL_ATTACHMENT);
+            cb->hasStencil = cb->hasDepth && hasStencil(desc.depth.texture->desc.format);
+            if (cb->hasDepth)
+            {
+                setTarget(pass.depthAttachment, to, desc.depth.loadOp, desc.depth.storeOp);
+                pass.depthAttachment.clearDepth = desc.depth.clearDepth;
+            }
+            if (cb->hasStencil)
+            {
+                setTarget(pass.stencilAttachment, to, desc.depth.loadOp, desc.depth.storeOp);
+                pass.stencilAttachment.clearStencil = desc.depth.clearStencil;
+            }
+        }
+
+        if (!sameSize)
+        {
+            report("a render pass's targets differ in size: it only draws to the %u x %u they all have", size.x, size.y);
+            ownResolves = UINT32_MAX;
+        }
+        if (!anyColor && desc.depth.texture == nullptr)
+        {
+            report("a render pass needs a target");
+        }
+        beforeWork(cb, MTLStageVertex | MTLStageObject | MTLStageMesh | MTLStageFragment);
+        if (size.x == UINT32_MAX)
+        {
+            endEncoder(cb); // there is nothing to draw to, and said so: no encoder, so nothing is drawn
+            cb->targetSize = { 1, 1 };
+            return;
+        }
+        for (uint32_t i = 0; i < maxColorTargets; i++)
+        {
+            MTLRenderPassColorAttachmentDescriptor* attachment = pass.colorAttachments[i];
+            if ((ownResolves & (1u << i)) && attachment.resolveTexture != nil)
+            {
+                const GpuColorAttachment& target = desc.color[i];
+                cb->resolves.push_back({ { target.texture, target.mip, target.layer }, target.resolve });
+                attachment.resolveTexture = nil;
+                attachment.storeAction = MTLStoreActionStore;
+            }
+        }
+        if (!sameSize)
+        {
+            clearParts(cb, desc, pass, size);
+        }
+        pass.renderTargetWidth = size.x;
+        pass.renderTargetHeight = size.y;
+        renderEncoder(cb, pass);
+        cb->targetSize = size;
+        gpuSetViewport(cb, {});
+        gpuSetScissor(cb, {});
     }
-
-    cb->renderEnc = [cb->cb renderCommandEncoderWithDescriptor:rp];
-    cb->graphicsStateBound = false;
-
-    assert(desc.colorTargets.size() > 0 && "Metal: render pass needs colorTargets[0] for viewport/scissor");
-    GpuTexture ct0 = desc.colorTargets[0];
-    applyViewportScissor(cb->renderEnc, ct0->texture.width, ct0->texture.height);
 }
 
 void gpuEndRenderPass(GpuCommandBuffer cb)
 {
-    assert(cb->renderEnc && "Metal: gpuEndRenderPass without a live render pass");
-    [cb->renderEnc endEncoding];
-    cb->renderEnc = nil;
-    cb->graphicsStateBound = false;
-}
-
-// Shared draw prologue: lazily bind the graphics pipeline state, bind the
-// per-draw EntryPointParams buffer to both stages, bind the heap argument
-// buffers, and declare residency. Live render-pass attachments are NOT
-// special-cased: declaring residency for an attachment of the current pass is
-// validation-clean (verified empirically); actually SAMPLING one would be a
-// feedback loop and remains unsupported (nothing in the repo does it).
-static void bindDrawState(GpuCommandBuffer cb, void* vertexDataGpu, void* pixelDataGpu)
-{
-    auto* md = cb->device->metalDevice;
-    assert(cb->renderEnc && "Metal: draw outside a render pass");
-    GpuPipeline pl = cb->currentPipeline;
-    assert(pl && pl->kind == PIPELINE_GRAPHICS && "Metal: draw without a graphics pipeline");
-    auto enc = cb->renderEnc;
-
-    if (!cb->graphicsStateBound)
+    if (!runsOn(cb, QUEUE_GRAPHICS, "gpuEndRenderPass"))
     {
-        [enc setRenderPipelineState:pl->renderPso];
-        [enc setCullMode:pl->cullMode];
-        [enc setFrontFacingWinding:pl->frontWinding];
-        cb->graphicsStateBound = true;
+        return;
     }
-
-    // Per-draw EntryPointParams: both render stages share
-    // `struct EntryPointParams { VertexData device* ; PixelData device* ; }` —
-    // ONE 16-byte two-pointer buffer bound at the params index of BOTH stages
-    // (vertex and fragment buffer indices are independent namespaces).
-    uint64_t params[2] = { reinterpret_cast<uint64_t>(vertexDataGpu),
-                           reinterpret_cast<uint64_t>(pixelDataGpu) };
-    id<MTLBuffer> paramBuf = [md->device newBufferWithBytes:params
-                                                     length:sizeof(params)
-                                                    options:MTLResourceStorageModeShared];
-    [enc setVertexBuffer:paramBuf offset:0 atIndex:pl->vsEntryParamsIndex];
-    [enc setFragmentBuffer:paramBuf offset:0 atIndex:pl->fsEntryParamsIndex];
-    [enc useResource:paramBuf usage:MTLResourceUsageRead
-              stages:MTLRenderStageVertex | MTLRenderStageFragment];
-
-    bool wantTex  = pl->vsTextureHeapIndex   != NSUIntegerMax || pl->fsTextureHeapIndex   != NSUIntegerMax;
-    bool wantRw   = pl->vsRwTextureHeapIndex != NSUIntegerMax || pl->fsRwTextureHeapIndex != NSUIntegerMax;
-    bool wantSamp = pl->vsSamplerHeapIndex   != NSUIntegerMax || pl->fsSamplerHeapIndex   != NSUIntegerMax;
-
-    if (cb->activeTextureHeapGpu && (wantTex || wantRw || wantSamp))
+    const uint2 size = cb->targetSize;
+    cb->targetSize = { 0, 0 };
+    if (cb->resolves.empty())
     {
-        HeapArgBufs h = buildHeapArgBuffers(md, cb->activeTextureHeapGpu, wantTex, wantRw);
-        if (h.tex)
-        {
-            if (pl->vsTextureHeapIndex != NSUIntegerMax)
-                [enc setVertexBuffer:h.tex offset:0 atIndex:pl->vsTextureHeapIndex];
-            if (pl->fsTextureHeapIndex != NSUIntegerMax)
-                [enc setFragmentBuffer:h.tex offset:0 atIndex:pl->fsTextureHeapIndex];
-            [enc useResource:h.tex usage:MTLResourceUsageRead
-                      stages:MTLRenderStageVertex | MTLRenderStageFragment];
-            for (id<MTLTexture> t : h.texResident)
-                [enc useResource:t usage:MTLResourceUsageRead
-                          stages:MTLRenderStageVertex | MTLRenderStageFragment];
-        }
-        if (h.rw)
-        {
-            if (pl->vsRwTextureHeapIndex != NSUIntegerMax)
-                [enc setVertexBuffer:h.rw offset:0 atIndex:pl->vsRwTextureHeapIndex];
-            if (pl->fsRwTextureHeapIndex != NSUIntegerMax)
-                [enc setFragmentBuffer:h.rw offset:0 atIndex:pl->fsRwTextureHeapIndex];
-            [enc useResource:h.rw usage:MTLResourceUsageRead
-                      stages:MTLRenderStageVertex | MTLRenderStageFragment];
-            for (id<MTLTexture> t : h.rwResident)
-                [enc useResource:t usage:MTLResourceUsageRead | MTLResourceUsageWrite
-                          stages:MTLRenderStageVertex | MTLRenderStageFragment];
-        }
-        if (pl->vsSamplerArgBuf && pl->vsSamplerHeapIndex != NSUIntegerMax)
-        {
-            [enc setVertexBuffer:pl->vsSamplerArgBuf offset:0 atIndex:pl->vsSamplerHeapIndex];
-            [enc useResource:pl->vsSamplerArgBuf usage:MTLResourceUsageRead
-                      stages:MTLRenderStageVertex];
-        }
-        if (pl->fsSamplerArgBuf && pl->fsSamplerHeapIndex != NSUIntegerMax)
-        {
-            [enc setFragmentBuffer:pl->fsSamplerArgBuf offset:0 atIndex:pl->fsSamplerHeapIndex];
-            [enc useResource:pl->fsSamplerArgBuf usage:MTLResourceUsageRead
-                      stages:MTLRenderStageFragment];
-        }
+        return;
     }
-
-    // Declare all live GPU allocations (vertex/uv/instance/index buffers, the
-    // VertexData/PixelData structs, the heap buffer itself) so the shaders can
-    // chase device pointers — the render-stage variant of gpuDispatch's loop.
+    @autoreleasepool
     {
-        std::lock_guard lock(md->allocMutex);
-        for (auto& a : md->allocations)
-            [enc useResource:a.buffer usage:MTLResourceUsageRead | MTLResourceUsageWrite
-                      stages:MTLRenderStageVertex | MTLRenderStageFragment];
+        wait(cb, MTLStageFragment, MTLStageFragment);
+        for (const auto& [from, to] : cb->resolves)
+        {
+            const GpuTextureDesc& desc = from.texture->desc;
+            const id<MTLTexture> view = viewOf(from.texture, { .type = TEXTURE_2D, .format = desc.format, .baseMip = 0, .mipCount = 1, .baseLayer = from.layer, .layerCount = 1 });
+            if (view != nil && tellShader(cb, view.gpuResourceID))
+            {
+                drawOver(cb, to, { 0, 0, size.x, size.y }, isSignedInteger(desc.format) ? @"resolveInt" : isUnsignedInteger(desc.format) ? @"resolveUint" : @"resolveFloat");
+            }
+        }
+        cb->resolves.clear();
     }
 }
 
-void gpuDrawIndexedInstanced(GpuCommandBuffer cb, void* vertexDataGpu, void* pixelDataGpu,
-                             void* indicesGpu, uint32_t indexCount, uint32_t instanceCount)
+// gpuBeginRenderPass sets both, so before it they would be lost.
+static bool insideRenderPass(GpuCommandBuffer cb, const char* function)
 {
-    auto* md = cb->device->metalDevice;
-    bindDrawState(cb, vertexDataGpu, pixelDataGpu);
-    auto enc = cb->renderEnc;
-    auto pl  = cb->currentPipeline;
-
-    // Index VA -> (MTLBuffer, offset) via the allocation registry — the Metal
-    // equivalent of the Vulkan backend's findAllocation. Copy by value: the
-    // pointer would dangle if another thread reallocs the allocation vector.
-    uint64_t indexAddr = reinterpret_cast<uint64_t>(indicesGpu);
-    MetalAllocation ia;
-    bool iaFound = md->findByGpuValue(indexAddr, ia);
-    assert(iaFound && "gpuDrawIndexedInstanced: index buffer not found");
-    if (!iaFound) return;
-
-    // Vulkan ref: VK_INDEX_TYPE_UINT32 with firstIndex=0, vertexOffset=0,
-    // firstInstance=0 — the base 6-argument variant is exact.
-    [enc drawIndexedPrimitives:pl->primitiveType
-                    indexCount:indexCount
-                     indexType:MTLIndexTypeUInt32
-                   indexBuffer:ia.buffer
-             indexBufferOffset:(NSUInteger)(indexAddr - ia.gpuAddr)
-                 instanceCount:instanceCount];
+    if (cb->targetSize.x == 0)
+    {
+        report("%s does nothing outside a render pass", function);
+    }
+    return cb->targetSize.x != 0;
 }
 
-void gpuDrawIndexedInstancedIndirect(GpuCommandBuffer cb, void* vertexDataGpu, void* pixelDataGpu,
-                                     void* indicesGpu, void* argsGpu)
+void gpuSetViewport(GpuCommandBuffer cb, GpuViewport viewport)
 {
-    auto* md = cb->device->metalDevice;
-    bindDrawState(cb, vertexDataGpu, pixelDataGpu);
-    auto enc = cb->renderEnc;
-    auto pl  = cb->currentPipeline;
-
-    uint64_t indexAddr = reinterpret_cast<uint64_t>(indicesGpu);
-    uint64_t argsAddr  = reinterpret_cast<uint64_t>(argsGpu);
-    MetalAllocation ia, aa;
-    bool iaFound = md->findByGpuValue(indexAddr, ia);
-    bool aaFound = md->findByGpuValue(argsAddr, aa);
-    assert(iaFound && "gpuDrawIndexedInstancedIndirect: index buffer not found");
-    assert(aaFound && "gpuDrawIndexedInstancedIndirect: args buffer not found");
-    if (!iaFound || !aaFound) return;
-
-    // MTLDrawIndexedPrimitivesIndirectArguments {indexCount, instanceCount,
-    // indexStart, baseVertex, baseInstance} is field-for-field identical to
-    // VkDrawIndexedIndirectCommand and GpuIndirectDrawArgs, so the user's args
-    // buffer is consumed as-is (residency covered by the all-allocations loop;
-    // 4-byte offset alignment guaranteed by gpuMalloc).
-    [enc drawIndexedPrimitives:pl->primitiveType
-                     indexType:MTLIndexTypeUInt32
-                   indexBuffer:ia.buffer
-             indexBufferOffset:(NSUInteger)(indexAddr - ia.gpuAddr)
-                indirectBuffer:aa.buffer
-          indirectBufferOffset:(NSUInteger)(argsAddr - aa.gpuAddr)];
+    if (!runsOn(cb, QUEUE_GRAPHICS, "gpuSetViewport") || !insideRenderPass(cb, "gpuSetViewport"))
+    {
+        return;
+    }
+    const float width = viewport.size.x != 0.0f ? viewport.size.x : static_cast<float>(cb->targetSize.x) - viewport.offset.x;
+    const float height = viewport.size.y != 0.0f ? viewport.size.y : static_cast<float>(cb->targetSize.y) - viewport.offset.y;
+    if (!(width > 0.0f))
+    {
+        report("viewport not set: it starts past the target's right edge, or its width is negative");
+        return;
+    }
+    // Upside down, as a y of 1 is at the top in Metal.
+    [cb->render setViewport:{ viewport.offset.x, double(viewport.offset.y) + height, width, -height, viewport.minDepth, viewport.maxDepth }];
 }
 
-void gpuDrawIndexedInstancedIndirectMulti(GpuCommandBuffer, void*, uint32_t, void*, uint32_t, void*, void*, void*)
+void gpuSetScissor(GpuCommandBuffer cb, GpuScissor scissor)
 {
-    assert(false && "Metal: multi-draw not implemented (no sample or test exercises it)");
+    if (!runsOn(cb, QUEUE_GRAPHICS, "gpuSetScissor") || !insideRenderPass(cb, "gpuSetScissor"))
+    {
+        return;
+    }
+    const uint2 target = cb->targetSize;
+    const uint2 offset = { std::min(scissor.offset.x, target.x), std::min(scissor.offset.y, target.y) };
+    [cb->render setScissorRect:{ offset.x, offset.y, std::min(scissor.size.x, target.x - offset.x), std::min(scissor.size.y, target.y - offset.y) }];
 }
 
-void gpuDrawMeshlets(GpuCommandBuffer, void*, void*, uint3)
+// What draws tell their shaders, as the other backend's push constants.
+struct DrawData
 {
-    assert(false && "Metal: meshlet draws not implemented (no sample or test exercises them)");
+    void* vertexDataGpu;
+    void* pixelDataGpu;
+    uint64_t strides; // of the two, from the low bits up
+};
+
+// Ready to draw; nil if there is nothing to draw to, or if it can't be, having said why.
+static id<MTL4RenderCommandEncoder> beginDraw(GpuCommandBuffer cb, const DrawData& data, const char* function)
+{
+    if (!runsOn(cb, QUEUE_GRAPHICS, function) || !insideRenderPass(cb, function) || cb->render == nil)
+    {
+        return nil;
+    }
+    const GpuPipeline pipeline = cb->graphicsPipeline;
+    if (pipeline == nullptr)
+    {
+        report("%s does nothing: there is no graphics pipeline set", function);
+        return nil;
+    }
+    beforeWork(cb, MTLStageVertex | MTLStageObject | MTLStageMesh | MTLStageFragment);
+    if (pipeline->cullAll || !tellShader(cb, data))
+    {
+        return nil;
+    }
+    if (cb->stateChanged)
+    {
+        const id<MTLRenderPipelineState> state = blendedPipeline(pipeline, cb->blend);
+        if (state == nil)
+        {
+            return nil;
+        }
+        const GpuDepthStencilDesc& depthStencil = cb->depthStencil;
+        [cb->render setRenderPipelineState:state];
+        [cb->render setCullMode:pipeline->cull];
+        [cb->render setDepthStencilState:depthStencilState(cb->device->metalDevice, depthStencil, cb->hasDepth, cb->hasStencil)];
+        [cb->render setStencilFrontReferenceValue:depthStencil.stencilFront.reference backReferenceValue:depthStencil.stencilBack.reference];
+        const bool bias = depthStencil.depthBias != 0.0f || depthStencil.depthBiasSlopeFactor != 0.0f;
+        [cb->render setDepthBias:bias ? depthStencil.depthBias : 0.0f
+                      slopeScale:bias ? depthStencil.depthBiasSlopeFactor : 0.0f
+                           clamp:bias ? depthStencil.depthBiasClamp : 0.0f];
+        cb->stateChanged = false;
+    }
+    return cb->render;
 }
 
-void gpuDrawMeshletsIndirect(GpuCommandBuffer, void*, void*, void*)
+static MTLIndexType metalIndexType(INDEX_TYPE indexType)
 {
-    assert(false && "Metal: meshlet draws not implemented (no sample or test exercises them)");
+    return indexType == INDEX_TYPE_UINT16 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32;
 }
 
-// ---------------------------------------------------------------------------
-// Surface / swapchain
-// ---------------------------------------------------------------------------
+void gpuDrawIndexedInstanced(GpuCommandBuffer cb, void* vertexDataGpu, void* pixelDataGpu, void* indicesGpu, uint32_t indexCount, uint32_t instanceCount, INDEX_TYPE indexType)
+{
+    @autoreleasepool
+    {
+        const id<MTL4RenderCommandEncoder> encoder = beginDraw(cb, { vertexDataGpu, pixelDataGpu, 0 }, "gpuDrawIndexedInstanced");
+        if (encoder != nil && indexCount != 0 && instanceCount != 0)
+        {
+            [encoder drawIndexedPrimitives:cb->graphicsPipeline->primitive
+                                indexCount:indexCount
+                                 indexType:metalIndexType(indexType)
+                               indexBuffer:reinterpret_cast<uint64_t>(indicesGpu)
+                         indexBufferLength:cb->device->metalDevice->room(indicesGpu)
+                             instanceCount:instanceCount];
+        }
+    }
+}
+
+void gpuDrawIndexedInstancedIndirect(GpuCommandBuffer cb, void* vertexDataGpu, void* pixelDataGpu, void* indicesGpu, void* argsGpu, INDEX_TYPE indexType)
+{
+    @autoreleasepool
+    {
+        const id<MTL4RenderCommandEncoder> encoder = beginDraw(cb, { vertexDataGpu, pixelDataGpu, 0 }, "gpuDrawIndexedInstancedIndirect");
+        if (encoder != nil)
+        {
+            [encoder drawIndexedPrimitives:cb->graphicsPipeline->primitive
+                                 indexType:metalIndexType(indexType)
+                               indexBuffer:reinterpret_cast<uint64_t>(indicesGpu)
+                         indexBufferLength:cb->device->metalDevice->room(indicesGpu)
+                            indirectBuffer:reinterpret_cast<uint64_t>(argsGpu)];
+        }
+    }
+}
+
+void gpuDrawIndexedInstancedIndirectMulti(
+    GpuCommandBuffer cb,
+    void* dataVxGpu,
+    uint32_t vxStride,
+    void* dataPxGpu,
+    uint32_t pxStride,
+    void* indicesGpu,
+    void* argsGpu,
+    void* drawCountGpu,
+    uint32_t maxDrawCount,
+    INDEX_TYPE indexType)
+{
+    @autoreleasepool
+    {
+        const DrawData data = { dataVxGpu, dataPxGpu, vxStride | (static_cast<uint64_t>(pxStride) << 32) };
+        id<MTL4RenderCommandEncoder> encoder = beginDraw(cb, data, "gpuDrawIndexedInstancedIndirectMulti");
+        // Each is a call here, so not more than there is memory for.
+        MetalDevice* metalDevice = cb->device->metalDevice;
+        maxDrawCount = static_cast<uint32_t>(std::min<uint64_t>(maxDrawCount, metalDevice->roomInRange(argsGpu) / sizeof(GpuIndirectDrawArgs)));
+        if (encoder == nil || maxDrawCount == 0)
+        {
+            return;
+        }
+
+        // See convertDraws. It writes its copies in the vertex stage of this pass, which the draws' then waits for.
+        const id<MTLRenderPipelineState> convert = ownDraw(metalDevice, @"convertDraws", nil, FORMAT_NONE, cb->graphicsPipeline->sampleCount);
+        struct // Draws, in ownShaders
+        {
+            void* from;
+            uint64_t to;
+            void* count;
+            uint32_t most;
+        } draws = { argsGpu, 0, drawCountGpu, maxDrawCount };
+        if (convert == nil || tell(cb, size_t(maxDrawCount) * sizeof(GpuIndirectDrawArgs), &draws.to) == nullptr || !tellShader(cb, draws))
+        {
+            return;
+        }
+        [encoder setRenderPipelineState:convert];
+        [encoder drawPrimitives:MTLPrimitiveTypePoint vertexStart:0 vertexCount:maxDrawCount];
+        [encoder barrierAfterEncoderStages:MTLStageVertex beforeEncoderStages:MTLStageVertex visibilityOptions:visible];
+        cb->stateChanged = true;
+        encoder = beginDraw(cb, data, "gpuDrawIndexedInstancedIndirectMulti");
+        const uint64_t room = metalDevice->room(indicesGpu);
+        for (uint32_t i = 0; i < maxDrawCount; i++)
+        {
+            [encoder drawIndexedPrimitives:cb->graphicsPipeline->primitive
+                                 indexType:metalIndexType(indexType)
+                               indexBuffer:reinterpret_cast<uint64_t>(indicesGpu)
+                         indexBufferLength:room
+                            indirectBuffer:draws.to + i * sizeof(GpuIndirectDrawArgs)];
+        }
+    }
+}
+
+void gpuDrawMeshlets(GpuCommandBuffer cb, void* meshletDataGpu, void* pixelDataGpu, uint3 dim)
+{
+    @autoreleasepool
+    {
+        const id<MTL4RenderCommandEncoder> encoder = beginDraw(cb, { meshletDataGpu, pixelDataGpu, 0 }, "gpuDrawMeshlets");
+        if (encoder != nil && dim.x != 0 && dim.y != 0 && dim.z != 0)
+        {
+            [encoder drawMeshThreadgroups:{ dim.x, dim.y, dim.z } threadsPerObjectThreadgroup:{ 1, 1, 1 } threadsPerMeshThreadgroup:cb->graphicsPipeline->threads];
+        }
+    }
+}
+
+void gpuDrawMeshletsIndirect(GpuCommandBuffer cb, void* meshletDataGpu, void* pixelDataGpu, void* dimGpu)
+{
+    @autoreleasepool
+    {
+        const id<MTL4RenderCommandEncoder> encoder = beginDraw(cb, { meshletDataGpu, pixelDataGpu, 0 }, "gpuDrawMeshletsIndirect");
+        if (encoder != nil)
+        {
+            [encoder drawMeshThreadgroupsWithIndirectBuffer:reinterpret_cast<uint64_t>(dimGpu)
+                                threadsPerObjectThreadgroup:{ 1, 1, 1 }
+                                  threadsPerMeshThreadgroup:cb->graphicsPipeline->threads];
+        }
+    }
+}
 
 #ifdef GPU_SURFACE_EXTENSION
-
-Span<FORMAT> gpuSurfaceFormats(GpuDevice, GpuSurface) { return {}; }
-
-GpuSwapchain gpuCreateSwapchain(GpuDevice device, GpuSurface surface, uint32_t framesInFlight)
+Span<FORMAT> gpuSurfaceFormats(GpuDevice, GpuSurface surface)
 {
-    CAMetalLayer* layer = surface->layer;
-    // Wire the device and cap the drawable count for CPU-side frame pacing.
-    layer.device             = device->metalDevice->device;
-    layer.maximumDrawableCount = framesInFlight < 2 ? 2 :
-                                 framesInFlight > 3 ? 3 : framesInFlight;
-
-    auto* sw             = new GpuSwapchain_T{};
-    sw->layer            = layer;
-    sw->device           = device;
-    sw->framesInFlight   = framesInFlight;
-    sw->swapchainTex.device = device;
-    return sw;
+    if (surface == nullptr)
+    {
+        return Span<FORMAT>();
+    }
+    if (surface->formats.empty())
+    {
+        surface->formats = { FORMAT_BGRA8_UNORM, FORMAT_BGRA8_SRGB, FORMAT_RGBA16_FLOAT }; // what a CAMetalLayer takes, of ours
+    }
+    return Span<FORMAT>(surface->formats);
 }
 
-void gpuDestroySwapchain(GpuSwapchain swapchain) { delete swapchain; }
+static void destroyImages(GpuSwapchain swapchain)
+{
+    swapchain->drawable = nil;
+    for (GpuTexture image : swapchain->images)
+    {
+        delete image;
+    }
+    swapchain->images.clear();
+}
+
+// Has the layer's images be as large as the window. Those of the old size go, once the GPU is done with them. False while
+// the window has no size.
+static bool fitToWindow(GpuSwapchain swapchain)
+{
+    CAMetalLayer* layer = swapchain->surface->layer;
+    const uint64_t size = swapchain->surface->size;
+    CGSize wanted = { static_cast<double>(size & UINT32_MAX), static_cast<double>(size >> 32) };
+    if (wanted.width == 0 || wanted.height == 0)
+    {
+        wanted = layer.drawableSize;
+    }
+    if (wanted.width < 1 || wanted.height < 1)
+    {
+        return false;
+    }
+    if (wanted.width != swapchain->desc.dimensions.x || wanted.height != swapchain->desc.dimensions.y)
+    {
+        waitForDevice(swapchain->device->metalDevice);
+        destroyImages(swapchain);
+        layer.drawableSize = wanted;
+        swapchain->desc.dimensions = { static_cast<uint32_t>(wanted.width), static_cast<uint32_t>(wanted.height), 1 };
+    }
+    return true;
+}
+
+GpuSwapchain gpuCreateSwapchain(GpuDevice device, GpuSurface surface, uint32_t images, PRESENT_MODE presentMode)
+{
+    if (surface == nullptr || surface->layer == nil)
+    {
+        report("can't create a swapchain: there is no surface to draw to");
+        return nullptr;
+    }
+    @autoreleasepool
+    {
+        MetalDevice* metalDevice = device->metalDevice;
+        CAMetalLayer* layer = surface->layer;
+        layer.device = metalDevice->device;
+        // UNORM: the app renders display-ready (sRGB-encoded) values and blits them in. An _SRGB one would encode
+        // them a second time.
+        layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        layer.framebufferOnly = NO; // copies and blits
+        layer.maximumDrawableCount = images == 0 ? 3 : std::clamp<NSUInteger>(images, 2, 3); // all it can have
+        layer.displaySyncEnabled = presentMode != PRESENT_MODE_IMMEDIATE;                     // it has no MAILBOX
+        {
+            std::lock_guard lock(metalDevice->submitMutex);
+            [metalDevice->queues[QUEUE_GRAPHICS].queue addResidencySet:layer.residencySet];
+        }
+        auto swapchain = new GpuSwapchain_T{};
+        swapchain->device = device;
+        swapchain->surface = surface;
+        swapchain->desc.format = FORMAT_BGRA8_UNORM;
+        swapchain->desc.usage = USAGE_COLOR_ATTACHMENT | USAGE_TRANSFER_DST;
+        swapchain->desc.dimensions = { 0, 0, 1 };
+        fitToWindow(swapchain);
+        return swapchain;
+    }
+}
+
+void gpuDestroySwapchain(GpuSwapchain swapchain)
+{
+    MetalDevice* metalDevice = swapchain->device->metalDevice;
+    @autoreleasepool
+    {
+        waitForDevice(metalDevice);
+        destroyImages(swapchain);
+        {
+            std::lock_guard lock(metalDevice->submitMutex);
+            [metalDevice->queues[QUEUE_GRAPHICS].queue removeResidencySet:swapchain->surface->layer.residencySet];
+        }
+        delete swapchain;
+    }
+}
 
 GpuTextureDesc gpuSwapchainDesc(GpuSwapchain swapchain)
 {
-    GpuTextureDesc d{};
-    d.type       = TEXTURE_2D;
-    d.format     = FORMAT_BGRA8_SRGB; // closest NGAPI format for the BGRA8Unorm layer
-    d.dimensions = { (uint32_t)swapchain->layer.drawableSize.width,
-                     (uint32_t)swapchain->layer.drawableSize.height, 1 };
-    return d;
+    return swapchain->desc;
 }
 
-// Acquire the next CAMetalDrawable and return its texture wrapped in a
-// stable GpuTexture_T stored inside GpuSwapchain_T. Valid until the next
-// call or gpuDestroySwapchain.
 GpuTexture gpuSwapchainImage(GpuSwapchain swapchain)
 {
-    id<CAMetalDrawable> drawable = [swapchain->layer nextDrawable];
-    if (!drawable)
+    NGAPI_PROFILE("gpu.swapchain_image");
+    MetalDevice* metalDevice = swapchain->device->metalDevice;
+    takeBackFinished(metalDevice);
+    @autoreleasepool
     {
-        // nextDrawable can return nil (1s timeout, e.g. window fully occluded).
-        // Keep the previous frame's texture so the caller never dereferences a
-        // nil-texture wrapper; this frame's present becomes a no-op.
-        NSLog(@"gpuSwapchainImage: nextDrawable returned nil; reusing the previous drawable texture");
-        assert(swapchain->swapchainTex.texture &&
-               "gpuSwapchainImage: no drawable available on the first acquire");
-        swapchain->currentDrawable = nil;
-        return &swapchain->swapchainTex;
+        swapchain->drawable = nil;
+        const bool hasSize = fitToWindow(swapchain);
+        // Waits until one is free, for up to a second: a window that can't be seen may show none.
+        swapchain->drawable = hasSize && !metalDevice->loss->lost ? [swapchain->surface->layer nextDrawable] : nil;
+        if (swapchain->drawable == nil)
+        {
+            if (metalDevice->loss->lost)
+            {
+                reportLost(metalDevice);
+            }
+            else if (hasSize && !swapchain->saidWhy)
+            {
+                report("no image to draw to: the window shows none of them, so none is free");
+                swapchain->saidWhy = true;
+            }
+            // The next call tries again. Not at once, as there may be nothing else to keep the app's loop from going
+            // round as fast as it can.
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            return nullptr;
+        }
+        swapchain->saidWhy = false;
+        {
+            // What is submitted from now on waits until the window no longer shows it.
+            std::lock_guard lock(metalDevice->submitMutex);
+            [metalDevice->queues[QUEUE_GRAPHICS].queue waitForDrawable:swapchain->drawable];
+        }
+        const id<MTLTexture> texture = swapchain->drawable.texture;
+        for (GpuTexture image : swapchain->images)
+        {
+            if (image->texture == texture)
+            {
+                return image;
+            }
+        }
+        // The layer can also replace them, as it does for each frame while another window covers this one.
+        if (swapchain->images.size() == 8)
+        {
+            waitForDevice(metalDevice);
+            delete swapchain->images.front();
+            swapchain->images.erase(swapchain->images.begin());
+        }
+        swapchain->images.push_back(newTexture(swapchain->desc, texture, swapchain->device));
+        swapchain->images.back()->swapchain = true;
+        return swapchain->images.back();
     }
-    swapchain->currentDrawable   = drawable;
-    swapchain->swapchainTex.texture = drawable.texture;
-    return &swapchain->swapchainTex;
 }
 
-// Present the drawable acquired by gpuSwapchainImage. Must be called after
-// gpuSubmit — Metal schedules the present when the associated GPU work is done.
-void gpuPresent(GpuSwapchain swapchain, GpuSemaphore /*semaphore*/, uint64_t /*value*/)
+void gpuPresent(GpuSwapchain swapchain, GpuSemaphore sema, uint64_t value)
 {
-    if (swapchain->currentDrawable)
-        [swapchain->currentDrawable present];
-    swapchain->currentDrawable = nil;
+    NGAPI_PROFILE("gpu.present");
+    if (swapchain->drawable == nil)
+    {
+        return;
+    }
+    MetalDevice* metalDevice = swapchain->device->metalDevice;
+    @autoreleasepool
+    {
+        if (metalDevice->loss->lost)
+        {
+            reportLost(metalDevice);
+        }
+        else
+        {
+            std::lock_guard lock(metalDevice->submitMutex);
+            const id<MTL4CommandQueue> queue = metalDevice->queues[QUEUE_GRAPHICS].queue;
+            [queue waitForEvent:sema->event value:value];
+            [queue signalDrawable:swapchain->drawable];
+            [swapchain->drawable present];
+        }
+        swapchain->drawable = nil;
+    }
 }
-
 #endif // GPU_SURFACE_EXTENSION
-
-// ---------------------------------------------------------------------------
-// Ray tracing stubs
-// ---------------------------------------------------------------------------
 
 #ifdef GPU_RAY_TRACING_EXTENSION
 
-GpuAccelerationStructureSizes gpuAccelerationStructureSizes(GpuDevice, GpuAccelerationStructureDesc)
+// A shader has an acceleration structure's address, and Metal a handle of it. So the handle is at that address,
+// where ngapiAccelerationStructure (NoGraphicsAPI.h) finds it, and the structure itself this much further on.
+static constexpr uint64_t structureOffset = 256;
+static constexpr uint64_t instanceBytes = 72; // MetalInstance in ownShaders
+static_assert(sizeof(GpuAccelerationStructureInstanceDesc) == 64);
+static_assert(sizeof(MTLIndirectAccelerationStructureInstanceDescriptor) == instanceBytes);
+
+static MTLAttributeFormat vertexFormat(FORMAT format)
 {
-    assert(false && "Metal: acceleration structures not implemented in spike");
-    return {};
+    switch (format)
+    {
+    case FORMAT_RGB32_FLOAT:
+        return MTLAttributeFormatFloat3;
+    case FORMAT_RGBA32_FLOAT:
+        return MTLAttributeFormatFloat4;
+    case FORMAT_RGBA16_FLOAT:
+        return MTLAttributeFormatHalf4;
+    case FORMAT_RG32_FLOAT:
+        return MTLAttributeFormatFloat2;
+    case FORMAT_RG16_FLOAT:
+        return MTLAttributeFormatHalf2;
+    default:
+        return MTLAttributeFormatInvalid;
+    }
 }
 
-GpuAccelerationStructure gpuCreateAccelerationStructure(GpuDevice, GpuAccelerationStructureDesc, void*, uint64_t)
+static MTL4AccelerationStructureDescriptor* structureDescriptor(const GpuAccelerationStructureDesc& desc)
 {
-    assert(false && "Metal: acceleration structures not implemented in spike");
-    return nullptr;
+    const auto at = [](const void* ptrGpu, uint64_t offset = 0)
+    {
+        return MTL4BufferRangeMake(reinterpret_cast<uint64_t>(ptrGpu) + offset, UINT64_MAX);
+    };
+    const auto range = [&](size_t i)
+    {
+        return i < desc.buildRanges.size() ? desc.buildRanges[i] : GpuAccelerationStructureBuildRange{};
+    };
+    if (desc.type == TYPE_TOP_LEVEL)
+    {
+        MTL4InstanceAccelerationStructureDescriptor* instances = [MTL4InstanceAccelerationStructureDescriptor new];
+        instances.usage = MTLAccelerationStructureUsageRefit;
+        instances.instanceCount = range(0).primitiveCount;
+        instances.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeIndirect;
+        instances.instanceDescriptorStride = instanceBytes;
+        return instances; // gpuBuildAccelerationStructures tells it where they are
+    }
+
+    NSMutableArray<MTL4AccelerationStructureGeometryDescriptor*>* geometries = [NSMutableArray new];
+    if (desc.blasDesc.type == GEOMETRY_TYPE_TRIANGLES)
+    {
+        for (const GpuAccelerationStructureTrianglesDesc& from : desc.blasDesc.triangles)
+        {
+            const GpuAccelerationStructureBuildRange build = range(geometries.count);
+            MTL4AccelerationStructureTriangleGeometryDescriptor* triangles = [MTL4AccelerationStructureTriangleGeometryDescriptor new];
+            triangles.opaque = YES;
+            triangles.vertexFormat = vertexFormat(from.vertexFormat);
+            triangles.vertexStride = from.vertexStride;
+            triangles.triangleCount = build.primitiveCount;
+            uint64_t vertices = uint64_t(build.firstVertex) * from.vertexStride;
+            if (from.indexDataGpu != nullptr)
+            {
+                triangles.indexBuffer = at(from.indexDataGpu, build.primitiveOffset);
+                triangles.indexType = metalIndexType(from.indexType);
+            }
+            else
+            {
+                vertices += build.primitiveOffset;
+            }
+            triangles.vertexBuffer = at(from.vertexDataGpu, vertices);
+            if (from.transformDataGpu != nullptr)
+            {
+                triangles.transformationMatrixBuffer = at(from.transformDataGpu, static_cast<uint32_t>(build.transformOffset));
+                triangles.transformationMatrixLayout = MTLMatrixLayoutRowMajor;
+            }
+            [geometries addObject:triangles];
+        }
+    }
+    else
+    {
+        for (const GpuAccelerationStructureAabbsDesc& from : desc.blasDesc.aabbs)
+        {
+            const GpuAccelerationStructureBuildRange build = range(geometries.count);
+            MTL4AccelerationStructureBoundingBoxGeometryDescriptor* boxes = [MTL4AccelerationStructureBoundingBoxGeometryDescriptor new];
+            boxes.opaque = YES;
+            boxes.boundingBoxBuffer = at(from.aabbDataGpu, build.primitiveOffset);
+            boxes.boundingBoxStride = from.stride;
+            boxes.boundingBoxCount = build.primitiveCount;
+            [geometries addObject:boxes];
+        }
+    }
+    MTL4PrimitiveAccelerationStructureDescriptor* primitives = [MTL4PrimitiveAccelerationStructureDescriptor new];
+    primitives.usage = MTLAccelerationStructureUsageRefit;
+    primitives.geometryDescriptors = geometries;
+    return primitives;
 }
 
-void gpuBuildAccelerationStructures(GpuCommandBuffer, Span<GpuAccelerationStructure>, void*, MODE)
+static uint64_t alignUp(uint64_t value, uint64_t alignment)
 {
-    // Loud like its sibling stubs — a silent no-op here renders black with no error.
-    assert(false && "Metal: acceleration structures not implemented");
+    return (value + alignment - 1) / alignment * alignment;
 }
 
-void gpuDestroyAccelerationStructure(GpuAccelerationStructure as) { delete as; }
+GpuAccelerationStructureSizes gpuAccelerationStructureSizes(GpuDevice device, GpuAccelerationStructureDesc desc)
+{
+    @autoreleasepool
+    {
+        const id<MTLDevice> metal = device->metalDevice->device;
+        const MTLAccelerationStructureSizes sizes = [metal accelerationStructureSizesWithDescriptor:structureDescriptor(desc)];
+        const MTLSizeAndAlign place = [metal heapAccelerationStructureSizeAndAlignWithSize:sizes.accelerationStructureSize];
+        // The scratch memory also has a top level's instances as Metal takes them. Whole multiples of 256, so that
+        // structures built together (gpuBuildAccelerationStructures) can have theirs end to end.
+        const uint64_t instances = desc.type == TYPE_TOP_LEVEL && !desc.buildRanges.empty() ? alignUp(desc.buildRanges[0].primitiveCount * instanceBytes, 256) : 0;
+        return {
+            structureOffset + (place.align > structureOffset ? place.align : 0) + place.size,
+            alignUp(sizes.refitScratchBufferSize, 256) + instances,
+            alignUp(sizes.buildScratchBufferSize, 256) + instances
+        };
+    }
+}
 
+GpuAccelerationStructure gpuCreateAccelerationStructure(GpuDevice device, GpuAccelerationStructureDesc desc, void* ptrGpu, uint64_t size)
+{
+    NGAPI_PROFILE("gpu.create_acceleration_structure");
+    MetalDevice* metalDevice = device->metalDevice;
+    @autoreleasepool
+    {
+        const Allocation alloc = metalDevice->findAllocation(ptrGpu);
+        if (alloc.heap == nil)
+        {
+            report("can't create an acceleration structure: its memory isn't a GPU pointer from gpuMalloc");
+            return nullptr;
+        }
+        MTL4AccelerationStructureDescriptor* descriptor = structureDescriptor(desc);
+        const MTLAccelerationStructureSizes sizes = [metalDevice->device accelerationStructureSizesWithDescriptor:descriptor];
+        const MTLSizeAndAlign place = [metalDevice->device heapAccelerationStructureSizeAndAlignWithSize:sizes.accelerationStructureSize];
+        const uint64_t start = reinterpret_cast<uint64_t>(ptrGpu) - alloc.address;
+        const uint64_t offset = alignUp(start + structureOffset, place.align);
+        const id<MTLAccelerationStructure> structure =
+            offset + place.size <= start + size ? [alloc.heap newAccelerationStructureWithSize:sizes.accelerationStructureSize offset:offset] : nil;
+        if (structure == nil)
+        {
+            report("can't create an acceleration structure: it takes more memory than it was given, which gpuAccelerationStructureSizes says, or there is none left");
+            return nullptr;
+        }
+        auto as = new GpuAccelerationStructure_T{};
+        as->device = device;
+        as->structure = structure;
+        as->descriptor = descriptor;
+        as->address = reinterpret_cast<uint64_t>(ptrGpu);
+        as->sizes = gpuAccelerationStructureSizes(device, desc);
+        if (desc.type == TYPE_TOP_LEVEL && !desc.buildRanges.empty())
+        {
+            as->instances = reinterpret_cast<uint64_t>(desc.tlasDesc.instancesGpu) + desc.buildRanges[0].primitiveOffset;
+            as->instanceCount = desc.buildRanges[0].primitiveCount;
+            as->arrayOfPointers = desc.tlasDesc.arrayOfPointers;
+        }
+        return as;
+    }
+}
+
+void gpuBuildAccelerationStructures(GpuCommandBuffer cb, Span<GpuAccelerationStructure> as, void* scratchGpu, MODE mode)
+{
+    if (!runsOn(cb, QUEUE_COMPUTE, "gpuBuildAccelerationStructures") || !outsideRenderPass(cb, "gpuBuildAccelerationStructures"))
+    {
+        return;
+    }
+    MetalDevice* metalDevice = cb->device->metalDevice;
+    @autoreleasepool
+    {
+        beforeWork(cb, MTLStageAccelerationStructure | MTLStageDispatch | MTLStageBlit);
+        const id<MTL4ComputeCommandEncoder> encoder = computeEncoder(cb);
+
+        // First the handles, and the instances as Metal takes them.
+        uint64_t scratch = reinterpret_cast<uint64_t>(scratchGpu);
+        bool converts = false;
+        for (const GpuAccelerationStructure a : as)
+        {
+            uint64_t handleAddress = 0;
+            auto handle = static_cast<MTLResourceID*>(tell(cb, sizeof(MTLResourceID), &handleAddress));
+            if (handle == nullptr)
+            {
+                return;
+            }
+            *handle = a->structure.gpuResourceID;
+            const Allocation from = metalDevice->findAllocation(handleAddress);
+            const Allocation to = metalDevice->findAllocation(a->address);
+            [encoder copyFromBuffer:from.buffer sourceOffset:handleAddress - from.address toBuffer:to.buffer destinationOffset:a->address - to.address size:sizeof(MTLResourceID)];
+
+            if (a->instanceCount > 0)
+            {
+                id<MTLComputePipelineState> convert = nil;
+                {
+                    std::lock_guard lock(metalDevice->ownPipelinesMutex);
+                    if (metalDevice->convertInstances == nil)
+                    {
+                        MTL4ComputePipelineDescriptor* descriptor = [MTL4ComputePipelineDescriptor new];
+                        descriptor.computeFunctionDescriptor = ownFunction(metalDevice, @"convertInstances");
+                        if (descriptor.computeFunctionDescriptor != nil)
+                        {
+                            metalDevice->convertInstances = [metalDevice->compiler newComputePipelineStateWithDescriptor:descriptor compilerTaskOptions:nil error:nil];
+                        }
+                    }
+                    convert = metalDevice->convertInstances;
+                }
+                struct // Instances, in ownShaders
+                {
+                    uint64_t from, to;
+                    uint32_t pointers;
+                } instances = { a->instances, scratch, a->arrayOfPointers };
+                if (convert == nil || !tellShader(cb, instances))
+                {
+                    return;
+                }
+                [encoder setComputePipelineState:convert];
+                [encoder dispatchThreads:{ a->instanceCount, 1, 1 } threadsPerThreadgroup:{ 32, 1, 1 }];
+                cb->stateChanged = true;
+                converts = true;
+            }
+            scratch += mode == MODE_UPDATE ? a->sizes.updateScratchSize : a->sizes.buildScratchSize;
+        }
+        if (converts)
+        {
+            [encoder barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageAccelerationStructure visibilityOptions:visible];
+        }
+
+        // The builds may run at the same time, so none shares its scratch memory.
+        scratch = reinterpret_cast<uint64_t>(scratchGpu);
+        for (const GpuAccelerationStructure a : as)
+        {
+            const uint64_t instances = alignUp(a->instanceCount * instanceBytes, 256);
+            const uint64_t bytes = mode == MODE_UPDATE ? a->sizes.updateScratchSize : a->sizes.buildScratchSize;
+            if (instances > 0)
+            {
+                static_cast<MTL4InstanceAccelerationStructureDescriptor*>(a->descriptor).instanceDescriptorBuffer = MTL4BufferRangeMake(scratch, a->instanceCount * instanceBytes);
+            }
+            const MTL4BufferRange own = MTL4BufferRangeMake(scratch + instances, bytes - instances);
+            if (mode == MODE_UPDATE)
+            {
+                [encoder refitAccelerationStructure:a->structure descriptor:a->descriptor destination:a->structure scratchBuffer:own];
+            }
+            else
+            {
+                [encoder buildAccelerationStructure:a->structure descriptor:a->descriptor scratchBuffer:own];
+            }
+            scratch += bytes;
+        }
+    }
+}
+
+void gpuDestroyAccelerationStructure(GpuAccelerationStructure as)
+{
+    @autoreleasepool
+    {
+        delete as;
+    }
+}
 #endif // GPU_RAY_TRACING_EXTENSION

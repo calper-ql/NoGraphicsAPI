@@ -30,7 +30,12 @@
 # those with the C++ compiler. It catches members that alignas() padding (which
 # only C++ applies) or bool (1 byte in C++, 4 on the GPU) moves or resizes, and
 # array strides that differ. Needs the ngapi-layout-check target from ngapi.cmake.
+#
+# With NGAPI_METAL_BACKEND, OUTPUT holds the shader in Metal's language instead, whatever its extension,
+# so that apps load the same file. Structs behind pointers are laid out there as in SPIR-V, but for bool,
+# which the check doesn't allow anyway, so the check still goes by the SPIR-V. Shaders see NGAPI_METAL.
 
+set(_NGAPI_SHADER_CMAKE_DIR "${CMAKE_CURRENT_LIST_DIR}")
 if(NOT DEFINED NGAPI_SHADER_INCLUDE_DIR)
     get_filename_component(NGAPI_SHADER_INCLUDE_DIR "${CMAKE_CURRENT_LIST_DIR}/../include" ABSOLUTE)
 endif()
@@ -103,6 +108,19 @@ function(compile_shader)
         -I "${NGAPI_SHADER_INCLUDE_DIR}"
         -warnings-disable 39001) # Sampler.h aliases the sampler heap binding on purpose
 
+    if(NGAPI_METAL_BACKEND)
+        set(WORK "${CMAKE_CURRENT_BINARY_DIR}/ngapi-shaders/${S_OUTPUT}")
+        get_filename_component(WORK_DIR "${WORK}" DIRECTORY)
+        set(FINISH "${_NGAPI_SHADER_CMAKE_DIR}/FinishMetalShader.cmake")
+        list(APPEND S_EXTRA_DEPENDS "${FINISH}")
+        set(OUT_COMMANDS
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${WORK_DIR}"
+            COMMAND "${SLANGC}" "${S_SOURCE}" -target metal ${STAGE_ENTRY_ARGS} -DNGAPI_METAL -warnings-disable 40100
+                -I "${NGAPI_SHADER_INCLUDE_DIR}" -line-directive-mode none
+                -reflection-json "${WORK}.json" -o "${WORK}.metal"
+            COMMAND ${CMAKE_COMMAND} "-DIN=${WORK}.metal" "-DREFLECTION=${WORK}.json" "-DOUT=${OUT}" -P "${FINISH}")
+    endif()
+
     if(NGAPI_SHADER_LAYOUT_CHECK AND TARGET ngapi-layout-check AND CMAKE_CXX_COMPILER AND NOT CMAKE_CROSSCOMPILING)
         # Compile to a scratch .spv, generate the layout check from it and
         # syntax-check that with the C++ compiler. OUT is only written once the
@@ -110,21 +128,27 @@ function(compile_shader)
         set(CHECK "${CMAKE_CURRENT_BINARY_DIR}/ngapi-layout-check/${S_OUTPUT}")
         get_filename_component(CHECK_DIR "${CHECK}" DIRECTORY)
         _ngapi_layout_check_command(CHECK_COMMAND "${CHECK}.cpp")
+        if(NOT NGAPI_METAL_BACKEND)
+            set(OUT_COMMANDS COMMAND ${CMAKE_COMMAND} -E copy "${CHECK}" "${OUT}")
+        endif()
         add_custom_command(
             OUTPUT "${OUT}"
             COMMAND ${CMAKE_COMMAND} -E make_directory "${OUT_DIR}" "${CHECK_DIR}"
             COMMAND ${SLANGC_COMMAND} -o "${CHECK}" -depfile "${CHECK}.d"
             COMMAND $<TARGET_FILE:ngapi-layout-check> "${CHECK}" "${CHECK}.d" "${CHECK}.cpp" "${S_OUTPUT}"
             COMMAND ${CHECK_COMMAND}
-            COMMAND ${CMAKE_COMMAND} -E copy "${CHECK}" "${OUT}"
+            ${OUT_COMMANDS}
             DEPENDS "${S_SOURCE}" ${S_EXTRA_DEPENDS} ngapi-layout-check
             COMMENT "Compiling shader ${S_OUTPUT} (checking C++/GPU struct layouts)"
             VERBATIM)
     else()
+        if(NOT NGAPI_METAL_BACKEND)
+            set(OUT_COMMANDS COMMAND ${SLANGC_COMMAND} -o "${OUT}")
+        endif()
         add_custom_command(
             OUTPUT "${OUT}"
             COMMAND ${CMAKE_COMMAND} -E make_directory "${OUT_DIR}"
-            COMMAND ${SLANGC_COMMAND} -o "${OUT}"
+            ${OUT_COMMANDS}
             DEPENDS "${S_SOURCE}" ${S_EXTRA_DEPENDS}
             COMMENT "Compiling shader ${S_OUTPUT}"
             VERBATIM)

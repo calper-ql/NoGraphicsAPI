@@ -193,10 +193,19 @@ int main(int argc, char** argv)
     {
         std::mt19937 gen(SEED + 1);
         std::uniform_real_distribution<float> dis(-2.5f, 2.5f);
+        // In an order of its own, as compilers differ in theirs for a call's arguments: the golden's is z first.
+        const auto randomVec3 = [&]
+        {
+            glm::vec3 v;
+            v.z = dis(gen);
+            v.y = dis(gen);
+            v.x = dis(gen);
+            return v;
+        };
         for (uint32_t i = 0; i < cubeCount; ++i)
         {
-            glm::quat rotation = glm::quat(glm::vec3(dis(gen), dis(gen), dis(gen) - 5.0f));
-            glm::mat4 model = glm::translate(glm::mat4(1.0f), glm::vec3(dis(gen), dis(gen), dis(gen))) * glm::toMat4(rotation) * glm::scale(glm::mat4(1.0f), glm::vec3(scale));
+            glm::quat rotation = glm::quat(randomVec3() - glm::vec3(0.0f, 0.0f, 5.0f));
+            glm::mat4 model = glm::translate(glm::mat4(1.0f), randomVec3()) * glm::toMat4(rotation) * glm::scale(glm::mat4(1.0f), glm::vec3(scale));
             instances.cpu[i].transform = float3x4{
                 { model[0][0], model[1][0], model[2][0], model[3][0] },
                 { model[0][1], model[1][1], model[2][1], model[3][1] },

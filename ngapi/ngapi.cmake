@@ -12,6 +12,9 @@
 #
 #   target_link_libraries(your_app PRIVATE ngapi::ngapi)
 #
+# On macOS the library is made of Metal 4 instead of Vulkan (NGAPI_METAL_BACKEND) and needs macOS 26, an
+# Apple GPU and nothing else. Elsewhere:
+#
 # Requirements: CMake 3.22+, a C++20 compiler, and the Vulkan loader/headers
 # (find_package(Vulkan)). Nothing else — the one library dependency,
 # vk-bootstrap, is resolved automatically below, and the library's internal
@@ -35,6 +38,13 @@ endif()
 set(NGAPI_DIR "${CMAKE_CURRENT_LIST_DIR}")
 set(NGAPI_INCLUDE_DIR "${NGAPI_DIR}/include")
 
+set(NGAPI_METAL_BACKEND_DEFAULT OFF)
+if(APPLE)
+    set(NGAPI_METAL_BACKEND_DEFAULT ON)
+endif()
+option(NGAPI_METAL_BACKEND "Use Metal 4 instead of Vulkan" ${NGAPI_METAL_BACKEND_DEFAULT})
+
+if(NOT NGAPI_METAL_BACKEND)
 # ngapi's link interface names Vulkan::Vulkan, which consumers resolve from
 # their own directories — but find_package() imported targets are scoped to
 # the directory that created them, so promote ours to global. (Skipped when
@@ -71,17 +81,25 @@ if(NOT TARGET vk-bootstrap::vk-bootstrap)
         FetchContent_MakeAvailable(vk-bootstrap)
     endif()
 endif()
+endif() # NOT NGAPI_METAL_BACKEND
 
 # ---------------------------------------------------------------------------
 # The library
 # ---------------------------------------------------------------------------
-add_library(ngapi STATIC "${NGAPI_DIR}/src/NoGraphicsAPI_Impl.cpp")
+if(NGAPI_METAL_BACKEND)
+    add_library(ngapi STATIC "${NGAPI_DIR}/src/NoGraphicsAPI_Metal.mm")
+    target_compile_options(ngapi PRIVATE -fobjc-arc)
+    target_compile_definitions(ngapi PUBLIC NGAPI_METAL)
+    target_link_libraries(ngapi PRIVATE "-framework Metal" "-framework Foundation" "-framework QuartzCore")
+else()
+    add_library(ngapi STATIC "${NGAPI_DIR}/src/NoGraphicsAPI_Impl.cpp")
+    target_link_libraries(ngapi PRIVATE Vulkan::Vulkan vk-bootstrap::vk-bootstrap)
+endif()
 add_library(ngapi::ngapi ALIAS ngapi)
 
 target_compile_features(ngapi PUBLIC cxx_std_20)
 target_include_directories(ngapi PUBLIC "${NGAPI_INCLUDE_DIR}")
 target_include_directories(ngapi PRIVATE "${NGAPI_DIR}/src" "${NGAPI_DIR}/shaders")
-target_link_libraries(ngapi PRIVATE Vulkan::Vulkan vk-bootstrap::vk-bootstrap)
 
 # Host tool behind compile_shader's C++/GPU struct layout check (see
 # tools/LayoutCheck.cpp and NGAPI_SHADER_LAYOUT_CHECK); only built when a
@@ -89,5 +107,5 @@ target_link_libraries(ngapi PRIVATE Vulkan::Vulkan vk-bootstrap::vk-bootstrap)
 add_executable(ngapi-layout-check EXCLUDE_FROM_ALL "${NGAPI_DIR}/tools/LayoutCheck.cpp")
 target_compile_features(ngapi-layout-check PRIVATE cxx_std_17)
 
-# Lets consumers `include(CompileShaders)` for slang -> SPIR-V compilation.
+# Lets consumers `include(CompileShaders)` for shader compilation.
 list(APPEND CMAKE_MODULE_PATH "${NGAPI_DIR}/cmake")

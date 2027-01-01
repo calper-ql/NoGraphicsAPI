@@ -85,6 +85,22 @@
 // Implementation detail: the hardware sampler heap (descriptor set 2) that
 // sampler slots index into, aliased once per sampling flavor. The
 // implementation owns its contents — user code never references these.
+#ifdef NGAPI_METAL
+// As the texture heap in Texture.h, but the library's own.
+struct NgapiSamplerEntry<T : IOpaqueDescriptor>
+{
+    DescriptorHandle<T> sampler;
+};
+struct NgapiSamplerHeap<T : IOpaqueDescriptor>
+{
+    __subscript(uint index)->T
+    {
+        get { return *((NgapiSamplerEntry<T>*)ngapiHeaps.samplers)[index].sampler; }
+    }
+};
+static const NgapiSamplerHeap<SamplerState> ngapiSamplerHeap = {};
+static const NgapiSamplerHeap<SamplerComparisonState> ngapiSamplerCmpHeap = {};
+#else
 #pragma warning(push)
 #pragma warning(disable : 39001) // they overlap on purpose
 [[vk::binding(0, 2)]]
@@ -92,6 +108,7 @@ SamplerState ngapiSamplerHeap[];
 [[vk::binding(0, 2)]]
 SamplerComparisonState ngapiSamplerCmpHeap[];
 #pragma warning(pop)
+#endif // NGAPI_METAL
 
 #define NGAPI_SAMPLER_BITS(minF, magF, mipF, aU, aV, aW, maxAniso, border, compare) \
     ((minF) | ((magF) << 1) | ((mipF) << 2) | ((aU) << 3) | ((aV) << 6) | ((aW) << 9) | ((maxAniso) << 12) | ((border) << 17) | ((compare) << 19))

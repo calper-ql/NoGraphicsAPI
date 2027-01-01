@@ -18,6 +18,15 @@
 
 #define AccelerationStructure uint64_t
 
+#ifdef NGAPI_METAL
+// Metal can't make an acceleration structure of its address, so the library writes Metal's handle of it there.
+RaytracingAccelerationStructure ngapiAccelerationStructure(uint64_t address)
+{
+    return *((DescriptorHandle<RaytracingAccelerationStructure>*)address);
+}
+#define RaytracingAccelerationStructure(address) ngapiAccelerationStructure(address)
+#endif
+
 #endif
 
 // The texture heap, and typed indices into it: Tex2D, Tex3D, RWTex2D, ...

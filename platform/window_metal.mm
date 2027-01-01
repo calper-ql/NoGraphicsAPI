@@ -1,13 +1,10 @@
 // Cocoa + CAMetalLayer windowing backend for the Metal samples.
 // Provides the same ngapi:: interface as window_glfw.cpp / window_sdl3.cpp.
-// createSurface() passes the CAMetalLayer pointer (as void*) to
-// gpuCreateSurface(), which the Metal backend stores in GpuSurface_T.
 
 #define GPU_EXPOSE_INTERNAL
 #include "window.h"
 
 #import <Cocoa/Cocoa.h>
-#import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 
 #include <array>
@@ -71,7 +68,9 @@ namespace ngapi
 {
     struct Window
     {
-        NSWindow*            nsWindow  = nil;
+        NSWindow*            nsWindow  = nil; // nil: the window is inside another one
+        NSView*              view      = nil;
+        GpuSurface           surface   = nullptr;
         CAMetalLayer*        layer     = nil;
         NgapiWindowDelegate* delegate  = nil;
         bool                 closeRequested = false;
@@ -102,69 +101,114 @@ namespace ngapi
         }
     }
 
+    // A view that is a CAMetalLayer. Its images have a pixel for each of the window's points.
+    static void createView(Window* w, NSRect frame)
+    {
+        w->layer = [CAMetalLayer layer];
+        w->layer.drawableSize = frame.size;
+        w->view = [[NSView alloc] initWithFrame:frame];
+        w->view.layer = w->layer;
+        w->view.wantsLayer = YES;
+    }
+
     Window* createWindow(const char* title, int width, int height)
     {
         ngapi_initNSApp();
+        @autoreleasepool
+        {
+            NSRect frame = NSMakeRect(0, 0, width, height);
+            NSWindowStyleMask style =
+                NSWindowStyleMaskTitled |
+                NSWindowStyleMaskClosable |
+                NSWindowStyleMaskMiniaturizable;
 
-        NSRect frame = NSMakeRect(0, 0, (CGFloat)width, (CGFloat)height);
-        NSWindowStyleMask style =
-            NSWindowStyleMaskTitled |
-            NSWindowStyleMaskClosable |
-            NSWindowStyleMaskMiniaturizable;
+            Window* w = new Window();
+            w->nsWindow = [[NSWindow alloc]
+                initWithContentRect:frame
+                          styleMask:style
+                            backing:NSBackingStoreBuffered
+                              defer:NO];
+            w->nsWindow.releasedWhenClosed = NO; // that is up to the reference above
+            [w->nsWindow setTitle:[NSString stringWithUTF8String:title]];
+            [w->nsWindow center];
+            createView(w, frame);
+            [w->nsWindow setContentView:w->view];
+            [w->nsWindow makeKeyAndOrderFront:nil];
+            w->delegate = [[NgapiWindowDelegate alloc] initWithFlag:&w->closeRequested];
+            [w->nsWindow setDelegate:w->delegate];
+            if (const char* s = getenv("NGAPI_MAX_FRAMES"))
+                w->maxFrames = atol(s);
+            return w;
+        }
+    }
 
-        NSWindow* nsw = [[NSWindow alloc]
-            initWithContentRect:frame
-                      styleMask:style
-                        backing:NSBackingStoreBuffered
-                          defer:NO];
-        [nsw setTitle:[NSString stringWithUTF8String:title]];
-        [nsw center];
+    // (Cocoa counts y from the bottom.)
+    static NSRect frameIn(Window* parent, int x, int y, int width, int height)
+    {
+        return NSMakeRect(x, parent->view.bounds.size.height - y - height, width, height);
+    }
 
-        // Embed a CAMetalLayer in the content view.
-        NSView* view = [[NSView alloc] initWithFrame:frame];
-        view.wantsLayer = YES;
+    Window* createWindowIn(Window* parent, int x, int y, int width, int height)
+    {
+        @autoreleasepool
+        {
+            Window* w = new Window();
+            createView(w, frameIn(parent, x, y, width, height));
+            w->view.autoresizingMask = NSViewMinYMargin; // stays at the top
+            [parent->view addSubview:w->view];
+            return w;
+        }
+    }
 
-        CAMetalLayer* layer = [CAMetalLayer layer];
-        layer.device        = MTLCreateSystemDefaultDevice();
-        layer.pixelFormat   = MTLPixelFormatBGRA8Unorm;
-        layer.framebufferOnly = NO; // allow compute writes to drawable texture
-        layer.drawableSize  = CGSizeMake((CGFloat)width, (CGFloat)height);
-        view.layer = layer;
-
-        [nsw setContentView:view];
-        [nsw makeKeyAndOrderFront:nil];
-
-        Window* w       = new Window();
-        w->nsWindow     = nsw;
-        w->layer        = layer;
-        w->delegate     = [[NgapiWindowDelegate alloc] initWithFlag:&w->closeRequested];
-        [nsw setDelegate:w->delegate];
-        if (const char* s = getenv("NGAPI_MAX_FRAMES"))
-            w->maxFrames = atol(s);
-        return w;
+    void resizeWindow(Window* window, int width, int height)
+    {
+        @autoreleasepool
+        {
+            if (window->nsWindow != nil)
+            {
+                [window->nsWindow setContentSize:NSMakeSize(width, height)];
+            }
+            else
+            {
+                NSRect frame = window->view.frame;
+                frame.origin.y += frame.size.height - height;
+                frame.size = NSMakeSize(width, height);
+                window->view.frame = frame;
+            }
+            gpuSetSurfaceSize(window->surface, static_cast<uint32_t>(width), static_cast<uint32_t>(height));
+        }
     }
 
     void destroyWindow(Window* window)
     {
         if (!window) return;
-        [window->nsWindow setDelegate:nil];
-        [window->nsWindow close];
-        delete window;
+        @autoreleasepool
+        {
+            [window->nsWindow setDelegate:nil];
+            [window->nsWindow close];
+            [window->view removeFromSuperview];
+            delete window;
+        }
     }
 
     GpuSurface createSurface(Window* window)
     {
-        // Pass the CAMetalLayer as void* — the Metal backend stores it in GpuSurface_T.
-        return gpuCreateSurface((__bridge void*)window->layer);
+        // The surface is the CAMetalLayer.
+        const NSSize size = window->view.bounds.size;
+        window->surface = gpuCreateSurface((__bridge void*)window->layer, static_cast<uint32_t>(size.width), static_cast<uint32_t>(size.height));
+        return window->surface;
     }
 
-    void destroySurface(Window* /*window*/, GpuSurface surface)
+    void destroySurface(Window* window, GpuSurface surface)
     {
+        window->surface = nullptr;
         gpuDestroySurface(surface);
     }
 
     void pollEvents(Window* window)
     {
+        @autoreleasepool
+        {
         // Reset per-frame pressed state.
         window->pressed.fill(false);
 
@@ -188,6 +232,11 @@ namespace ngapi
                     window->closeRequested = true;
             }
             [NSApp sendEvent:event];
+        }
+        [NSApp updateWindows];
+
+        const NSSize size = window->view.bounds.size;
+        gpuSetSurfaceSize(window->surface, static_cast<uint32_t>(size.width), static_cast<uint32_t>(size.height));
         }
 
         if (window->maxFrames >= 0 && ++window->frameCount >= window->maxFrames)
