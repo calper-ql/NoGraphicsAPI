@@ -8,6 +8,13 @@ The number is in [`NoGraphicsAPI.h`](ngapi/include/NoGraphicsAPI.h), as
 shaders. While it starts with 0, the middle one goes up when programs have to
 change, and the last one for everything else.
 
+## 0.1.1
+
+### New
+
+- `GpuMemoryStats::available`: how much memory the driver
+  [can still give](docs/memory.md#how-much-is-left) your program.
+
 ## 0.1.0
 
 The first version with a number. The [guides](docs/README.md) are about everything

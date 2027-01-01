@@ -169,6 +169,10 @@ namespace
             gpuFree(device, large);
         }
 
+        // (test_errors has the exact numbers, from a made-up driver.)
+        const uint64_t available[] = { gpuMemoryStats(device, MEMORY_DEFAULT).available, gpuMemoryStats(device, MEMORY_GPU).available, gpuMemoryStats(device, MEMORY_READBACK).available };
+        check(available[0] > 0 && available[1] > 0 && available[2] > 0, "the driver has " + std::to_string(available[0] / MB) + ", " + std::to_string(available[1] / MB) + " and " + std::to_string(available[2] / MB) + " MB more for them");
+
         const GpuMemoryStats none = gpuMemoryStats(device, MEMORY_DESCRIPTOR);
         gpuReserveMemory(device, MEMORY_DESCRIPTOR, MB);
         check(none.reserved == 0 && gpuMemoryStats(device, MEMORY_DESCRIPTOR).reserved == 0, "MEMORY_DESCRIPTOR has no pool");

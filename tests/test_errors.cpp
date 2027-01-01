@@ -273,6 +273,44 @@ namespace
         check(messages.empty(), "the device can be destroyed after that");
     }
 
+    // How much memory the driver can still give: what it says, or else what the library hasn't taken.
+    void testAvailable(uint32_t deviceIndex)
+    {
+        constexpr uint64_t MB = 1 << 20;
+        const GpuDeviceDesc desc = gpuDeviceDesc(deviceIndex);
+        auto device = gpuCreateDevice(deviceIndex);
+        const auto stats = [&](MEMORY memory)
+        { return gpuMemoryStats(device, memory); };
+
+        const GpuMemoryStats before = stats(MEMORY_GPU);
+        check(before.available > 0 && before.available < desc.dedicatedMemory, "what the library has isn't available");
+        gpuReserveMemory(device, MEMORY_GPU, before.reserved + 300 * MB);
+        const GpuMemoryStats after = stats(MEMORY_GPU);
+        check(after.reserved >= before.reserved + 300 * MB && before.available - after.available == after.reserved - before.reserved, "  nor is what it takes");
+        void* heap = gpuMalloc(device, 4 * MB, MEMORY_DESCRIPTOR);
+        const uint64_t withHeap = stats(MEMORY_GPU).available;
+        gpuFree(device, heap);
+        check(withHeap <= after.available - 4 * MB && stats(MEMORY_GPU).available == after.available, "  a texture heap too, until it is freed");
+        gpuDestroyDevice(device);
+
+        faults->memoryBudget = true;
+        faults->heapBudget[0] = 1000 * MB;
+        faults->heapBudget[1] = 2000 * MB;
+        faults->heapUsage = 300 * MB;
+        device = gpuCreateDevice(deviceIndex);
+        check(stats(MEMORY_GPU).available == 700 * MB && stats(MEMORY_DEFAULT).available == 700 * MB, "if the driver tells what is available, it is that");
+        const uint64_t readback = stats(MEMORY_READBACK).available;
+        check(readback == 1700 * MB || (readback == 700 * MB && !desc.discrete), "  for each kind of memory where that is");
+        check(stats(MEMORY_DESCRIPTOR).available == 0, "  but not for MEMORY_DESCRIPTOR, which has no pool");
+        faults->heapUsage = 1000 * MB;
+        const uint64_t none = stats(MEMORY_GPU).available;
+        faults->heapUsage = 1100 * MB;
+        check(none == 0 && stats(MEMORY_GPU).available == 0, "  and never less than nothing, also if the program has more than it should");
+        gpuDestroyDevice(device);
+        faults->memoryBudget = false;
+        check(messages.empty(), "  without a message");
+    }
+
     void testPipelines(GpuDevice device)
     {
         auto compute = shader("compute/Compute");
@@ -802,12 +840,18 @@ namespace
         expect("  what has the most of the page first", "\n  it read @: in or near \"particles\" (65536 bytes of MEMORY_GPU), \"large\" (4096 bytes of MEMORY_GPU), \"before\" (17408 bytes of MEMORY_GPU) or 2 more", [](Crash& crash)
                {
                    // A page with the end of one, two small ones, a larger one, and the start of the one that it was.
-                   void* before = crash.memory.emplace_back(gpuMalloc(crash.device, PAGE + 1024, PAGE, MEMORY_GPU, "before"));
+                   // (gpuMalloc's align wouldn't do: it is from the start of a block, which can be anywhere on lavapipe.)
+                   const auto end = reinterpret_cast<uintptr_t>(crash.allocate(1024, MEMORY_GPU, "first")) + 1024;
+                   if (end % PAGE != 0)
+                   {
+                       crash.allocate(PAGE - end % PAGE, MEMORY_GPU, "up to a page");
+                   }
+                   char* before = crash.allocate(PAGE + 1024, MEMORY_GPU, "before");
                    crash.allocate(1024, MEMORY_GPU, "small");
                    crash.allocate(1024, MEMORY_GPU, "small");
                    crash.allocate(4096, MEMORY_GPU, "large");
                    crash.allocate(65536, MEMORY_GPU, "particles");
-                   crash.at(static_cast<char*>(before) + PAGE, PAGE); });
+                   crash.at(before + PAGE, PAGE); });
         expect("freed memory", "\n  it read @: in \"old heap\" (32768 bytes of MEMORY_DESCRIPTOR), which was freed", [](Crash& crash)
                {
                    void* heap = gpuMalloc(crash.device, 32768, MEMORY_DESCRIPTOR, "old heap");
@@ -1493,6 +1537,7 @@ int main(int argc, char** argv)
     test::beginValidationCapture();
     testLittleMemory(args.device);
     testSpares(args.device);
+    testAvailable(args.device);
     testWhyLost(args.device, false);
     testWhichReports(args.device, !validationIsOlder());
     testHeapInUse(args.device);

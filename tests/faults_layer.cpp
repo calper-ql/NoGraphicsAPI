@@ -100,6 +100,10 @@ namespace
         {
             remove(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
         }
+        if (faults.memoryBudget)
+        {
+            remove(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+        }
         const bool withFaults = faults.faultExtension && remove(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
         const bool withReports = faults.reportExtension && remove(VK_KHR_DEVICE_FAULT_EXTENSION_NAME);
         tellsFaults = faults.reports = false;
@@ -165,6 +169,26 @@ namespace
             {
                 const auto reports = reinterpret_cast<VkPhysicalDeviceFaultFeaturesKHR*>(next);
                 reports->deviceFault = reports->deviceFaultReportMasked = faults.reportFeature;
+            }
+        }
+    }
+
+    // Without the extension it is 1 byte, which the library then mustn't ask for.
+    VKAPI_ATTR void VKAPI_CALL memoryProperties(VkPhysicalDevice device, VkPhysicalDeviceMemoryProperties2* properties)
+    {
+        nextInstance<PFN_vkGetPhysicalDeviceMemoryProperties2>("vkGetPhysicalDeviceMemoryProperties2")(device, properties);
+        for (auto next = static_cast<VkBaseOutStructure*>(properties->pNext); next != nullptr; next = next->pNext)
+        {
+            if (next->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT)
+            {
+                continue;
+            }
+            const auto budget = reinterpret_cast<VkPhysicalDeviceMemoryBudgetPropertiesEXT*>(next);
+            for (uint32_t i = 0; i < properties->memoryProperties.memoryHeapCount; i++)
+            {
+                const bool video = properties->memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
+                budget->heapBudget[i] = faults.memoryBudget ? faults.heapBudget[video ? 0 : 1] : 1;
+                budget->heapUsage[i] = faults.memoryBudget ? faults.heapUsage : 0;
             }
         }
     }
@@ -277,7 +301,7 @@ namespace
                       {
                           const auto is = [&](const char* name)
                           { return name != nullptr && std::strcmp(extension.extensionName, name) == 0; };
-                          return is(faults.missingExtension) || is(VK_EXT_DEVICE_FAULT_EXTENSION_NAME) || is(VK_KHR_DEVICE_FAULT_EXTENSION_NAME) || is(VK_AMD_BUFFER_MARKER_EXTENSION_NAME); });
+                          return is(faults.missingExtension) || is(VK_EXT_DEVICE_FAULT_EXTENSION_NAME) || is(VK_KHR_DEVICE_FAULT_EXTENSION_NAME) || is(VK_AMD_BUFFER_MARKER_EXTENSION_NAME) || is(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME); });
         if (faults.faultExtension)
         {
             all.push_back({ VK_EXT_DEVICE_FAULT_EXTENSION_NAME, VK_EXT_DEVICE_FAULT_SPEC_VERSION });
@@ -289,6 +313,10 @@ namespace
         if (faults.bufferMarkers)
         {
             all.push_back({ VK_AMD_BUFFER_MARKER_EXTENSION_NAME, VK_AMD_BUFFER_MARKER_SPEC_VERSION });
+        }
+        if (faults.memoryBudget)
+        {
+            all.push_back({ VK_EXT_MEMORY_BUDGET_EXTENSION_NAME, VK_EXT_MEMORY_BUDGET_SPEC_VERSION });
         }
         const uint32_t kept = static_cast<uint32_t>(all.size());
         *count = properties != nullptr ? std::min(*count, kept) : kept;
@@ -571,6 +599,8 @@ namespace
         { "vkGetPhysicalDeviceSurfaceCapabilitiesKHR", any(&surfaceCapabilities) },
         { "vkGetPhysicalDeviceFeatures2", any(&deviceFeatures) },
         { "vkGetPhysicalDeviceFeatures2KHR", any(&deviceFeatures) },
+        { "vkGetPhysicalDeviceMemoryProperties2", any(&memoryProperties) },
+        { "vkGetPhysicalDeviceMemoryProperties2KHR", any(&memoryProperties) },
     };
     const std::map<std::string, PFN_vkVoidFunction> deviceFunctions = {
         { "vkGetDeviceProcAddr", any(&getDeviceProcAddr) },

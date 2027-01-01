@@ -798,6 +798,7 @@ struct Allocation
 {
     VkBuffer buffer = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
+    uint32_t heap = 0; // of the device's memory
     VkDeviceSize size = 0;
     VkDeviceAddress address = 0;
     void* ptr = nullptr;
@@ -1077,8 +1078,9 @@ struct VulkanDevice
     // For whyLost: the device has VK_KHR_device_fault, or else VK_EXT_device_fault.
     PFN_vkGetDeviceFaultReportsKHR getDeviceFaultReports = nullptr;
     bool tellsFaults = false;
-    bool marksParts = false; // the device has VK_AMD_buffer_marker: see mark
-    std::string whereLost;   // for the message about that; not changed once `lost` is set
+    bool marksParts = false;  // the device has VK_AMD_buffer_marker: see mark
+    bool tellsBudget = false; // the device has VK_EXT_memory_budget: see available
+    std::string whereLost;    // for the message about that; not changed once `lost` is set
     VkSampler defaultSampler = VK_NULL_HANDLE;
     std::map<VkPipelineBindPoint, VkPipelineLayout> layout;
     VkDescriptorSetLayout textureSetLayout = VK_NULL_HANDLE;
@@ -1116,7 +1118,8 @@ struct VulkanDevice
     std::map<uintptr_t, Allocation> allocationsByPtr;
     // MEMORY_DESCRIPTOR allocations, which have no pool. Shared with the command buffers that use them.
     std::map<VkDeviceAddress, std::shared_ptr<const NamedBytes>> liveDescriptors;
-    std::deque<NamedMemory> freedMemory; // what was in the last few that were freed, the latest first: the GPU can crash there
+    VkDeviceSize taken[VK_MAX_MEMORY_HEAPS] = {}; // by all allocations, from each of the device's heaps
+    std::deque<NamedMemory> freedMemory;          // what was in the last few that were freed, the latest first: the GPU can crash there
     Allocation samplerDescriptors;
     // gpuMalloc's pools, by MEMORY: DEFAULT, GPU, READBACK (MEMORY_DESCRIPTOR: allocations of their own).
     MemoryPool pools[3];
@@ -1361,6 +1364,7 @@ struct VulkanDevice
         vulkanDevice->tellsFaults = !tellsReports && supportedFaults.deviceFault && vulkanDevice->physicalDevice.enable_extension_if_present(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
 
         vulkanDevice->marksParts = vulkanDevice->physicalDevice.enable_extension_if_present(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
+        vulkanDevice->tellsBudget = vulkanDevice->physicalDevice.enable_extension_if_present(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 
         vulkanDevice->physicalDevice.features.shaderInt64 = VK_TRUE;
         vulkanDevice->physicalDevice.features.samplerAnisotropy = VK_TRUE; // static samplers can request anisotropy
@@ -1665,6 +1669,7 @@ struct VulkanDevice
             }
             freedMemory.insert(freedMemory.begin(), had.begin(), had.end());
             freedMemory.resize(std::min<size_t>(freedMemory.size(), 256));
+            taken[alloc.heap] -= alloc.size;
             allocationsByAddress.erase(alloc.address);
             if (alloc.ptr)
             {
@@ -1730,8 +1735,8 @@ struct VulkanDevice
 
         const auto fits = [&]
         {
-            const VkDeviceSize heap = memoryProperties.memoryHeaps[memoryProperties.memoryTypes[allocInfo.memoryTypeIndex].heapIndex].size;
-            return allocInfo.allocationSize <= std::min(heap, allocationProperties.maxMemoryAllocationSize);
+            alloc.heap = memoryProperties.memoryTypes[allocInfo.memoryTypeIndex].heapIndex;
+            return allocInfo.allocationSize <= std::min(memoryProperties.memoryHeaps[alloc.heap].size, allocationProperties.maxMemoryAllocationSize);
         };
         if (allocInfo.memoryTypeIndex == UINT32_MAX || !fits() || dispatchTable.allocateMemory(&allocInfo, nullptr, &alloc.memory) != VK_SUCCESS)
         {
@@ -1760,6 +1765,7 @@ struct VulkanDevice
             std::unique_lock lock(allocationsMutex);
             std::erase_if(freedMemory, [&](const NamedMemory& memory)
                           { return memory.address < alloc.address + alloc.size && alloc.address < memory.address + memory.range.bytes; });
+            taken[alloc.heap] += alloc.size;
             allocationsByAddress[alloc.address] = alloc;
             if (alloc.ptr)
             {
@@ -1768,6 +1774,32 @@ struct VulkanDevice
         }
 
         return alloc;
+    }
+
+    // How many more bytes a pool could get from the driver, as far as that can tell. Without VK_EXT_memory_budget,
+    // it is what the library hasn't taken: what other programs have isn't known then.
+    VkDeviceSize available(const MemoryPool& pool)
+    {
+        const uint32_t type = findMemoryType(UINT32_MAX, pool.properties);
+        if (type == UINT32_MAX)
+        {
+            return 0;
+        }
+        const uint32_t heap = memoryProperties.memoryTypes[type].heapIndex;
+        if (!tellsBudget)
+        {
+            std::shared_lock lock(allocationsMutex);
+            const VkDeviceSize size = memoryProperties.memoryHeaps[heap].size;
+            return size - std::min(size, taken[heap]);
+        }
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = {};
+        budget.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+        VkPhysicalDeviceMemoryProperties2 properties = {};
+        properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
+        properties.pNext = &budget;
+        vulkanInstance->instanceDispatchTable.getPhysicalDeviceMemoryProperties2(physicalDevice, &properties);
+        // The budget is for all that this program has, and can be less than it has.
+        return budget.heapBudget[heap] - std::min(budget.heapBudget[heap], budget.heapUsage[heap]);
     }
 
     // The pools' buffers' usages and memory, as gpuMalloc made each allocation's before, and their
@@ -3068,8 +3100,10 @@ GpuMemoryStats gpuMemoryStats(GpuDevice device, MEMORY memory)
         return {};
     }
     MemoryPool& pool = device->vulkanDevice->pools[memory];
+    const VkDeviceSize available = device->vulkanDevice->available(pool);
     std::scoped_lock lock(pool.mutex);
     GpuMemoryStats stats = pool.stats;
+    stats.available = available;
     for (auto& block : pool.blocks)
     {
         stats.largestFree = std::max<uint64_t>(stats.largestFree, block->ranges.largestFree());

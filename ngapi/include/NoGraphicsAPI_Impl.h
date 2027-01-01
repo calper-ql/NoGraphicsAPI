@@ -640,6 +640,10 @@ struct GpuMemoryStats
     uint64_t grown = 0;       // blocks made because the pool had no room
     uint64_t largestFree = 0; // the longest free range in any block
     uint64_t freeRanges = 0;
+    // Bytes that the driver can still give this program, for more blocks. A guide, not a promise: other
+    // programs take from them too, and so do the other MEMORYs that are in the same place, as
+    // MEMORY_DEFAULT and MEMORY_GPU usually are.
+    uint64_t available = 0;
 };
 void gpuReserveMemory(GpuDevice device, MEMORY memory, uint64_t bytes);
 GpuMemoryStats gpuMemoryStats(GpuDevice device, MEMORY memory);

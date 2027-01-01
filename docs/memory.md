@@ -62,6 +62,28 @@ gpuMemCpy(commandBuffer, fast, numbersGpu, 1024 * sizeof(float)); // destination
 gpuBarrier(commandBuffer, STAGE_TRANSFER, STAGE_COMPUTE);
 ```
 
+## How much is left
+
+```cpp
+if (gpuMemoryStats(device, MEMORY_GPU).available < 500'000'000)
+{
+    useSmallerTextures();
+}
+```
+
+`available` is how many bytes the driver can still give your program. What is free
+in the blocks that it already has, `reserved - used`, comes on top.
+
+- It is a guide, not a promise. Other programs use the same memory, so there can be
+  less a moment later. Asking for more than that can work and be slow, or fail.
+- `MEMORY_DEFAULT` and `MEMORY_GPU` are usually in the same memory, so don't add
+  their numbers.
+- It takes a few microseconds, so you can ask in every frame.
+- Memory that went back to the driver can take a few frames to show. On integrated
+  GPUs, the number is only roughly right.
+- If the driver can't tell, it is the size of that memory without what the library
+  took. What other programs use isn't known then.
+
 ## Giving a shader its data
 
 Write one struct, in a header that both C++ and the shader include:

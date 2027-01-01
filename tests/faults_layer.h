@@ -50,6 +50,11 @@ struct Faults
     bool bufferMarkers = false;
     uint32_t marksLeft = UINT32_MAX;
 
+    // VK_EXT_memory_budget, if devices have it: for the heaps of video memory, and for the others.
+    bool memoryBudget = false;
+    VkDeviceSize heapBudget[2] = {};
+    VkDeviceSize heapUsage = 0;
+
     bool nothingDone = false; // semaphores tell no progress
 
     bool validation = false; // whether the library asked for the validation layer
