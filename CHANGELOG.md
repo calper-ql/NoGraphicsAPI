@@ -8,6 +8,13 @@ The number is in [`NoGraphicsAPI.h`](ngapi/include/NoGraphicsAPI.h), as
 shaders. While it starts with 0, the middle one goes up when programs have to
 change, and the last one for everything else.
 
+## 0.1.2
+
+### New
+
+- The indexed draws take [indices of 16 bits](docs/drawing.md#render-passes) too,
+  with `INDEX_TYPE_UINT16` as the last argument.
+
 ## 0.1.1
 
 ### New
@@ -28,7 +35,7 @@ compares with `f8166b8`, from 22 November 2026.
 | `GpuRenderPassDesc::colorTargets`, `loadOp` and `resolveTargets` | `color`, where [each target](docs/drawing.md#render-passes) has its own `texture`, `loadOp` and `resolve` |
 | `GpuRenderPassDesc::depthStencilTarget` and `depthClear` | `depth`, with `texture` and `clearDepth` |
 | `GpuRasterDesc::stencilFormat` | Only `depthFormat`: `FORMAT_D32_FLOAT_S8_UINT` has a stencil |
-| `gpuDrawIndexedInstancedIndirectMulti(...)` | The same, with the most draws it may make as the last argument |
+| `gpuDrawIndexedInstancedIndirectMulti(...)` | The same, with `maxDrawCount`, the most draws it may make, after `drawCountGpu` |
 
 A render pass, for example:
 
@@ -62,6 +69,8 @@ gpuBeginRenderPass(commandBuffer, { .color = { { color }, { normals } }, .depth 
 - **Stencil:** it does nothing without `GpuDepthStencilDesc::stencilTest`.
 - **Acceleration structures:** several in one `gpuBuildAccelerationStructures` need
   scratch memory for the sum of their sizes, no longer for the largest.
+- **Compiling shaders:** with `slangc` 2026.4 to 2026.10.2, neighbouring pixels that
+  use different textures [read the wrong ones](ngapi/README.md#compiling-your-own-shaders).
 
 ### New
 
@@ -78,6 +87,8 @@ gpuBeginRenderPass(commandBuffer, { .color = { { color }, { normals } }, .depth 
   address and the part of the frame it was in, where the driver can tell.
 - `NGAPI_FULL_BARRIERS=1`, to [find a missing barrier](docs/synchronization.md#finding-a-missing-barrier).
 - A choice of present mode for swapchains, and the number of images.
+- `gpuSetSurfaceSize`, for programs that make [their own windows](docs/drawing.md#windows):
+  on Wayland, a swapchain doesn't follow the window's size without it.
 - It runs without a window system.
 
 ### Faster

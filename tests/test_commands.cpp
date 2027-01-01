@@ -900,6 +900,63 @@ namespace
         gpuFreeDepthStencilState(noDepth);
     }
 
+    // Indices of 16 bits, in a place where 32-bit ones can't be. The last corner's is 0xFFFF, which is an index like any
+    // other here and doesn't start a new primitive; the shaders only look at its two lowest bits.
+    void testSmallIndices(Context& ctx)
+    {
+        const uint16_t quad[] = { 0, 1, 2, 2, 1, 0xFFFF };
+        auto memory = ctx.memory.allocate<uint16_t>(7);
+        memcpy(memory.cpu + 1, quad, sizeof(quad));
+        uint16_t* indices = memory.gpu + 1;
+        check(reinterpret_cast<uintptr_t>(indices) % 4 == 2, "indices that don't start at a multiple of 4 bytes");
+
+        ColorTarget colorTarget = { .format = FORMAT_RGBA8_UNORM };
+        const GpuRasterDesc desc = { .colorTargets = Span<ColorTarget>(&colorTarget, 1) };
+        auto pipeline = ctx.graphics("RectVertex", "RectPixel", desc);
+        auto multiPipeline = ctx.graphics("RectMultiVertex", "RectMultiPixel", desc);
+        GpuTexture color = ctx.target(FORMAT_RGBA8_UNORM);
+        constexpr uint32_t HALF = SIZE / 2;
+
+        ctx.pass({ .color = { { color } } }, [&](GpuCommandBuffer cb)
+                 {
+                     gpuSetPipeline(cb, pipeline);
+                     gpuDrawIndexedInstanced(cb, ctx.rect(0, 0, HALF, HALF), ctx.color(GREEN), indices, 6, 1, INDEX_TYPE_UINT16);
+                     ctx.draw(cb, ctx.rect(HALF, 0, SIZE, HALF), ctx.color(RED)); });
+        auto image = ctx.read(color);
+        checkValid(filled(image, 0, 0, HALF, HALF, GREEN) && filled(image, HALF, 0, SIZE, HALF, RED) && filled(image, 0, HALF, SIZE, SIZE, CLEARED),
+                   "  gpuDrawIndexedInstanced with them, and then with 32-bit ones");
+
+        auto args = ctx.memory.allocate<GpuIndirectDrawArgs>(2);
+        args.cpu[0] = args.cpu[1] = { .indexCount = 6, .instanceCount = 1 };
+        ctx.pass({ .color = { { color } } }, [&](GpuCommandBuffer cb)
+                 {
+                     gpuSetPipeline(cb, pipeline);
+                     gpuDrawIndexedInstancedIndirect(cb, ctx.rect(HALF, 0, SIZE, SIZE), ctx.color(GREEN), indices, args.gpu, INDEX_TYPE_UINT16); });
+        checkValid(filledOnly(ctx.read(color), HALF, 0, SIZE, SIZE, GREEN), "  gpuDrawIndexedInstancedIndirect");
+
+        // The second draw has only the second triangle: firstIndex counts indices of this size.
+        args.cpu[1] = { .indexCount = 3, .instanceCount = 1, .firstIndex = 3 };
+        auto rects = ctx.memory.allocate<RectData>(2);
+        rects.cpu[0] = Context::pixelRect(0, 0, HALF, SIZE);
+        rects.cpu[1] = Context::pixelRect(HALF, 0, SIZE, HALF);
+        auto colors = ctx.memory.allocate<RectColor>(2);
+        colors.cpu[0].color = GREEN;
+        colors.cpu[1].color = RED;
+        auto count = ctx.memory.allocate<uint32_t>();
+        *count.cpu = 2;
+        for (uint32_t* counted : { count.gpu, static_cast<uint32_t*>(nullptr) })
+        {
+            ctx.pass({ .color = { { color } } }, [&](GpuCommandBuffer cb)
+                     {
+                         gpuSetPipeline(cb, multiPipeline);
+                         gpuDrawIndexedInstancedIndirectMulti(cb, rects.gpu, sizeof(RectData), colors.gpu, sizeof(RectColor), indices, args.gpu, counted, 2, INDEX_TYPE_UINT16); });
+            image = ctx.read(color);
+            checkValid(filled(image, 0, 0, HALF, SIZE, GREEN) && filled(image, SIZE - 2, HALF - 2, SIZE, HALF, RED) && filled(image, HALF, 0, HALF + 2, 2, CLEARED) &&
+                           filled(image, HALF, HALF, SIZE, SIZE, CLEARED),
+                       std::string("  gpuDrawIndexedInstancedIndirectMulti, with") + (counted != nullptr ? " a count" : "out one"));
+        }
+    }
+
     void testMeshlets(Context& ctx)
     {
         auto noDepth = gpuCreateDepthStencilState({});
@@ -1121,6 +1178,7 @@ int main(int argc, char** argv)
         testThreads(ctx);
         testCulling(ctx);
         testIndirect(ctx);
+        testSmallIndices(ctx);
         testMeshlets(ctx);
         testAccelerationStructures(ctx);
         testDepth(ctx);

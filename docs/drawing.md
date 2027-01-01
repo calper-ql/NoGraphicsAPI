@@ -101,7 +101,10 @@ gpuBarrier(commandBuffer, STAGE_RASTER_COLOR_OUT, STAGE_COMPUTE); // to read it 
 - Targets need `USAGE_COLOR_ATTACHMENT` or `USAGE_DEPTH_STENCIL_ATTACHMENT`, and
   the pipeline's formats.
 - They must all be the same size.
-- Indices are 32 bits each. All pointers are GPU pointers.
+- All pointers are GPU pointers.
+- Indices are 32 bits each, or 16 with `INDEX_TYPE_UINT16` as the last argument of
+  the draw. Those take half the memory, and reach 65,536 vertices. A larger mesh
+  can be drawn in parts, each with its own `vertexData`.
 - Between begin and end there can only be draws and setting state. Do copies,
   dispatches, barriers and `gpuSetActiveTextureHeapPtr` outside.
 

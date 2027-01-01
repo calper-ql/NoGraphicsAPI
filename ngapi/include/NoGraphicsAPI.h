@@ -5,7 +5,7 @@
 // each, and when which number goes up, is in CHANGELOG.md.
 #define NGAPI_VERSION_MAJOR 0
 #define NGAPI_VERSION_MINOR 1
-#define NGAPI_VERSION_PATCH 1
+#define NGAPI_VERSION_PATCH 2
 
 #ifdef __cplusplus
 

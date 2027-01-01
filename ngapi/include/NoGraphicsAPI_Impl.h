@@ -288,6 +288,11 @@ enum STORE_OP
     STORE_OP_STORE,
     STORE_OP_DONT_CARE // nothing reads it after the pass
 };
+enum INDEX_TYPE
+{
+    INDEX_TYPE_UINT16,
+    INDEX_TYPE_UINT32
+};
 #ifdef GPU_SURFACE_EXTENSION
 enum PRESENT_MODE
 {
@@ -297,11 +302,6 @@ enum PRESENT_MODE
 };
 #endif // GPU_SURFACE_EXTENSION
 #ifdef GPU_RAY_TRACING_EXTENSION
-enum INDEX_TYPE
-{
-    INDEX_TYPE_UINT16,
-    INDEX_TYPE_UINT32
-};
 enum GEOMETRY_TYPE
 {
     GEOMETRY_TYPE_TRIANGLES,
@@ -761,10 +761,10 @@ void gpuEndRenderPass(GpuCommandBuffer cb);
 void gpuSetViewport(GpuCommandBuffer cb, GpuViewport viewport);
 void gpuSetScissor(GpuCommandBuffer cb, GpuScissor scissor);
 
-void gpuDrawIndexedInstanced(GpuCommandBuffer cb, void* vertexDataGpu, void* pixelDataGpu, void* indicesGpu, uint32_t indexCount, uint32_t instanceCount);
-void gpuDrawIndexedInstancedIndirect(GpuCommandBuffer cb, void* vertexDataGpu, void* pixelDataGpu, void* indicesGpu, void* argsGpu);
+void gpuDrawIndexedInstanced(GpuCommandBuffer cb, void* vertexDataGpu, void* pixelDataGpu, void* indicesGpu, uint32_t indexCount, uint32_t instanceCount, INDEX_TYPE indexType = INDEX_TYPE_UINT32);
+void gpuDrawIndexedInstancedIndirect(GpuCommandBuffer cb, void* vertexDataGpu, void* pixelDataGpu, void* indicesGpu, void* argsGpu, INDEX_TYPE indexType = INDEX_TYPE_UINT32);
 // As many draws as *drawCountGpu says (null: maxDrawCount), but never more than maxDrawCount.
-void gpuDrawIndexedInstancedIndirectMulti(GpuCommandBuffer cb, void* dataVxGpu, uint32_t vxStride, void* dataPxGpu, uint32_t pxStride, void* indicesGpu, void* argsGpu, void* drawCountGpu, uint32_t maxDrawCount);
+void gpuDrawIndexedInstancedIndirectMulti(GpuCommandBuffer cb, void* dataVxGpu, uint32_t vxStride, void* dataPxGpu, uint32_t pxStride, void* indicesGpu, void* argsGpu, void* drawCountGpu, uint32_t maxDrawCount, INDEX_TYPE indexType = INDEX_TYPE_UINT32);
 
 void gpuDrawMeshlets(GpuCommandBuffer cb, void* meshletDataGpu, void* pixelDataGpu, uint3 dim);
 void gpuDrawMeshletsIndirect(GpuCommandBuffer cb, void* meshletDataGpu, void* pixelDataGpu, void* dimGpu);

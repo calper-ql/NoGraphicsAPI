@@ -765,6 +765,19 @@ VkCompareOp gpuOpToVkCompareOp(OP op)
     }
 }
 
+VkIndexType gpuIndexTypeToVkIndexType(INDEX_TYPE indexType)
+{
+    switch (indexType)
+    {
+    case INDEX_TYPE_UINT16:
+        return VK_INDEX_TYPE_UINT16;
+    case INDEX_TYPE_UINT32:
+        return VK_INDEX_TYPE_UINT32;
+    default:
+        return VK_INDEX_TYPE_UINT32;
+    }
+}
+
 VkStencilOp gpuOpToVkStencilOp(OP op)
 {
     switch (op)
@@ -6053,7 +6066,7 @@ void gpuSetScissor(GpuCommandBuffer cb, GpuScissor scissor)
     cb->device->vulkanDevice->dispatchTable.cmdSetScissor(cb->commandBuffer, 0, 1, &vkScissor);
 }
 
-void gpuDrawIndexedInstanced(GpuCommandBuffer cb, void* vertexDataGpu, void* pixelDataGpu, void* indicesGpu, uint32_t indexCount, uint32_t instanceCount)
+void gpuDrawIndexedInstanced(GpuCommandBuffer cb, void* vertexDataGpu, void* pixelDataGpu, void* indicesGpu, uint32_t indexCount, uint32_t instanceCount, INDEX_TYPE indexType)
 {
     if (!runsOn(cb, QUEUE_GRAPHICS, "gpuDrawIndexedInstanced"))
     {
@@ -6081,7 +6094,7 @@ void gpuDrawIndexedInstanced(GpuCommandBuffer cb, void* vertexDataGpu, void* pix
         cb->commandBuffer,
         indexAlloc.buffer,
         reinterpret_cast<VkDeviceAddress>(indicesGpu) - indexAlloc.address,
-        VK_INDEX_TYPE_UINT32);
+        gpuIndexTypeToVkIndexType(indexType));
 
     vulkanDevice->dispatchTable.cmdDrawIndexed(
         cb->commandBuffer,
@@ -6092,7 +6105,7 @@ void gpuDrawIndexedInstanced(GpuCommandBuffer cb, void* vertexDataGpu, void* pix
         0);
 }
 
-void gpuDrawIndexedInstancedIndirect(GpuCommandBuffer cb, void* vertexDataGpu, void* pixelDataGpu, void* indicesGpu, void* argsGpu)
+void gpuDrawIndexedInstancedIndirect(GpuCommandBuffer cb, void* vertexDataGpu, void* pixelDataGpu, void* indicesGpu, void* argsGpu, INDEX_TYPE indexType)
 {
     if (!runsOn(cb, QUEUE_GRAPHICS, "gpuDrawIndexedInstancedIndirect"))
     {
@@ -6120,7 +6133,7 @@ void gpuDrawIndexedInstancedIndirect(GpuCommandBuffer cb, void* vertexDataGpu, v
         cb->commandBuffer,
         indexAlloc.buffer,
         reinterpret_cast<VkDeviceAddress>(indicesGpu) - indexAlloc.address,
-        VK_INDEX_TYPE_UINT32);
+        gpuIndexTypeToVkIndexType(indexType));
 
     Allocation argsAlloc = vulkanDevice->findAllocation(reinterpret_cast<VkDeviceAddress>(argsGpu));
 
@@ -6141,7 +6154,8 @@ void gpuDrawIndexedInstancedIndirectMulti(
     void* indicesGpu,
     void* argsGpu,
     void* drawCountGpu,
-    uint32_t maxDrawCount)
+    uint32_t maxDrawCount,
+    INDEX_TYPE indexType)
 {
     if (!runsOn(cb, QUEUE_GRAPHICS, "gpuDrawIndexedInstancedIndirectMulti"))
     {
@@ -6169,7 +6183,7 @@ void gpuDrawIndexedInstancedIndirectMulti(
         cb->commandBuffer,
         indexAlloc.buffer,
         reinterpret_cast<VkDeviceAddress>(indicesGpu) - indexAlloc.address,
-        VK_INDEX_TYPE_UINT32);
+        gpuIndexTypeToVkIndexType(indexType));
 
     Allocation argsAlloc = vulkanDevice->findAllocation(reinterpret_cast<VkDeviceAddress>(argsGpu));
 
@@ -6697,19 +6711,6 @@ void gpuPresent(GpuSwapchain swapchain, GpuSemaphore sema, uint64_t value)
 #endif // GPU_SURFACE_EXTENSION
 
 #ifdef GPU_RAY_TRACING_EXTENSION
-
-VkIndexType gpuIndexTypeToVkIndexType(INDEX_TYPE indexType)
-{
-    switch (indexType)
-    {
-    case INDEX_TYPE_UINT16:
-        return VK_INDEX_TYPE_UINT16;
-    case INDEX_TYPE_UINT32:
-        return VK_INDEX_TYPE_UINT32;
-    default:
-        return VK_INDEX_TYPE_UINT32;
-    }
-}
 
 VkAccelerationStructureBuildGeometryInfoKHR gpuBuildInfoToVkBuildInfo(GpuAccelerationStructureDesc desc, std::vector<VkAccelerationStructureGeometryKHR>& outGeometries)
 {
