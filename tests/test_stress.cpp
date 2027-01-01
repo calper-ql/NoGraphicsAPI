@@ -32,7 +32,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <barrier>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -42,6 +41,7 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <condition_variable>
 #include <mutex>
 #include <random>
 #include <set>
@@ -136,6 +136,38 @@ namespace
         those.total += milliseconds;
         those.slowest = std::max(those.slowest, milliseconds);
     }
+
+    // std::barrier, but made of what ThreadSanitizer can see into on macOS too. There, this one also found
+    // a mistake that std::barrier's timing hid: see gpuSubmit in NoGraphicsAPI_Metal.mm.
+    class Barrier
+    {
+    public:
+        explicit Barrier(uint32_t threads)
+            : threads(threads), missing(threads)
+        {
+        }
+
+        void arrive_and_wait()
+        {
+            std::unique_lock lock(mutex);
+            if (--missing == 0)
+            {
+                missing = threads;
+                round++;
+                all.notify_all();
+                return;
+            }
+            all.wait(lock, [this, now = round]
+                     { return round != now; });
+        }
+
+    private:
+        std::mutex mutex;
+        std::condition_variable all;
+        const uint32_t threads;
+        uint32_t missing;
+        uint64_t round = 0;
+    };
 
     // ---- What all threads use ------------------------------------------------
 
@@ -877,7 +909,7 @@ namespace
                 commandBuffers[worker] = recordRows(worker, *current, workerRandom[worker], textures, targets, queue, tilePipeline, depthTest, rects, quad);
             }
         };
-        std::barrier together(WORKERS + 1);
+        Barrier together(WORKERS + 1);
         bool noMoreWork = false;
         for (uint32_t worker = 0; worker < WORKERS; worker++)
         {

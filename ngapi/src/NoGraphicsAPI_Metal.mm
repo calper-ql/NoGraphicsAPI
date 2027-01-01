@@ -1285,6 +1285,10 @@ RESULT gpuCreateInstance()
     {
         return RESULT_SUCCESS;
     }
+    if (isOn("NGAPI_VALIDATION"))
+    {
+        setenv("MTL_DEBUG_LAYER", "1", 0); // Metal looks when it is first used
+    }
     @autoreleasepool
     {
         metalInstance = new MetalInstance();
@@ -2941,6 +2945,12 @@ RESULT gpuSubmit(GpuQueue gpuQueue, Span<GpuCommandBuffer> commandBuffers, GpuSe
                 queue->waits.clear();
                 if (!metalBuffers.empty())
                 {
+                    // Metal's barriers should be enough here, but without this a dispatch now and then read what the
+                    // last submission hadn't written yet (macOS 27.2, M4). The cause is not known. It also happened with
+                    // barriers between all stages, and with command allocators reused three submissions later.
+                    // To repeat it, take this out, build with ThreadSanitizer, and run this some 10 times with nothing
+                    // else on the GPU: test_stress --seconds 3 --without streaming --without pipelines
+                    [queue->queue waitForEvent:queue->progress value:queue->submitted];
                     [queue->queue commit:metalBuffers.data() count:metalBuffers.size() options:options];
                 }
                 // Who waits for the semaphore has to find the work done (takeFinished), so `progress` comes before it.

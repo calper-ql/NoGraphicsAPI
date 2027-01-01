@@ -40,6 +40,9 @@ if(NOT DEFINED NGAPI_SHADER_INCLUDE_DIR)
     get_filename_component(NGAPI_SHADER_INCLUDE_DIR "${CMAKE_CURRENT_LIST_DIR}/../include" ABSOLUTE)
 endif()
 
+if(NOT SLANGC AND NGAPI_METAL_BACKEND)
+    find_program(SLANGC slangc) # there an installed Vulkan SDK may be older, as it isn't used otherwise
+endif()
 if(NOT SLANGC)
     find_program(SLANGC slangc
         HINTS "${VULKAN_SDK}/Bin" "${VULKAN_SDK}/bin" "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/bin")
@@ -54,6 +57,10 @@ if(SLANGC)
             AND CMAKE_MATCH_1 VERSION_GREATER_EQUAL 2026.4 AND CMAKE_MATCH_1 VERSION_LESS 2026.11)
         message(WARNING "slangc ${CMAKE_MATCH_1} compiles shaders in which neighbouring pixels or threads use "
             "different textures so that they read the wrong ones. Use 2026.11 or later (${SLANGC}).")
+    endif()
+    if(NGAPI_METAL_BACKEND AND CMAKE_MATCH_1 VERSION_LESS 2026.18.3)
+        message(WARNING "slangc ${CMAKE_MATCH_1} may not compile all shaders for Metal: 2026.18.3 does, and 2026.8 "
+            "doesn't. Set SLANGC to a newer one (${SLANGC}).")
     endif()
 endif()
 

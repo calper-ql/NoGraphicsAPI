@@ -12,6 +12,7 @@ then read the guides in this order.
 | [Synchronization](synchronization.md) | Submitting work, waiting for it, frames in flight, more queues, barriers, timing |
 | [Ray tracing](raytracing.md) | Building acceleration structures and tracing rays |
 | [When something goes wrong](errors.md) | Messages, what can fail, minimized windows, a lost GPU |
+| [macOS](macos.md) | What it needs there, and what differs |
 | [Multithreading](multithreading.md) | What can be called from which thread, and how that was made to work |
 | [Planned improvements](improvements.md) | What is still to be done |
 

@@ -126,6 +126,9 @@ target_link_libraries(ngapi-samples-common
 if(NOT DEFINED VULKAN_SDK AND DEFINED ENV{VULKAN_SDK})
     set(VULKAN_SDK $ENV{VULKAN_SDK})
 endif()
+if(NGAPI_METAL_BACKEND)
+    find_program(SLANGC slangc) # as in CompileShaders.cmake
+endif()
 find_program(SLANGC slangc HINTS "${VULKAN_SDK}/Bin" "${VULKAN_SDK}/bin")
 if(NOT SLANGC)
     message(FATAL_ERROR "slangc not found; set VULKAN_SDK or put slangc on PATH. "

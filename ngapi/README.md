@@ -11,7 +11,8 @@ to use the API.
 - A C++20 compiler
 - Vulkan headers + loader (anything `find_package(Vulkan)` can find, e.g. the
   [Vulkan SDK](https://vulkan.lunarg.com/sdk/home) or your distro's
-  `vulkan-headers` / `vulkan-icd-loader` packages)
+  `vulkan-headers` / `vulkan-icd-loader` packages). Not on macOS, where the
+  library is made of Metal 4: see [macOS](../docs/macos.md)
 
 No shader compiler is needed to build or use the library — its one internal
 compute shader ships pre-compiled, embedded in `src/PatchDescriptorsSpv.h`.
