@@ -209,7 +209,7 @@ if(NGAPI_BUILD_TESTS)
     compile_shader(SOURCE tests/shaders/HeapProbe.slang STAGE compute OUTPUT tests/HeapProbe.spv
         EXTRA_DEPENDS ${COMMON_SHADER_DEPS} "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/HeapProbe.h")
     compile_shader(SOURCE tests/shaders/Textures.slang STAGE compute OUTPUT tests/Textures.spv
-        ENTRY loadTexels storeTexels sampleTexture compareDepth integers mixedTextures
+        ENTRY loadTexels storeTexels sampleTexture compareDepth integers mixedTextures samplerLimits
         EXTRA_DEPENDS ${COMMON_SHADER_DEPS} "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/Textures.h")
     set(COMMANDS_SHADER_DEPS ${COMMON_SHADER_DEPS}
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/Commands.h"
@@ -225,6 +225,8 @@ if(NGAPI_BUILD_TESTS)
         compile_shader(SOURCE tests/shaders/${name}.slang STAGE ${stage} OUTPUT tests/${name}.spv
             EXTRA_DEPENDS ${COMMANDS_SHADER_DEPS})
     endforeach()
+    compile_shader(SOURCE tests/shaders/MixedPixel.slang STAGE fragment OUTPUT tests/MixedPixel.spv
+        EXTRA_DEPENDS ${COMMANDS_SHADER_DEPS} "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/Textures.h")
     compile_shader(SOURCE tests/shaders/Stress.slang STAGE compute OUTPUT tests/Stress.spv
         ENTRY simulate paint post
         EXTRA_DEPENDS ${COMMON_SHADER_DEPS} "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/Stress.h")

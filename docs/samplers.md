@@ -66,15 +66,17 @@ take a `Tex2D`, `Tex2DArray`, `TexCube` or `TexCubeArray`.
 - **addressU / addressV / addressW**: what is outside 0 to 1, along each axis.
   `WRAP` repeats, `CLAMP` extends the edge texel, `MIRROR` reflects, `BORDER`
   gives the border color, `MIRROR_CLAMP` reflects once and then clamps.
-- **maxAnisotropy**: 1 is off. Up to 16 keeps surfaces seen at an angle sharp.
-  Only with `Sample` and `SampleCmp`.
+- **maxAnisotropy**: 1 is off. Up to 16 keeps surfaces seen at an angle sharp;
+  more is the same as 16. Only with `Sample` and `SampleCmp`.
 - **borderColor**: `TRANSPARENT_BLACK`, `OPAQUE_BLACK` or `OPAQUE_WHITE`, for
   `BORDER`.
 - **compare**: `COMPARE_NONE`, or an operation such as `COMPARE_LESS_EQUAL` for
   the `SampleCmp` functions.
-- **lodBias**: added to the mip; from -8 to just under 8, in steps of 1/16.
+- **lodBias**: added to the mip; from -8 to 7.9375, in steps of 1/16.
 - **minLod / maxLod**: the range of mips to use, 0 to 15.9375 in steps of 1/16.
   `LOD_UNBOUNDED` is no upper limit.
+
+Of these three, what is beyond the range becomes the closest value in it.
 
 ## How it works
 

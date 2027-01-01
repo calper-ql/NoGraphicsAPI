@@ -1795,9 +1795,12 @@ static std::optional<uint32_t> samplerSlot(MetalDevice* metalDevice, uint64_t pa
         return std::nullopt;
     }
 
+    // There are more numbers than modes and colors. The others count as 0.
     constexpr MTLSamplerAddressMode addressModes[8] = { MTLSamplerAddressModeRepeat, MTLSamplerAddressModeClampToEdge, MTLSamplerAddressModeMirrorRepeat,
-                                                        MTLSamplerAddressModeClampToBorderColor, MTLSamplerAddressModeMirrorClampToEdge };
-    constexpr MTLSamplerBorderColor borderColors[4] = { MTLSamplerBorderColorTransparentBlack, MTLSamplerBorderColorOpaqueBlack, MTLSamplerBorderColorOpaqueWhite };
+                                                        MTLSamplerAddressModeClampToBorderColor, MTLSamplerAddressModeMirrorClampToEdge,
+                                                        MTLSamplerAddressModeRepeat, MTLSamplerAddressModeRepeat, MTLSamplerAddressModeRepeat };
+    constexpr MTLSamplerBorderColor borderColors[4] = { MTLSamplerBorderColorTransparentBlack, MTLSamplerBorderColorOpaqueBlack, MTLSamplerBorderColorOpaqueWhite,
+                                                        MTLSamplerBorderColorTransparentBlack };
     MTLSamplerDescriptor* descriptor = [MTLSamplerDescriptor new];
     descriptor.minFilter = packedState & 1 ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
     descriptor.magFilter = (packedState >> 1) & 1 ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
@@ -1808,7 +1811,7 @@ static std::optional<uint32_t> samplerSlot(MetalDevice* metalDevice, uint64_t pa
     descriptor.maxAnisotropy = std::clamp<NSUInteger>((packedState >> 12) & 31, 1, 16);
     descriptor.borderColor = borderColors[(packedState >> 17) & 3];
     const uint32_t compare = (packedState >> 19) & 15;
-    if (compare > 0)
+    if (compare > COMPARE_NONE && compare <= COMPARE_ALWAYS)
     {
         descriptor.compareFunction = static_cast<MTLCompareFunction>(compare - 1);
     }

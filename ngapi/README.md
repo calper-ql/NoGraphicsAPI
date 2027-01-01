@@ -57,7 +57,7 @@ include(path/to/ngapi/ngapi.cmake)
 include(FetchContent)
 FetchContent_Declare(NoGraphicsAPI
     GIT_REPOSITORY <repo-url>
-    GIT_TAG        main
+    GIT_TAG        v0.1.3   # or main, for the newest
     GIT_SUBMODULES "")   # submodules are samples-only; vk-bootstrap is fetched on demand
 FetchContent_MakeAvailable(NoGraphicsAPI)
 ```

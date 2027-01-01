@@ -8,11 +8,23 @@ The number is in [`NoGraphicsAPI.h`](ngapi/include/NoGraphicsAPI.h), as
 shaders. While it starts with 0, the middle one goes up when programs have to
 change, and the last one for everything else.
 
-## Unreleased
+## 0.1.3
 
 ### New
 
 - The library works on [macOS](docs/macos.md), with Metal 4.
+
+### Fixed
+
+- In a `STATIC_SAMPLER`, a `lodBias`, `minLod` or `maxLod` beyond its range now
+  becomes the closest value in it. A `lodBias` of 8 became -8 and a `minLod` of
+  16 became 0, and with a value that was too low the shader used a sampler that
+  isn't there, which could crash it.
+- A `maxAnisotropy` above 16 is 16. One of 32 was off and changed the border color.
+- Address modes of 5 to 7, a border color of 3 and comparisons of 9 to 15, which
+  don't exist, made the library read past the end of a table, or went to the
+  driver as they were. They now count as `WRAP`, `TRANSPARENT_BLACK` and
+  `COMPARE_NONE`.
 
 ## 0.1.2
 

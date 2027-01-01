@@ -94,4 +94,15 @@ struct alignas(16) MixedData
     float4* results;
 };
 
+// samplerLimits: samplers with values beyond what there is. Their lod, rounded, comes back from `mips`, and
+// with the others results[i] = a position of 1.25 in `corners`.
+#define LIMITED_LODS 8
+#define LIMITED_MODES 6
+struct alignas(16) LimitsData
+{
+    float4* results;
+    Tex2D mips;
+    Tex3D corners;
+};
+
 #endif // TESTS_SHADERS_TEXTURES_H

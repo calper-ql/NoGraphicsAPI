@@ -3658,6 +3658,13 @@ std::optional<uint32_t> staticSamplerSlot(VulkanDevice* vulkanDevice, uint64_t p
                                                       VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE };
     constexpr VkBorderColor borderColors[] = { VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK,
                                                VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE };
+    // There are more numbers than modes and colors. The others count as 0.
+    const auto addressMode = [&](uint32_t shift)
+    {
+        const uint32_t mode = (packedState >> shift) & 7;
+        return addressModes[mode < std::size(addressModes) ? mode : WRAP];
+    };
+    const uint32_t border = (packedState >> 17) & 3;
 
     const VkPhysicalDeviceLimits& limits = vulkanDevice->physicalDeviceProperties2.properties.limits;
 
@@ -3666,10 +3673,10 @@ std::optional<uint32_t> staticSamplerSlot(VulkanDevice* vulkanDevice, uint64_t p
     samplerInfo.minFilter = filters[packedState & 1];
     samplerInfo.magFilter = filters[(packedState >> 1) & 1];
     samplerInfo.mipmapMode = mipModes[(packedState >> 2) & 1];
-    samplerInfo.addressModeU = addressModes[(packedState >> 3) & 7];
-    samplerInfo.addressModeV = addressModes[(packedState >> 6) & 7];
-    samplerInfo.addressModeW = addressModes[(packedState >> 9) & 7];
-    samplerInfo.borderColor = borderColors[(packedState >> 17) & 3];
+    samplerInfo.addressModeU = addressMode(3);
+    samplerInfo.addressModeV = addressMode(6);
+    samplerInfo.addressModeW = addressMode(9);
+    samplerInfo.borderColor = borderColors[border < std::size(borderColors) ? border : TRANSPARENT_BLACK];
 
     const uint32_t maxAnisotropy = (packedState >> 12) & 31;
     if (maxAnisotropy > 1)
@@ -3679,7 +3686,7 @@ std::optional<uint32_t> staticSamplerSlot(VulkanDevice* vulkanDevice, uint64_t p
     }
 
     const uint32_t compare = (packedState >> 19) & 15;
-    if (compare > 0)
+    if (compare > COMPARE_NONE && compare <= COMPARE_ALWAYS)
     {
         samplerInfo.compareEnable = VK_TRUE;
         samplerInfo.compareOp = static_cast<VkCompareOp>(compare - 1);

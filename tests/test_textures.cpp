@@ -5,6 +5,7 @@
 #include "test_common.h"
 
 #include "Utilities.h"        // LinearAllocator, loadIR
+#include "shaders/Commands.h" // RectData
 #include "shaders/Textures.h" // LoadData, StoreData, ...
 
 #include <array>
@@ -65,7 +66,7 @@ namespace
         uint32_t heapUsed = 0;
         std::vector<std::pair<GpuTexture, void*>> textures;
         std::vector<GpuPipeline> pipelines;
-        GpuPipeline load, store, sample, compare, integers, mixed;
+        GpuPipeline load, store, sample, compare, integers, mixed, limits;
 
         explicit Context(GpuDevice device)
             : device(device), queue(gpuCreateQueue(device)), memory(device, 1 << 20), readback(device, 1 << 20)
@@ -83,6 +84,7 @@ namespace
             compare = pipeline("compareDepth");
             integers = pipeline("integers");
             mixed = pipeline("mixedTextures");
+            limits = pipeline("samplerLimits");
         }
 
         ~Context()
@@ -769,6 +771,83 @@ namespace
         check(loaded, "and load from it");
         check(throughHeap, "and load from it by a plain index marked non-uniform");
         check(stored, "and write to one each");
+
+        // The same for pixels of one triangle.
+        constexpr uint32_t WIDTH = 8;
+        constexpr GpuTextureDesc targetDesc = { .dimensions = { WIDTH, COUNT / WIDTH }, .format = FORMAT_RGBA8_UNORM, .usage = COPIED | USAGE_COLOR_ATTACHMENT };
+        GpuTexture targets[] = { context.texture(targetDesc), context.texture(targetDesc), context.texture(targetDesc) };
+        ColorTarget formats[] = { { .format = FORMAT_RGBA8_UNORM }, { .format = FORMAT_RGBA8_UNORM }, { .format = FORMAT_RGBA8_UNORM } };
+        const std::string shaders = std::string(NGAPI_TEST_SHADER_DIR) + "/tests/";
+        auto vertexIR = loadIR(shaders + "RectVertex.spv"), pixelIR = loadIR(shaders + "MixedPixel.spv");
+        GpuPipeline pipeline = gpuCreateGraphicsPipeline(context.device, vertexIR, pixelIR, { .colorTargets = formats });
+        context.pipelines.push_back(pipeline);
+        auto rect = context.memory.allocate<RectData>();
+        *rect.cpu = { .rect = { -1, -1, 1, 1 } };
+        auto indices = context.memory.allocate<uint32_t>(6);
+        const uint32_t corners[] = { 0, 1, 2, 2, 1, 3 };
+        memcpy(indices.cpu, corners, sizeof(corners));
+        context.run([&](GpuCommandBuffer cb)
+                    {
+                        gpuBarrier(cb, STAGE_TRANSFER, STAGE_PIXEL_SHADER);
+                        gpuSetPipeline(cb, pipeline);
+                        gpuBeginRenderPass(cb, { .color = { { targets[0] }, { targets[1] }, { targets[2] } } });
+                        gpuDrawIndexedInstanced(cb, rect.gpu, data.gpu, indices.gpu, 6, 1);
+                        gpuEndRenderPass(cb);
+                        gpuBarrier(cb, STAGE_RASTER_COLOR_OUT, STAGE_TRANSFER); });
+        std::vector<uint32_t> colors;
+        for (uint32_t i = 0; i < COUNT; i++)
+        {
+            colors.push_back(texel(i % 8, i / 8, 1, 2));
+        }
+        check(context.download(targets[0], COUNT * 4) == colors, "pixels side by side sample a texture each");
+        check(context.download(targets[1], COUNT * 4) == colors, "and load from it");
+        check(context.download(targets[2], COUNT * 4) == colors, "and load from it by a plain index marked non-uniform");
+    }
+
+    // Samplers with values that don't exist, or that are beyond what there is room for in Sampler.h's bits.
+    void testSamplerLimits(Context& context)
+    {
+        // Three mips, as every device can add 2 to the lod. Each is of one color.
+        GpuTexture mips = context.texture({ .dimensions = { 4, 4 }, .mipCount = 3, .format = FORMAT_RGBA8_UNORM, .usage = COPIED });
+        for (uint8_t mip = 0; mip < 3; mip++)
+        {
+            context.upload(mips, std::vector<uint32_t>(16 >> 2 * mip, texel(0, 0, 0, mip)), { .mip = mip });
+        }
+        GpuTexture corners = context.texture({ .type = TEXTURE_3D, .dimensions = { 2, 2, 2 }, .format = FORMAT_RGBA8_UNORM, .usage = COPIED });
+        std::vector<uint32_t> texels;
+        for (uint32_t i = 0; i < 8; i++)
+        {
+            texels.push_back(texel(i & 1, i >> 1 & 1, i >> 2, 0));
+        }
+        context.upload(corners, texels);
+
+        auto results = context.memory.allocate<float4>(LIMITED_LODS + LIMITED_MODES);
+        auto data = context.memory.allocate<LimitsData>();
+        *data.cpu = { .results = results.gpu, .mips = context.index<Tex2D>(mips), .corners = context.index<Tex3D>(corners) };
+        context.run([&](GpuCommandBuffer cb)
+                    {
+                        gpuSetPipeline(cb, context.limits);
+                        gpuDispatch(cb, data.gpu, { 1, 1, 1 }); });
+
+        const std::pair<const char*, uint32_t> lods[LIMITED_LODS] = {
+            { "a lodBias of 8 is the highest there is", 2 },
+            { "and so is one of 100", 2 },
+            { "a lodBias of -8.5 is the lowest there is", 0 },
+            { "a minLod of 16 is the last mip", 2 },
+            { "a minLod of -1 is 0", 1 },
+            { "a maxLod of 15.97 is no limit", 2 },
+            { "a maxLod of -1 is 0", 0 },
+            { "a maxLod of 1 is mip 1", 1 },
+        };
+        for (uint32_t i = 0; i < LIMITED_LODS; i++)
+        {
+            check(near(results.cpu[i], toFloat(texel(0, 0, 0, lods[i].second))), lods[i].first);
+        }
+        const float4* modes = results.cpu + LIMITED_LODS;
+        check(near(modes[0], toFloat(texels[0])) && near(modes[1], toFloat(texels[0])), "address modes that don't exist are WRAP, in both kinds of sampler");
+        check(near(modes[2], { 0, 0, 0, 0 }), "a border color that doesn't exist is TRANSPARENT_BLACK");
+        check(near(modes[3], toFloat(texels[7])), "a comparison that doesn't exist is COMPARE_NONE");
+        check(near(modes[4], { 0, 0, 0, 0 }) && near(modes[5], { 0, 0, 0, 0 }), "a maxAnisotropy of 32 doesn't change the border color");
     }
 
     void testDepth(Context& context)
@@ -1210,6 +1289,7 @@ int main(int argc, char** argv)
         testFormats(context);
         testIntegers(context);
         testMixed(context);
+        testSamplerLimits(context);
         testDepth(context);
         testBlits(context);
         testTargets(context);

@@ -63,7 +63,7 @@
 #define COMPARE_GREATER_EQUAL 7
 #define COMPARE_ALWAYS 8
 
-// maxLod value meaning "no clamp" (any value >= 16 encodes as unbounded)
+// maxLod value meaning "no clamp" (any value above 15.9 encodes as unbounded)
 #define LOD_UNBOUNDED 1000.0
 
 // Packed state, shared by both forms in the low bits:
@@ -75,6 +75,8 @@
 //   bits 9-11  addressW         bits 23-30  lodBias + 8.0
 //                               bits 31-38  minLod
 //                               bits 39-46  maxLod (255 = unbounded)
+// A maxAnisotropy above 16 is 16, and a lod beyond its field the closest that fits. An
+// unused number in the bits of an address mode, border color or comparison counts as 0.
 #define STATIC_SAMPLER_MAGIC_MASK 0xffff000000000000ULL
 #define STATIC_SAMPLER_MAGIC 0x4E47000000000000ULL // "NG"
 #define INLINE_SAMPLER_MAGIC_MASK 0xff000000u
@@ -110,8 +112,11 @@ SamplerComparisonState ngapiSamplerCmpHeap[];
 #pragma warning(pop)
 #endif // NGAPI_METAL
 
+#define NGAPI_AT_LEAST(value, low) ((value) < (low) ? (low) : (value))
+#define NGAPI_AT_MOST(value, high) ((value) > (high) ? (high) : (value))
+
 #define NGAPI_SAMPLER_BITS(minF, magF, mipF, aU, aV, aW, maxAniso, border, compare) \
-    ((minF) | ((magF) << 1) | ((mipF) << 2) | ((aU) << 3) | ((aV) << 6) | ((aW) << 9) | ((maxAniso) << 12) | ((border) << 17) | ((compare) << 19))
+    ((minF) | ((magF) << 1) | ((mipF) << 2) | ((aU) << 3) | ((aV) << 6) | ((aW) << 9) | (NGAPI_AT_MOST(maxAniso, 16) << 12) | ((border) << 17) | ((compare) << 19))
 
 // A texture's Sample* methods, for the texture itself and for its index in the
 // heap (Texture.h): sampler.Sample(data->albedo, uv). `coord` is a position in
@@ -173,6 +178,9 @@ struct HwSampler
     NGAPI_SAMPLE_CMP(TextureCubeArray, TexCubeArray, float4)
 };
 
+// An 8-bit lod field: `value` within `low` and `high`, 15.9375 apart, in steps of 1/16.
+#define NGAPI_LOD_BITS(value, low, high) uint64_t((NGAPI_AT_MOST(NGAPI_AT_LEAST(value, low), high) - (low)) * 16.0 + 0.5)
+
 // Named sampler at global scope with the full state. The accessor is a
 // function because slang does not allow globals to be initialized from
 // specialization constants.
@@ -180,9 +188,9 @@ struct HwSampler
     [SpecializationConstant] const uint64_t name##_ngapiSlot =                                                 \
         STATIC_SAMPLER_MAGIC |                                                                                 \
         uint64_t(NGAPI_SAMPLER_BITS(minF, magF, mipF, aU, aV, aW, maxAniso, border, compare)) |                \
-        (uint64_t(((lodBias) + 8.0) * 16.0 + 0.5) << 23) |                                                     \
-        (uint64_t((minLod) * 16.0 + 0.5) << 31) |                                                              \
-        (uint64_t(((maxLod) >= 16.0 ? 15.9375 : (maxLod)) * 16.0 + 0.5) << 39);                                \
+        (NGAPI_LOD_BITS(lodBias, -8.0, 7.9375) << 23) |                                                        \
+        (NGAPI_LOD_BITS(minLod, 0.0, 15.9375) << 31) |                                                         \
+        (NGAPI_LOD_BITS(maxLod, 0.0, 15.9375) << 39);                                                          \
     HwSampler name()                                                                                           \
     {                                                                                                          \
         return { uint(name##_ngapiSlot) };                                                                     \

@@ -4,6 +4,22 @@ STATIC_SAMPLER(nearestClamp, NEAREST, NEAREST, NEAREST, CLAMP, CLAMP, CLAMP, 1, 
 STATIC_SAMPLER(linearClamp, LINEAR, LINEAR, LINEAR, CLAMP, CLAMP, CLAMP, 1, TRANSPARENT_BLACK, COMPARE_NONE, 0.0, 0.0, LOD_UNBOUNDED)
 STATIC_SAMPLER(lessEqual, NEAREST, NEAREST, NEAREST, CLAMP, CLAMP, CLAMP, 1, TRANSPARENT_BLACK, COMPARE_LESS_EQUAL, 0.0, 0.0, LOD_UNBOUNDED)
 
+// Values beyond what a sampler can have: see testSamplerLimits.
+#define LOD_SAMPLER(name, lodBias, minLod, maxLod) \
+    STATIC_SAMPLER(name, NEAREST, NEAREST, NEAREST, CLAMP, CLAMP, CLAMP, 1, TRANSPARENT_BLACK, COMPARE_NONE, lodBias, minLod, maxLod)
+LOD_SAMPLER(biasHigh, 8.0, 0.0, LOD_UNBOUNDED)
+LOD_SAMPLER(biasHigher, 100.0, 0.0, LOD_UNBOUNDED)
+LOD_SAMPLER(biasLow, -8.5, 0.0, LOD_UNBOUNDED)
+LOD_SAMPLER(minHigh, 0.0, 16.0, LOD_UNBOUNDED)
+LOD_SAMPLER(minLow, 0.0, -1.0, LOD_UNBOUNDED)
+LOD_SAMPLER(maxHigh, 0.0, 0.0, 15.97)
+LOD_SAMPLER(maxLow, 0.0, 0.0, -1.0)
+LOD_SAMPLER(within, -0.5, 0.0, 1.0)
+STATIC_SAMPLER(noMode, NEAREST, NEAREST, NEAREST, 5, 6, 7, 1, TRANSPARENT_BLACK, COMPARE_NONE, 0.0, 0.0, LOD_UNBOUNDED)
+STATIC_SAMPLER(noColor, NEAREST, NEAREST, NEAREST, BORDER, BORDER, BORDER, 1, 3, COMPARE_NONE, 0.0, 0.0, LOD_UNBOUNDED)
+STATIC_SAMPLER(anisotropyHigh, NEAREST, NEAREST, NEAREST, BORDER, BORDER, BORDER, 32, TRANSPARENT_BLACK, COMPARE_NONE, 0.0, 0.0, LOD_UNBOUNDED)
+STATIC_SAMPLER(noComparison, NEAREST, NEAREST, NEAREST, CLAMP, CLAMP, CLAMP, 1, TRANSPARENT_BLACK, 9, 0.0, 0.0, LOD_UNBOUNDED)
+
 [numthreads(1, 1, 1)] void loadTexels(uint3 at : SV_DispatchThreadID, LoadData* data)
 {
     TextureSet textures = data->textures;
@@ -114,4 +130,27 @@ STATIC_SAMPLER(lessEqual, NEAREST, NEAREST, NEAREST, CLAMP, CLAMP, CLAMP, 1, TRA
     data->results[3 * at.x + 1] = texture[uint2(0)];
     data->results[3 * at.x + 2] = textureHeap[NonUniformResourceIndex(texture.index)].Load(int3(0));
     data->outputs[at.x][uint2(0)] = texture[uint2(0)] + 0.25;
+}
+
+[numthreads(1, 1, 1)] void samplerLimits(uint3 at : SV_DispatchThreadID, LimitsData* data)
+{
+    float2 middle = float2(0.5);
+    data->results[0] = biasHigh().SampleLevel(data->mips, middle, 0);
+    data->results[1] = biasHigher().SampleLevel(data->mips, middle, 0);
+    data->results[2] = biasLow().SampleLevel(data->mips, middle, 2);
+    data->results[3] = minHigh().SampleLevel(data->mips, middle, 0);
+    data->results[4] = minLow().SampleLevel(data->mips, middle, 1);
+    data->results[5] = maxHigh().SampleLevel(data->mips, middle, 2);
+    data->results[6] = maxLow().SampleLevel(data->mips, middle, 2);
+    data->results[7] = within().SampleLevel(data->mips, middle, 3);
+
+    float3 outside = float3(1.25);
+    HwSampler noInlineMode = INLINE_SAMPLER(NEAREST, NEAREST, NEAREST, 7, 5, 6, 1, TRANSPARENT_BLACK, COMPARE_NONE);
+    data->results[LIMITED_LODS] = noMode().SampleLevel(data->corners, outside, 0);
+    data->results[LIMITED_LODS + 1] = noInlineMode.SampleLevel(data->corners, outside, 0);
+    data->results[LIMITED_LODS + 2] = noColor().SampleLevel(data->corners, outside, 0);
+    data->results[LIMITED_LODS + 3] = noComparison().SampleLevel(data->corners, outside, 0);
+    HwSampler inlineAnisotropyHigh = INLINE_SAMPLER(NEAREST, NEAREST, NEAREST, BORDER, BORDER, BORDER, 32, TRANSPARENT_BLACK, COMPARE_NONE);
+    data->results[LIMITED_LODS + 4] = anisotropyHigh().SampleLevel(data->corners, outside, 0);
+    data->results[LIMITED_LODS + 5] = inlineAnisotropyHigh.SampleLevel(data->corners, outside, 0);
 }
