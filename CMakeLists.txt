@@ -217,7 +217,7 @@ if(NGAPI_BUILD_TESTS)
     compile_shader(SOURCE tests/shaders/Commands.slang STAGE compute OUTPUT tests/Commands.spv
         ENTRY countThreads copyRect traceRays
         EXTRA_DEPENDS ${COMMANDS_SHADER_DEPS})
-    foreach(shader RectVertex:vertex RectMultiVertex:vertex RectMesh:mesh
+    foreach(shader RectVertex:vertex RectMultiVertex:vertex RectInstanceVertex:vertex RectMesh:mesh
                    RectPixel:fragment RectMultiPixel:fragment RectIdPixel:fragment)
         string(REPLACE ":" ";" shader ${shader})
         list(GET shader 0 name)

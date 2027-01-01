@@ -2617,6 +2617,7 @@ GpuCommandBuffer gpuStartCommandRecording(GpuQueue queue)
         cb->kind = queue->kind;
         cb->pool = std::move(pool);
         cb->heaps = metalDevice->noTextureHeap;
+        cb->passedOn.fill(everyStage); // what the command buffer before this one passes on isn't known yet
         [cb->commandBuffer beginCommandBufferWithAllocator:cb->pool.allocator];
         [cb->pool.arguments setAddress:cb->heaps atIndex:0];
         return cb;
@@ -2770,6 +2771,7 @@ static void wait(GpuCommandBuffer cb, MTLStages before, MTLStages after, MTL4Vis
 // that came before it on the queue, to find out whether the app lacks a barrier (docs/synchronization.md). Not draws.
 static void beforeWork(GpuCommandBuffer cb, MTLStages stages)
 {
+    // Only those that do get work: what comes later waits for these, and so for what they wait for.
     for (size_t i = 0; i < std::size(stageList); i++)
     {
         if (stages & stageList[i])
@@ -3247,9 +3249,10 @@ void gpuBlitTexture(GpuCommandBuffer cb, GpuTexture destTexture, GpuTexture srcT
 
     @autoreleasepool
     {
-        beforeWork(cb, MTLStageBlit | MTLStageFragment);
         const bool sameSize = srcRegion.size.x == destRegion.size.x && srcRegion.size.y == destRegion.size.y && srcRegion.size.z == destRegion.size.z;
-        if (sameSize && src.format == dest.format && !hasStencil(src.format))
+        const bool copies = sameSize && src.format == dest.format && !hasStencil(src.format);
+        beforeWork(cb, copies ? MTLStageBlit : MTLStageFragment);
+        if (copies)
         {
             // Nothing to scale or convert
             const id<MTL4ComputeCommandEncoder> encoder = computeEncoder(cb);
@@ -3589,7 +3592,7 @@ void gpuSetBlendState(GpuCommandBuffer cb, GpuBlendState state)
 }
 
 // Ready to dispatch; nil, having said why, if it can't be.
-static id<MTL4ComputeCommandEncoder> beginDispatch(GpuCommandBuffer cb, void* dataGpu, const char* function)
+static id<MTL4ComputeCommandEncoder> beginDispatch(GpuCommandBuffer cb, void* dataGpu, const char* function, bool anyGroups = true)
 {
     if (!runsOn(cb, QUEUE_COMPUTE, function) || !outsideRenderPass(cb, function))
     {
@@ -3598,6 +3601,10 @@ static id<MTL4ComputeCommandEncoder> beginDispatch(GpuCommandBuffer cb, void* da
     if (cb->computePipeline == nullptr)
     {
         report("%s does nothing: there is no compute pipeline set", function);
+        return nil;
+    }
+    if (!anyGroups)
+    {
         return nil;
     }
     beforeWork(cb, MTLStageDispatch);
@@ -3618,8 +3625,8 @@ void gpuDispatch(GpuCommandBuffer cb, void* dataGpu, uint3 gridDimensions)
 {
     @autoreleasepool
     {
-        const id<MTL4ComputeCommandEncoder> encoder = beginDispatch(cb, dataGpu, "gpuDispatch");
-        if (encoder != nil && gridDimensions.x != 0 && gridDimensions.y != 0 && gridDimensions.z != 0)
+        const id<MTL4ComputeCommandEncoder> encoder = beginDispatch(cb, dataGpu, "gpuDispatch", gridDimensions.x != 0 && gridDimensions.y != 0 && gridDimensions.z != 0);
+        if (encoder != nil)
         {
             [encoder dispatchThreadgroups:{ gridDimensions.x, gridDimensions.y, gridDimensions.z } threadsPerThreadgroup:cb->computePipeline->threads];
         }
@@ -3841,13 +3848,13 @@ void gpuBeginRenderPass(GpuCommandBuffer cb, GpuRenderPassDesc desc)
         {
             report("a render pass needs a target");
         }
-        beforeWork(cb, MTLStageVertex | MTLStageObject | MTLStageMesh | MTLStageFragment);
         if (size.x == UINT32_MAX)
         {
             endEncoder(cb); // there is nothing to draw to, and said so: no encoder, so nothing is drawn
             cb->targetSize = { 1, 1 };
             return;
         }
+        beforeWork(cb, MTLStageFragment); // that loads and stores
         for (uint32_t i = 0; i < maxColorTargets; i++)
         {
             MTLRenderPassColorAttachmentDescriptor* attachment = pass.colorAttachments[i];
@@ -3947,7 +3954,7 @@ struct DrawData
 };
 
 // Ready to draw; nil if there is nothing to draw to, or if it can't be, having said why.
-static id<MTL4RenderCommandEncoder> beginDraw(GpuCommandBuffer cb, const DrawData& data, const char* function)
+static id<MTL4RenderCommandEncoder> beginDraw(GpuCommandBuffer cb, const DrawData& data, const char* function, bool draws = true)
 {
     if (!runsOn(cb, QUEUE_GRAPHICS, function) || !insideRenderPass(cb, function) || cb->render == nil)
     {
@@ -3959,11 +3966,11 @@ static id<MTL4RenderCommandEncoder> beginDraw(GpuCommandBuffer cb, const DrawDat
         report("%s does nothing: there is no graphics pipeline set", function);
         return nil;
     }
-    beforeWork(cb, MTLStageVertex | MTLStageObject | MTLStageMesh | MTLStageFragment);
-    if (pipeline->cullAll || !tellShader(cb, data))
+    if (pipeline->cullAll || !draws || !tellShader(cb, data))
     {
         return nil;
     }
+    beforeWork(cb, pipeline->meshlets ? MTLStageMesh : MTLStageVertex);
     if (cb->stateChanged)
     {
         const id<MTLRenderPipelineState> state = blendedPipeline(pipeline, cb->blend);
@@ -3994,8 +4001,8 @@ void gpuDrawIndexedInstanced(GpuCommandBuffer cb, void* vertexDataGpu, void* pix
 {
     @autoreleasepool
     {
-        const id<MTL4RenderCommandEncoder> encoder = beginDraw(cb, { vertexDataGpu, pixelDataGpu, 0 }, "gpuDrawIndexedInstanced");
-        if (encoder != nil && indexCount != 0 && instanceCount != 0)
+        const id<MTL4RenderCommandEncoder> encoder = beginDraw(cb, { vertexDataGpu, pixelDataGpu, 0 }, "gpuDrawIndexedInstanced", indexCount != 0 && instanceCount != 0);
+        if (encoder != nil)
         {
             [encoder drawIndexedPrimitives:cb->graphicsPipeline->primitive
                                 indexCount:indexCount
@@ -4081,8 +4088,8 @@ void gpuDrawMeshlets(GpuCommandBuffer cb, void* meshletDataGpu, void* pixelDataG
 {
     @autoreleasepool
     {
-        const id<MTL4RenderCommandEncoder> encoder = beginDraw(cb, { meshletDataGpu, pixelDataGpu, 0 }, "gpuDrawMeshlets");
-        if (encoder != nil && dim.x != 0 && dim.y != 0 && dim.z != 0)
+        const id<MTL4RenderCommandEncoder> encoder = beginDraw(cb, { meshletDataGpu, pixelDataGpu, 0 }, "gpuDrawMeshlets", dim.x != 0 && dim.y != 0 && dim.z != 0);
+        if (encoder != nil)
         {
             [encoder drawMeshThreadgroups:{ dim.x, dim.y, dim.z } threadsPerObjectThreadgroup:{ 1, 1, 1 } threadsPerMeshThreadgroup:cb->graphicsPipeline->threads];
         }
@@ -4455,7 +4462,13 @@ void gpuBuildAccelerationStructures(GpuCommandBuffer cb, Span<GpuAccelerationStr
     MetalDevice* metalDevice = cb->device->metalDevice;
     @autoreleasepool
     {
-        beforeWork(cb, MTLStageAccelerationStructure | MTLStageDispatch | MTLStageBlit);
+        if (as.empty())
+        {
+            return;
+        }
+        const bool anyInstances = std::any_of(as.begin(), as.end(), [](GpuAccelerationStructure a)
+                                              { return a->instanceCount > 0; });
+        beforeWork(cb, MTLStageAccelerationStructure | MTLStageBlit | (anyInstances ? MTLStageDispatch : 0));
         const id<MTL4ComputeCommandEncoder> encoder = computeEncoder(cb);
 
         // First the handles, and the instances as Metal takes them.

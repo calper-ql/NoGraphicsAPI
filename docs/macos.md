@@ -24,6 +24,14 @@ way. Metal compiles it when the pipeline is created.
 
 Shaders can tell by `NGAPI_METAL`, which is defined there and in C++.
 
+Two things that `slangc` takes for SPIR-V, but not for Metal:
+
+- A pointer to a struct with texture indices in it, to read the textures through:
+  `Set* set = &data->set; set->color[at]`. Write `data->set.color[at]`, or copy the
+  struct.
+- Writing one member of a mesh shader's vertex: `vertices[i].position = ...`. Write the
+  vertex as a whole.
+
 ## Windows
 
 `gpuCreateSurface` takes a `CAMetalLayer` in place of a `VkSurfaceKHR`, with its size in
@@ -40,6 +48,8 @@ pixels. Pass new sizes on with `gpuSetSurfaceSize`. `gpuVulkanInstance` returns 
 | `gpuSubmit` | Work on a queue starts when the queue's last submission is done, also without a barrier |
 | `gpuSignalAfter`, `gpuWaitBefore` | The wait is a whole barrier |
 | `gpuDrawIndexedInstancedIndirectMulti` | Costs the CPU time for each of `maxDrawCount` |
+| `SV_StartInstanceLocation` | In a multi-draw it is the draw's number, not its `firstInstance` |
+| `SV_DrawIndex` | Only right in a multi-draw. In other draws it is `firstInstance`, not 0 |
 | [A lost GPU](errors.md#when-the-gpu-is-gone) | The message has Metal's reason, but not where it happened |
 | Markers | Always on, and without their colours |
 
