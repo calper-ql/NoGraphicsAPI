@@ -1,7 +1,9 @@
 cmake_minimum_required(VERSION 3.22)
 
+include("${CMAKE_CURRENT_LIST_DIR}/ngapi/cmake/Version.cmake")
+
 project(NoGraphicsAPI
-    VERSION 1.0
+    VERSION ${NGAPI_VERSION}
     DESCRIPTION "A Vulkan implementation of \"No Graphics API\""
     LANGUAGES CXX
 )

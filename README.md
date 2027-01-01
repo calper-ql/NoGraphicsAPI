@@ -16,7 +16,8 @@ To see what the API looks like in practice, check out the [samples](https://gith
 The guides are in [`docs/`](docs/README.md): [memory and shader data](docs/memory.md),
 [textures](docs/textures.md), [samplers](docs/samplers.md), [drawing](docs/drawing.md),
 [synchronization](docs/synchronization.md), [ray tracing](docs/raytracing.md) and
-[multithreading](docs/multithreading.md). What is still missing is in
+[multithreading](docs/multithreading.md). What changed in each version is in the
+[changelog](CHANGELOG.md), and what is still missing in
 [planned improvements](docs/improvements.md).
 
 ## Using NGAPI in your project
