@@ -114,8 +114,9 @@ int main(int argc, char** argv)
             {
                 // FIFO goes round all of them.
 #ifdef NGAPI_METAL
-                // All a CAMetalLayer has are 3, also by default. A covered window gets other ones all the time.
-                check(images.size() >= 3 && defaultImages >= 3,
+                // All a CAMetalLayer has are 3, also by default. A covered window gets other ones all the time,
+                // and while the screen is locked there are only 2.
+                check(images.size() >= 2 && defaultImages >= 2,
 #else
                 check(images.size() >= c.images && images.size() > defaultImages,
 #endif

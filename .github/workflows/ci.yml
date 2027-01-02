@@ -49,3 +49,29 @@ jobs:
 
       - name: Build image and run the tests with the sanitizer
         run: ./test.sh --sanitize ${{ matrix.sanitizer }}
+
+  # Only built, not run: a runner's GPU is a virtual one.
+  macos-build:
+    name: macOS build (Metal)
+    runs-on: macos-26
+    env:
+      SLANG_VERSION: 2026.18.3
+      SLANG_SHA256: 6c8bf066a4254e8d053f864a52ea18388702d409ed9f20b3d6da66e8d772c906
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Get the submodules the build needs
+        run: git submodule update --init --depth 1 external/glm external/glfw
+
+      - name: Get slangc
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/slang.tar.gz" "https://github.com/shader-slang/slang/releases/download/v$SLANG_VERSION/slang-$SLANG_VERSION-macos-aarch64.tar.gz"
+          echo "$SLANG_SHA256  $RUNNER_TEMP/slang.tar.gz" | shasum -a 256 -c
+          mkdir "$RUNNER_TEMP/slang"
+          tar -xzf "$RUNNER_TEMP/slang.tar.gz" -C "$RUNNER_TEMP/slang"
+          echo "$RUNNER_TEMP/slang/bin" >> "$GITHUB_PATH"
+
+      - name: Build the library, samples and tests
+        run: |
+          cmake --preset macos
+          cmake --build build
